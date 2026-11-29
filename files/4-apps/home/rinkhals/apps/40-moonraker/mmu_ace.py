@@ -3720,6 +3720,8 @@ class MmuAcePatcher:
                     "target": dryer.get("target_temp", 0) if drying else 0,
                     "power": 1 if drying else 0,
                     "dryer_status": dryer.get("status", "stop"),
+                    # Total minutes the hub was started with (0 when stopped).
+                    "dryer_duration": dryer.get("duration", 0),
                     "dryer_remaining": -(-int(remain_s) // 60) if remain_s is not None else 0,
                 }
             humidity = getattr(unit, "humidity", None)
