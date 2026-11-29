@@ -744,7 +744,7 @@ class MmuAceTemperatureSensorTests(unittest.TestCase):
 
         self.assertEqual(status["heater_generic mmu0"], {
             "temperature": 32, "index": 0, "target": 0, "power": 0,
-            "dryer_status": "stop", "dryer_remaining": 0,
+            "dryer_status": "stop", "dryer_duration": 0, "dryer_remaining": 0,
         })
 
     def test_drying_state_is_exported_on_the_sensor(self):
@@ -757,7 +757,7 @@ class MmuAceTemperatureSensorTests(unittest.TestCase):
 
         self.assertEqual(status["heater_generic mmu0"], {
             "temperature": 36, "index": 0, "target": 45, "power": 1,
-            "dryer_status": "drying", "dryer_remaining": 120,
+            "dryer_status": "drying", "dryer_duration": 120, "dryer_remaining": 120,
         })
 
     def test_humidity_sensor_stays_hidden_on_a_hub_that_always_reports_zero(self):
@@ -4880,7 +4880,7 @@ class MmuAceMultiUnitSensorTests(unittest.TestCase):
         self.assertEqual(status["heater_generic mmu0"]["index"], 0)
         self.assertEqual(status["heater_generic mmu1"], {
             "temperature": 28, "index": 1, "target": 50, "power": 1,
-            "dryer_status": "drying", "dryer_remaining": 10,
+            "dryer_status": "drying", "dryer_duration": 0, "dryer_remaining": 10,
         })
         self.assertNotIn("temperature_sensor ace", status)
 
@@ -5279,3 +5279,35 @@ class MmuDryerDurationTests(ControllerTestBase):
             {"HEATER": "mmu0", "TARGET": "50"}, None))
         self.assertEqual(self.sent[-1][1]["duration"], 45)
         self.assertEqual(self.sent[-1][1]["temp"], 50)
+
+
+class MmuDryerDurationFieldTests(ControllerTestBase):
+    """The heater object reports the run length the hub was started with."""
+
+    def test_selected_duration_is_on_the_heater_object(self):
+        self.controller.ace.units = [self.module.MmuAceUnit(0, "ACE 1")]
+        unit = self.controller.ace.units[0]
+        unit.temp = 37
+        unit.dryer = {"status": "drying", "target_temp": 45, "duration": 120, "remain_time": 7192}
+        patcher = self.module.MmuAcePatcher.__new__(self.module.MmuAcePatcher)
+        patcher.ace_controller = self.controller
+        patcher.ace = self.controller.ace
+        patcher._last_pushed_mmu_status = {}
+
+        status = patcher.patch_status({}, is_subscription_update=False)
+
+        self.assertEqual(status["heater_generic mmu0"]["dryer_duration"], 120)
+
+    def test_selected_duration_is_zero_when_stopped(self):
+        self.controller.ace.units = [self.module.MmuAceUnit(0, "ACE 1")]
+        unit = self.controller.ace.units[0]
+        unit.temp = 30
+        unit.dryer = {"status": "stop", "target_temp": 0, "duration": 0, "remain_time": 0}
+        patcher = self.module.MmuAcePatcher.__new__(self.module.MmuAcePatcher)
+        patcher.ace_controller = self.controller
+        patcher.ace = self.controller.ace
+        patcher._last_pushed_mmu_status = {}
+
+        status = patcher.patch_status({}, is_subscription_update=False)
+
+        self.assertEqual(status["heater_generic mmu0"]["dryer_duration"], 0)
