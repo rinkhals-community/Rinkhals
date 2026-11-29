@@ -1,0 +1,72 @@
+# ACE Pro dryer
+
+The ACE Pro has a built-in filament dryer. Rinkhals exposes it as a heater named `mmu0` (one per ACE unit: `mmu0`, `mmu1`, ...). You can start, watch and stop it from Fluidd or Mainsail.
+
+## Start and stop
+
+**Heater row (Fluidd and Mainsail Thermals / Temperatures):**
+
+- Type a temperature in **Target** and press Enter to start the dryer at that temperature.
+- Set **Target** to `0` to stop it.
+
+The run length comes from the `dryer_duration` setting (default 120 minutes).
+
+**Console or macro:**
+
+| Command | What it does |
+| --- | --- |
+| `MMU_DRYER DURATION=<min> TEMP=<°C>` | Start a run of `DURATION` minutes at `TEMP` °C. |
+| `MMU_DRYER_DURATION DURATION=<min>` | Set the run length for later starts. Not saved across restarts. |
+| `SET_HEATER_TEMPERATURE HEATER=mmu0 TARGET=<°C>` | Start at `TARGET` °C with the current run length. `TARGET=0` stops. |
+| `MMU_DRYER_STOP UNIT=0` | Stop the dryer on unit 0. |
+| `MMU_DRYER_START UNIT=0 DURATION=<min> TEMP=<°C>` | Full start command. `DURATION` and `TEMP` are optional; the defaults are the run length and 45 °C. |
+
+Duration is in whole minutes. The minimum is 1 minute.
+
+## The MMU_DRYER macro
+
+Add this to `printer.custom.cfg` (or any config file Klipper loads):
+
+```ini
+[gcode_macro MMU_DRYER]
+description: Dry the ACE: DURATION=minutes TEMP=celsius
+gcode:
+    MMU_DRYER_DURATION DURATION={params.DURATION|default(120)}
+    SET_HEATER_TEMPERATURE HEATER=mmu0 TARGET={params.TEMP|default(45)}
+```
+
+- `DURATION` (minutes, default 120) sets the run length.
+- `TEMP` (°C, default 45) sets the target.
+- Run it from the Macros panel, or type `MMU_DRYER DURATION=90 TEMP=50` in the console.
+- Restart Klipper after editing the file. Moonraker's restart is not enough.
+
+The macro is a wrapper. It only calls `MMU_DRYER_DURATION` and `SET_HEATER_TEMPERATURE`, so the same run can be started from either command.
+
+## Watching a run
+
+The heater row shows:
+
+- **Temperature**: current hub temperature.
+- **Target**: the setpoint (0 when stopped).
+- **Power**: 100 % while drying, 0 when stopped.
+
+Moonraker also reports these fields on the object `heater_generic mmu0`:
+
+| Field | Meaning |
+| --- | --- |
+| `dryer_status` | `drying` or `stop` |
+| `dryer_duration` | Total minutes of the current run (0 when stopped) |
+| `dryer_remaining` | Minutes left |
+
+Query it with:
+
+```
+curl -s "http://<printer>:7125/printer/objects/query?heater_generic%20mmu0"
+```
+
+## Limits
+
+- **Duration** is in whole minutes. The ACE's maximum run length is not confirmed; runs of 120 and 240 minutes have been seen on the hub.
+- **Humidity:** the ACE Pro reports humidity as 0, so no humidity is shown.
+- **Restarts:** a dryer run is not restored after a Klipper or Moonraker restart. Start it again if needed.
+- **Happy Hare:** the dryer is not part of Happy Hare; these are Rinkhals commands.
