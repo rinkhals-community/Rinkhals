@@ -253,6 +253,7 @@ class Kobra:
     # GCode handlers
     gcode_handlers: dict[str, FlexCallback] = {}
     status_patchers: List[Callable[..., dict]] = []
+    objects_list_providers: List[Callable[[], list]] = []
     print_data_patchers: List[Callable[[dict], dict]] = []
 
     def __init__(self, config):
@@ -1037,6 +1038,11 @@ class Kobra:
     # patcher(status: dict, is_subscription_update: bool, requested: Optional[set]) -> dict
     # requested is None when the caller cannot know what the client asked for
     # (add everything), or the set of requested object names (add only those).
+    # Callables returning extra object names (e.g. one temperature_sensor per ACE
+    # unit) to add to the objects/list response. Called at each list request.
+    def register_objects_list_provider(self, provider: Callable[[], list]):
+        self.objects_list_providers.append(provider)
+
     def register_status_patcher(self, patcher: Callable[..., dict]):
         self.status_patchers.append(patcher)
 
@@ -1767,6 +1773,15 @@ class Kobra:
                         "mmu_machine",
                         MMU_SOFTWARE_VARS_OBJECT
                     ]
+                    for provider in self.objects_list_providers:
+                        try:
+                            extra_names = provider()
+                        except Exception as e:
+                            logging.warning(f'[Kobra] objects list provider failed: {e}')
+                            continue
+                        for name in extra_names:
+                            if name not in objects:
+                                objects.append(name)
 
                     # For KS1M: Do not expose motion_report to avoid GoKlipper panic:
                     # "interface conversion: interface {} is chelper._Ctype_struct_pull_move, not *chelper._Ctype_struct_pull_movegoroutine"
