@@ -31,9 +31,8 @@ Add this to `printer.custom.cfg` (or any config file Klipper loads):
 [gcode_macro MMU_DRYER]
 description: Dry the ACE: DURATION=minutes TEMP=celsius
 gcode:
-    {% set dur = params.DURATION|default(120) %}
-    {% set temp = params.TEMP|default(45) %}
-    MMU_DRYER_START UNIT=0 DURATION={dur} TEMP={temp}
+    MMU_DRYER_DURATION DURATION={params.DURATION|default(120)}
+    MMU_DRYER_START UNIT=0 TEMP={params.TEMP|default(45)}
 ```
 
 - `DURATION` (minutes, default 120) sets the run length.
@@ -41,7 +40,7 @@ gcode:
 - Run it from the Macros panel, or type `MMU_DRYER DURATION=90 TEMP=50` in the console.
 - Restart Klipper after editing the file. Moonraker's restart is not enough.
 
-The macro is a wrapper. It only calls `MMU_DRYER_DURATION` and `SET_HEATER_TEMPERATURE`, so the same run can be started from either command.
+The macro is a wrapper around `MMU_DRYER_DURATION` and `MMU_DRYER_START`. Keep one parameter per line: Fluidd only reads one `params.NAME` per line, so two on one line hide the second one. Do not use `{% set %}` statements: GoKlipper failed to start (error 11407) with them.
 
 ## Watching a run
 
