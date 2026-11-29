@@ -2511,6 +2511,7 @@ class MmuAcePatcher:
             "MMU_GATE_SKUS": self._on_gcode_mmu_gate_skus,
             "MMU_RECOVER": self._on_gcode_mmu_recover,
             "MMU_DRYER_START": self._on_gcode_dryer_start,
+            "MMU_DRYER_DURATION": self._on_gcode_mmu_dryer_duration,
             "SET_HEATER_TEMPERATURE": self._on_gcode_set_heater_temperature,
             "MMU_DRYER_STOP": self._on_gcode_dryer_stop,
             "MMU_DRYER_FAN_SPEED": self._on_gcode_dryer_fan_speed,
@@ -3521,6 +3522,17 @@ class MmuAcePatcher:
             spool_id = None,  # already handled above
             speed_override = self._get_gcode_arg_int("SPEED_OVERRIDE", args, default=gate.speed_override),
         )
+
+    async def _on_gcode_mmu_dryer_duration(self, args: dict[str, str | None], delegate):
+        """Set the dryer run length (minutes) for later starts:
+        MMU_DRYER_DURATION DURATION=90. Used when a start gives no DURATION."""
+        duration = self._get_gcode_arg_int("DURATION", args, default=0)
+        if duration <= 0:
+            logging.warning("MMU_DRYER_DURATION needs DURATION=<minutes> above 0")
+            return None
+        self.dryer_duration = duration
+        logging.info(f"Dryer duration set to {duration} minutes")
+        return None
 
     async def _on_gcode_set_heater_temperature(self, args: dict[str, str | None], delegate):
         """SET_HEATER_TEMPERATURE HEATER="heater_generic mmuN" TARGET=n: a target

@@ -5421,3 +5421,29 @@ class MmuDryerDurationFieldTests(ControllerTestBase):
         status = patcher.patch_status({}, is_subscription_update=False)
 
         self.assertEqual(status["heater_generic mmu0"]["dryer_duration"], 0)
+
+
+class MmuDryerDurationCommandTests(ControllerTestBase):
+    """MMU_DRYER_DURATION DURATION=n sets the run length for later starts
+    (MMU_DRYER_START without DURATION, and heater targets). Works from any UI
+    console, so Fluidd and Mainsail both get it."""
+
+    def _patcher(self):
+        patcher = self.module.MmuAcePatcher.__new__(self.module.MmuAcePatcher)
+        patcher.ace_controller = self.controller
+        patcher.ace = self.controller.ace
+        patcher.dryer_duration = 120
+        return patcher
+
+    def test_sets_the_duration_used_by_later_starts(self):
+        import asyncio
+        patcher = self._patcher()
+        result = asyncio.run(patcher._on_gcode_mmu_dryer_duration({"DURATION": "90"}, None))
+        self.assertIsNone(result)
+        self.assertEqual(patcher.dryer_duration, 90)
+
+    def test_rejects_a_non_positive_duration(self):
+        import asyncio
+        patcher = self._patcher()
+        asyncio.run(patcher._on_gcode_mmu_dryer_duration({"DURATION": "0"}, None))
+        self.assertEqual(patcher.dryer_duration, 120)
