@@ -192,6 +192,11 @@ MMU_SOFTWARE_VARS_STATUS = {
     MMU_SOFTWARE_VARS_OBJECT: {"automap_strategy": "none"},
 }
 
+# After the ACE comes back, re-read the hub at these delays (seconds from the
+# reconnect) instead of waiting for GoKlipper to push the settled slots. See
+# MmuAceController._resync_after_reconnect.
+RECONNECT_RESYNC_DELAYS_S = (3.0, 10.0)
+
 GATE_UNKNOWN = -1
 GATE_EMPTY = 0
 GATE_AVAILABLE = 1 # Available to load from either buffer or spool
@@ -998,6 +1003,35 @@ class MmuAceController:
 
         self._set_ace_status(filament_hub)
 
+    async def _resync_after_reconnect(self, delays=RECONNECT_RESYNC_DELAYS_S):
+        """Re-read the hub a few times after the ACE comes back.
+
+        On power-up the ACE reports every slot "empty" (SKU already read) and only
+        about a second later "ready". GoKlipper does not always push that second
+        state: on a Kobra S1 booted with the ACE off, mmu stayed on the empty first
+        push for minutes while a hub query showed all slots ready, so no gate was
+        loadable and no remembered Spoolman spool was restored. A fresh query goes
+        through the same path as a push, so it rebuilds the gates and restores or
+        matches spools exactly as a boot with the ACE on does.
+
+        Only queries: the filament_hub subscription made at startup is still in
+        place, and subscribing again would register the callback a second time.
+        """
+        for delay in delays:
+            await asyncio.sleep(delay)
+            if not self.ace.enabled:
+                return
+            try:
+                result = await self.printer.query_objects({"filament_hub": None})
+            except Exception as e:
+                logging.warning(f"[mmu_ace] Re-reading the ACE after reconnect failed: {e}")
+                continue
+            if not self._has_filament_hub_data(result):
+                # Gone again. The push path disables it; nothing to rebuild here.
+                return
+            logging.info("[mmu_ace] Re-reading ACE slots after reconnect")
+            await self._handle_mmu_ace_status_update({"filament_hub": result["filament_hub"]}, 0.0)
+
     async def _handle_mmu_ace_status_update(self, status: Dict[str, Any], _: float):
         if "filament_hub" in status:
             filament_hub = status["filament_hub"]
@@ -1340,6 +1374,7 @@ class MmuAceController:
         if ace.units and not ace.enabled:
             logging.info("[mmu_ace] ACE reconnected — re-enabling")
             ace.enabled = True
+            self._spawn(self._resync_after_reconnect())
 
         # Restore the previous tool-to-gate map if it still matches the
         # current topology (same tool count, and every entry points at a gate
