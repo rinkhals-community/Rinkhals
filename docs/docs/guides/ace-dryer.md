@@ -15,7 +15,7 @@ The run length comes from the `dryer_duration` setting (default 120 minutes).
 
 | Command | What it does |
 | --- | --- |
-| `MMU_DRYER DURATION=<min> TEMP=<°C>` | Start a run of `DURATION` minutes at `TEMP` °C. |
+| `MMU_DRYER [UNIT=0] DURATION=<min> TEMP=<°C>` | Start a run of `DURATION` minutes (default `dryer_duration`) at `TEMP` °C (default 45). Works from the console and the macro button. |
 | `MMU_DRYER_DURATION DURATION=<min>` | Set the run length for later starts. Not saved across restarts. |
 | `SET_HEATER_TEMPERATURE HEATER=mmu0 TARGET=<°C>` | Start at `TARGET` °C with the current run length. `TARGET=0` stops. |
 | `MMU_DRYER_STOP UNIT=0` | Stop the dryer on unit 0. |
@@ -40,7 +40,12 @@ gcode:
 - Run it from the Macros panel, or type `MMU_DRYER DURATION=90 TEMP=50` in the console.
 - Restart Klipper after editing the file. Moonraker's restart is not enough.
 
-The macro is a wrapper around `MMU_DRYER_DURATION` and `MMU_DRYER_START`. Keep one parameter per line: Fluidd only reads one `params.NAME` per line, so two on one line hide the second one. Do not use `{% set %}` statements: GoKlipper failed to start (error 11407) with them.
+`MMU_DRYER` is handled by Rinkhals in Moonraker, so the macro button and the console both start the dryer. The Klipper macro is there so Fluidd and Mainsail show the `DURATION` and `TEMP` inputs; its body is not what starts the dryer, because GoKlipper cannot run `MMU_DRYER_START` from inside a macro.
+
+When you edit the macro:
+
+- Keep one parameter per line. Fluidd reads one `params.NAME` per line, so a second one on the same line gets no input box.
+- Do not use `{% set %}` statements. GoKlipper failed to start (error 11407) with them.
 
 ## Watching a run
 
