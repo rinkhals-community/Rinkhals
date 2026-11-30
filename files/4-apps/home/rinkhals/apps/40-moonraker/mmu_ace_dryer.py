@@ -196,6 +196,11 @@ class MmuAceDryer:
         if duration <= 0 or temp <= 0:
             logging.warning(f"MMU_DRYER needs DURATION and TEMP above 0 (got {duration}, {temp})")
             return None
+        unit_count = len(getattr(self._get_ace(), "units", None) or [])
+        if not 0 <= unit < unit_count:
+            logging.warning(
+                f"MMU_DRYER UNIT={unit}: no such ACE ({unit_count} connected, UNIT is 0-based)")
+            return None
         await self.on_gcode_dryer_start(
             {"UNIT": str(unit), "DURATION": str(duration), "TEMP": str(temp)}, delegate)
         return None

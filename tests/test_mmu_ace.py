@@ -5378,6 +5378,8 @@ class MmuDryerCommandTests(ControllerTestBase):
     macro cannot call MMU_DRYER_START itself: GoKlipper does not know it."""
 
     def _patcher(self):
+        self.controller.ace.units = [
+            self.module.MmuAceUnit(0, "ACE 1"), self.module.MmuAceUnit(1, "ACE 2")]
         patcher = self.module.MmuAcePatcher.__new__(self.module.MmuAcePatcher)
         patcher.ace_controller = self.controller
         patcher.ace = self.controller.ace
@@ -5409,6 +5411,14 @@ class MmuDryerCommandTests(ControllerTestBase):
         patcher = self._patcher()
         asyncio.run(patcher.dryer.on_gcode_mmu_dryer({"UNIT": "1", "DURATION": "30", "TEMP": "50"}, None))
         self.assertEqual(self.starts, [{"UNIT": "1", "DURATION": "30", "TEMP": "50"}])
+
+    def test_an_ace_that_is_not_connected_is_rejected(self):
+        import asyncio
+        patcher = self._patcher()
+        with self.assertLogs(level="WARNING") as logs:
+            asyncio.run(patcher.dryer.on_gcode_mmu_dryer({"UNIT": "2", "TEMP": "50"}, None))
+        self.assertEqual(self.starts, [])
+        self.assertIn("UNIT=2", "\n".join(logs.output))
 
 
 class MmuDryerReviewFixTests(ControllerTestBase):
