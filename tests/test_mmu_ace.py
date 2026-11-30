@@ -5437,3 +5437,35 @@ class MmuDryerReviewFixTests(ControllerTestBase):
         asyncio.run(patcher._on_gcode_mmu_dryer({"TEMP": "0"}, None))
         asyncio.run(patcher._on_gcode_mmu_dryer({"DURATION": "-5", "TEMP": "45"}, None))
         self.assertEqual(starts, [])
+
+
+class MmuDryerStatusMapperTests(ControllerTestBase):
+    """Seam: dryer_status_from_unit(unit) -> MmuDryerStatus, the one place the
+    hub's dryer_status dict is read (mmu_machine and the heater object both use it)."""
+
+    def _unit(self, dryer):
+        unit = self.module.MmuAceUnit(0, "ACE 1")
+        unit.dryer = dryer
+        return unit
+
+    def test_drying_hub_maps_to_status_target_duration_and_minutes_left(self):
+        dryer = self.module.dryer_status_from_unit(self._unit(
+            {"status": "drying", "target_temp": 45, "duration": 120, "remain_time": 61}))
+
+        self.assertEqual(dryer.status, "drying")
+        self.assertTrue(dryer.drying)
+        self.assertEqual(dryer.target_temp, 45)
+        self.assertEqual(dryer.duration, 120)
+        self.assertEqual(dryer.remaining, 2)  # 61 s rounds up to 2 min
+
+    def test_no_dryer_dict_maps_to_stopped(self):
+        dryer = self.module.dryer_status_from_unit(self._unit({}))
+
+        self.assertEqual(dryer.status, "stop")
+        self.assertFalse(dryer.drying)
+        self.assertEqual((dryer.target_temp, dryer.duration), (0, 0))
+
+    def test_missing_remain_time_is_none_so_callers_pick_a_fallback(self):
+        dryer = self.module.dryer_status_from_unit(self._unit({"status": "stop"}))
+
+        self.assertIsNone(dryer.remaining)
