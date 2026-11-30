@@ -1,5 +1,4 @@
 import os
-import copy
 import uuid
 import json
 import re
@@ -1041,33 +1040,28 @@ class Kobra:
     def register_status_patcher(self, patcher: Callable[..., dict]):
         self.status_patchers.append(patcher)
 
-    def _heater_names_added_by_patchers(self, heaters) -> list:
+    def _heater_names_added_by_patchers(self) -> list:
         """Heater and sensor names our status patchers add to the heaters object
         (e.g. mmu_ace's heater_generic mmuN), for the objects/list response.
 
-        Only names a patcher adds are returned: names GoKlipper itself reports
-        are not offered unverified, as subscribing to an absent object can
-        panic it. The objects/list wrapper sits inside the one that runs the
-        patchers on queries, so they are run here on a copy.
+        The patchers run on an empty heaters object, so everything in it is
+        theirs: names GoKlipper itself reports are never offered unverified
+        (subscribing to an absent object can panic it). The printer's own
+        heaters answer cannot be diffed, because patch_status_updates' wrapper
+        has already patched it by the time objects/list sees it.
         """
-        if not isinstance(heaters, dict):
-            return []
         keys = ('available_heaters', 'available_sensors')
-        reported = set()
-        for key in keys:
-            if isinstance(heaters.get(key), list):
-                reported.update(heaters[key])
-        status = {'heaters': copy.deepcopy(heaters)}
+        status = {'heaters': {key: [] for key in keys}}
         for patcher in self.status_patchers:
             status = patcher(status, False, {'heaters'})
-        patched = status.get('heaters') if isinstance(status, dict) else None
-        added = []
+        heaters = status.get('heaters') if isinstance(status, dict) else None
+        names = []
         for key in keys:
-            names = patched.get(key) if isinstance(patched, dict) else None
-            for name in names if isinstance(names, list) else []:
-                if name not in reported and name not in added:
-                    added.append(name)
-        return added
+            listed = heaters.get(key) if isinstance(heaters, dict) else None
+            for name in listed if isinstance(listed, list) else []:
+                if name not in names:
+                    names.append(name)
+        return names
 
     def register_print_data_patcher(self, patcher: Callable[[dict], dict]):
         self.print_data_patchers.append(patcher)
@@ -1820,22 +1814,28 @@ class Kobra:
                         web_request.endpoint = 'objects/query'
                         args = web_request.get_args()
                         args.clear()
-                        args['objects'] = { 'heaters': ['available_heaters', 'available_sensors'] }
+                        args['objects'] = { 'heaters': ['available_heaters'] }
                         heater_result = await original_request(me, web_request)
-                        heaters = heater_result.get('status', {}).get('heaters', {})
-                        available_heaters = heaters.get('available_heaters', [])
+                        available_heaters = heater_result.get('status', {}).get(
+                            'heaters', {}
+                        ).get('available_heaters', [])
                         if (isinstance(available_heaters, list) and
                                 'chamber_temp' in available_heaters):
                             objects.append("chamber_temp")
-                        for name in self._heater_names_added_by_patchers(heaters):
-                            if name not in objects:
-                                objects.append(name)
                     except Exception as e:
                         # Fail closed. A missing chamber tile is preferable to advertising an
                         # unverified object that a client will immediately subscribe to.
                         logging.warning(
                             f'[Kobra] Could not discover available heaters: {e!r}'
                         )
+
+                    # Heaters our status patchers add (e.g. mmu_ace's heater_generic mmuN).
+                    try:
+                        for name in self._heater_names_added_by_patchers():
+                            if name not in objects:
+                                objects.append(name)
+                    except Exception as e:
+                        logging.warning(f'[Kobra] Could not list patcher heaters: {e!r}')
 
                     if (self.KOBRA_MODEL_CODE == 'KS1M' and
                             self.KOBRA_VERSION == '2.7.1.4'):
