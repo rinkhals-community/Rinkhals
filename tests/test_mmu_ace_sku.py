@@ -325,6 +325,28 @@ class MmuAceSkuIdFormatSettingTests(unittest.TestCase):
         self.assertEqual(SKU.parse_sku_id_formats({"OpenSpool", " SpoolKid_AC "}),
                          SKU.parse_sku_id_formats("OpenSpool, SpoolKid_AC"))
 
+    def test_formats_are_enum_members(self):
+        # Members, not bare strings, so callers can compare against SkuIdFormat
+        # and a typo is an AttributeError rather than a silently false test.
+        formats = SKU.parse_sku_id_formats("all")
+        self.assertEqual(formats, frozenset(SKU.SkuIdFormat))
+        self.assertTrue(all(isinstance(f, SKU.SkuIdFormat) for f in formats))
+        self.assertEqual(SKU.SKU_ID_FORMATS, tuple(SKU.SkuIdFormat))
+        # StrEnum: still the setting's own text, so logs and tests read the same.
+        self.assertEqual(SKU.SkuIdFormat.SPOOLKID_AC, "spoolkid_ac")
+
+    def test_setting_keywords_are_named(self):
+        self.assertEqual([k.value for k in SKU.SkuIdSetting], ["off", "all", "serial"])
+
+    def test_identify_names_the_format_as_a_member(self):
+        cases = {"OS-24": SKU.SkuIdFormat.OPENSPOOL,
+                 "SM8": SKU.SkuIdFormat.SPOOLKID_AC,
+                 "THPLBR-14": SKU.SkuIdFormat.ANYCUBIC_STYLE}
+        for sku, expected in cases.items():
+            with self.subTest(sku=sku):
+                sku_format, _ = SKU.SkuFormat.identify(sku)
+                self.assertIs(sku_format, expected)
+
     def test_split_sku_code(self):
         self.assertEqual(SKU.split_sku_code("ATHPLBK"), ("AT", "PLBK"))
         self.assertEqual(SKU.split_sku_code("HPL18"), ("", "PL18"))

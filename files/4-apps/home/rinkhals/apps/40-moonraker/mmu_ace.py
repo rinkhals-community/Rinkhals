@@ -40,8 +40,8 @@ from typing import (
 # Import at runtime for actual use
 from ..common import WebRequest, APITransport, RequestType
 from .mmu_ace_spool_store import MmuAceSpoolStore
-from .mmu_ace_sku import SkuFormat, parse_sku_id_formats
-from .mmu_ace_spool_matcher import MmuAceSpoolMatcher, SpoolmanUnavailable
+from .mmu_ace_sku import SkuFormat, SkuIdSetting, parse_sku_id_formats
+from .mmu_ace_spool_matcher import MmuAceSpoolMatcher, SpoolAutoMatch, SpoolmanUnavailable
 
 if TYPE_CHECKING:
     FlexCallback = Callable[..., Optional[Coroutine]]
@@ -562,8 +562,8 @@ class MmuAceController:
 
     def __init__(self, server: Server, host: str | None,
                  spool_forget_after: float = MmuAceSpoolStore.DEFAULT_FORGET_AFTER_S,
-                 auto_match_mode: str = "off",
-                 sku_spool_id="off",
+                 auto_match_mode: str = SpoolAutoMatch.OFF,
+                 sku_spool_id=SkuIdSetting.OFF,
                  vendor_prefixes: Optional[dict] = None):
         self.server = server
         self.eventloop = self.server.get_event_loop()
@@ -2365,11 +2365,12 @@ class MmuAcePatcher:
         # Auto-assign an unmapped gate from Spoolman: off (default), unique - only
         # when exactly one spool matches, or latest - break a tie by last_used.
         # Off by default because a wrong match is silent: the next print debits that spool.
-        auto_match_mode = config.get("spool_auto_match", "off").strip().lower()
-        if auto_match_mode not in MmuAceSpoolMatcher.MODES:
-            logging.warning(f"[mmu_ace] Unknown spool_auto_match '{auto_match_mode}', using 'off'. "
-                            f"Valid: {', '.join(MmuAceSpoolMatcher.MODES)}")
-            auto_match_mode = "off"
+        raw_auto_match = config.get("spool_auto_match", SpoolAutoMatch.OFF).strip().lower()
+        auto_match_mode = SpoolAutoMatch.parse(raw_auto_match)
+        if auto_match_mode != raw_auto_match:
+            logging.warning(f"[mmu_ace] Unknown spool_auto_match '{raw_auto_match}', "
+                            f"using '{SpoolAutoMatch.OFF}'. "
+                            f"Valid: {', '.join(SpoolAutoMatch)}")
 
         # Read the Spoolman ID off the tag: a comma-separated list of SKU formats
         # - openspool (OS-<id>, OpenCubic firmware), spoolkid_ac (SM<id>, SpoolKid's
@@ -2377,7 +2378,7 @@ class MmuAcePatcher:
         # wrote yourself) - or all, or off (default). Unknown names are skipped with
         # a warning. Stock Anycubic SKUs are never read, as their number is a
         # product code (#107).
-        sku_spool_id = parse_sku_id_formats(config.get("sku_spool_id", "off"))
+        sku_spool_id = parse_sku_id_formats(config.get("sku_spool_id", SkuIdSetting.OFF))
 
         # Vendor codes for anycubic_style SKUs you wrote yourself, e.g. "AT=Atomic,
         # T=Tinmorry". Only those SKUs carry a user vendor code; no other format uses it.

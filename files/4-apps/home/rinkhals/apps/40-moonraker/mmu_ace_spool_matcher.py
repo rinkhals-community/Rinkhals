@@ -7,13 +7,30 @@ decides the answer and hands it back rather than applying it.
 
 import logging
 import time
+from enum import StrEnum
 
 from collections import OrderedDict
 
 from typing import Optional
 from urllib.parse import quote
 
-from .mmu_ace_sku import NON_IDENTIFYING_SKUS, SkuFormat, parse_sku_id_formats
+from .mmu_ace_sku import NON_IDENTIFYING_SKUS, SkuFormat, SkuIdSetting, parse_sku_id_formats
+
+
+class SpoolAutoMatch(StrEnum):
+    """spool_auto_match: what to do with an unmapped gate. StrEnum, so a member
+    still equals and prints as the setting's own text."""
+    OFF = "off"  # never auto-assign (the default)
+    UNIQUE = "unique"  # assign only when exactly one spool matches
+    LATEST = "latest"  # break a tie by last_used
+
+    @classmethod
+    def parse(cls, raw) -> "SpoolAutoMatch":
+        """The member for raw, case-insensitive; OFF for anything unknown."""
+        try:
+            return cls(str(raw).strip().lower())
+        except ValueError:
+            return cls.OFF
 
 
 class SpoolmanUnavailable(Exception):
@@ -53,7 +70,7 @@ class MmuAceSpoolMatcher:
     rows rather than a wrong spool.
     """
 
-    MODES = ("off", "unique", "latest")
+    MODES = tuple(SpoolAutoMatch)
     CACHE_S = 60.0
     # Spools per request. Bounds the JSON held at once: a library of any size is
     # walked a page at a time and only the matches are kept.
@@ -64,12 +81,12 @@ class MmuAceSpoolMatcher:
     CACHE_ENTRIES = 16
     NON_IDENTIFYING_SKUS = NON_IDENTIFYING_SKUS
 
-    def __init__(self, server, mode: str = "off", sku_spool_id="off",
+    def __init__(self, server, mode: str = SpoolAutoMatch.OFF, sku_spool_id=SkuIdSetting.OFF,
                  sku_format: Optional[SkuFormat] = None):
         self.server = server
         # What a SKU says is the format's business; this only decides what to do with it.
         self.sku_format = sku_format if sku_format is not None else SkuFormat()
-        self.mode = mode if mode in self.MODES else "off"
+        self.mode = SpoolAutoMatch.parse(mode)
         # The SKU formats read as a spool ID: a setting string ("openspool,
         # spoolkid_ac", "all", "off") or a collection of format names.
         self.sku_spool_id: frozenset = parse_sku_id_formats(sku_spool_id)
@@ -86,7 +103,7 @@ class MmuAceSpoolMatcher:
 
     @property
     def enabled(self) -> bool:
-        return self.mode != "off"
+        return self.mode != SpoolAutoMatch.OFF
 
     @property
     def sku_spool_id_enabled(self) -> bool:
@@ -180,7 +197,7 @@ class MmuAceSpoolMatcher:
 
         if len(candidates) > 1:
             ids = sorted(s.get("id") for s in candidates if isinstance(s.get("id"), int))
-            if self.mode != "latest":
+            if self.mode != SpoolAutoMatch.LATEST:
                 logging.info(f"Gate {gate_index}: auto-match found several spools {ids} "
                              f"for {described}, leaving it unassigned - pick one yourself")
                 return None
