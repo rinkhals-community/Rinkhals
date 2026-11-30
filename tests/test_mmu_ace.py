@@ -5583,6 +5583,26 @@ class MmuDryerStatusMapperTests(ControllerTestBase):
 
         self.assertIsNone(dryer.remaining)
 
+    def test_known_hub_states_map_to_the_dryer_state_enum(self):
+        State = self.module.MmuDryerState
+        for raw, state in (("stop", State.STOP), ("drying", State.DRYING),
+                           ("heater_err", State.HEATER_ERR)):
+            dryer = self.module.dryer_status_from_unit(self._unit({"status": raw}))
+            self.assertIs(dryer.status, state)
+
+    def test_an_unknown_hub_state_is_kept_as_sent_and_is_not_drying(self):
+        dryer = self.module.dryer_status_from_unit(self._unit({"status": "preheat"}))
+
+        self.assertEqual(dryer.status, "preheat")
+        self.assertFalse(dryer.drying)
+
+    def test_dryer_state_serializes_as_the_plain_hub_string(self):
+        import json
+        dryer = self.module.dryer_status_from_unit(self._unit({"status": "drying"}))
+
+        self.assertIs(dryer.status, self.module.MmuDryerState.DRYING)
+        self.assertEqual(json.dumps({"s": dryer.status}), '{"s": "drying"}')
+
 
 class MmuDryerUnitIdTests(ControllerTestBase):
     """The dryer addresses an ACE by its hub id: heater_generic mmuN, UNIT=N and
