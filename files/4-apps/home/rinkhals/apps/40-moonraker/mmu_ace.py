@@ -826,9 +826,13 @@ class MmuAceController:
             return
         store = self.server.lookup_component("data_store", None)
         init = getattr(store, "_init_sensors", None)
-        if init is None:
-            return
         self._ace_sensors_announced = True
+        if init is None:
+            logging.warning(
+                "mmu_ace: Moonraker data_store has no _init_sensors; "
+                "ACE temperature will not be graphed until Moonraker restarts"
+            )
+            return
         self._spawn(init())
 
     def _invalidate_gate_cache(self):

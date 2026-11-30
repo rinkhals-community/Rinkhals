@@ -5133,6 +5133,29 @@ class MmuSensorReannounceTests(ControllerTestBase):
         self.controller._announce_ace_sensors(unit)
         self.assertEqual(self.init_calls, [1])
 
+    def _announce_twice_with_server(self, server):
+        self.controller.server = server
+        unit = self.controller.ace.units[0]
+        unit.temp = 30
+        with self.assertLogs(level="WARNING") as logs:
+            self.controller._announce_ace_sensors(unit)
+            self.controller._announce_ace_sensors(unit)
+        return [line for line in logs.output if "_init_sensors" in line]
+
+    def test_warns_once_when_the_data_store_has_no_init_sensors(self):
+        class _Server:
+            def lookup_component(inner, name, default=None):
+                return object() if name == "data_store" else default
+
+        self.assertEqual(len(self._announce_twice_with_server(_Server())), 1)
+
+    def test_warns_once_when_there_is_no_data_store(self):
+        class _Server:
+            def lookup_component(inner, name, default=None):
+                return default
+
+        self.assertEqual(len(self._announce_twice_with_server(_Server())), 1)
+
 
 class MmuDryerHeaterTests(ControllerTestBase):
     """The ACE dryer is exposed as a heater (heater_generic mmuN), so Fluidd shows
