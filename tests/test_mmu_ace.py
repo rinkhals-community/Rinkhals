@@ -1,4 +1,5 @@
 import asyncio
+import copy
 import importlib.util
 import logging
 import re
@@ -690,6 +691,125 @@ class MmuAceDisconnectReconnectTests(unittest.IsolatedAsyncioTestCase):
 
         # Must push an update even though data is identical to pre-disconnect
         self.assertEqual(self.status_updates, [{"force": True}])
+
+
+class MmuAceReconnectResyncTests(unittest.IsolatedAsyncioTestCase):
+    """Booted with the ACE off, then switched on.
+
+    On power-up the ACE reads every tag before it reports the slots loaded, so the
+    first filament_hub push after a reconnect has every slot "empty" with its SKU
+    already set. The push with "ready" follows about a second later, but GoKlipper
+    does not always send it: on a Kobra S1 the hub query showed all four slots
+    ready while mmu stayed at the empty first push, with no remembered spool
+    restored, for minutes. A reconnect must therefore re-read the hub rather than
+    trust that the settled state will be pushed.
+    """
+
+    SKUS = ("OS-25", "AHHSGY-106", "OS-24", "AHPETK-102")
+    REMEMBERED = (25, 8, 24, 9)
+
+    @classmethod
+    def setUpClass(cls):
+        cls.module = load_mmu_ace_module()
+
+    def setUp(self):
+        self.original_create_task = self.module.asyncio.create_task
+        self.module.asyncio.create_task = lambda coro: DummyTask(coro)
+        self.original_sleep = self.module.asyncio.sleep
+        self.server = DummyServer()
+        self.controller = self.module.MmuAceController(self.server, host=None)
+        self.controller.ace = self.module.MmuAce()
+        self.controller._handle_status_update = lambda *a, **kw: None
+
+        # Keep what the controller schedules so the test can run it.
+        self.spawned = []
+        self.controller._spawn = lambda coro: self.spawned.append(coro)
+
+        self.hub_now = self._hub("ready")
+        self.queries = 0
+
+        async def query_objects(objects, *args, **kwargs):
+            self.queries += 1
+            return {"filament_hub": copy.deepcopy(self.hub_now)}
+
+        async def send_request(method, params, *args, **kwargs):
+            return {"extruder_temp": {"min": 220, "max": 250}}
+
+        self.controller.printer = types.SimpleNamespace(
+            query_objects=query_objects, send_request=send_request
+        )
+
+    async def asyncSetUp(self):
+        await self.controller._load_spool_assignments()
+        for gate, (sku, spool_id) in enumerate(zip(self.SKUS, self.REMEMBERED)):
+            self.controller._spool_store.entries[gate] = {"spool_id": spool_id, "sku": sku}
+        # Booted with the ACE off: _plan_load_ace disabled it.
+        self.controller._disable_ace("ACE not connected at startup")
+
+    def tearDown(self):
+        self.module.asyncio.create_task = self.original_create_task
+        self.module.asyncio.sleep = self.original_sleep
+        for coro in self.spawned:
+            coro.close()
+
+    def _hub(self, slot_status):
+        return {
+            "filament_hubs": [{
+                "id": 0,
+                "status": "ready",
+                "slots": [
+                    {"index": i, "status": slot_status, "sku": sku, "type": "PETG",
+                     "color": [33, 39, 33], "rfid": 1, "source": 1}
+                    for i, sku in enumerate(self.SKUS)
+                ],
+            }],
+        }
+
+    async def _run_spawned(self):
+        async def no_sleep(*_):
+            return None
+
+        self.module.asyncio.sleep = no_sleep
+        while self.spawned:
+            await self.spawned.pop(0)
+
+    def _gate_state(self):
+        gates = [gate for unit in self.controller.ace.units for gate in unit.gates]
+        return [gate.status for gate in gates], [gate.spool_id for gate in gates]
+
+    async def _reconnect_with_only_the_first_push(self):
+        await self.controller._handle_mmu_ace_status_update(
+            {"filament_hub": self._hub("empty")}, 0.0
+        )
+        self.assertTrue(self.controller.ace.enabled)
+        await self._run_spawned()
+
+    async def test_settled_slots_are_read_back_without_a_second_push(self):
+        await self._reconnect_with_only_the_first_push()
+
+        available = self.module.GATE_AVAILABLE
+        self.assertEqual(self._gate_state(), ([available] * 4, list(self.REMEMBERED)))
+        self.assertGreater(self.queries, 0)
+
+    async def test_resync_stops_if_the_ace_goes_away_again(self):
+        self.hub_now = {"filament_hubs": None}
+
+        await self._reconnect_with_only_the_first_push()
+
+        # The push path owns the disconnect; the resync must not resurrect or
+        # disable anything on its own.
+        self.assertTrue(self.controller.ace.enabled)
+        self.assertEqual(self._gate_state()[0], [self.module.GATE_EMPTY] * 4)
+
+    async def test_no_resync_on_an_ordinary_update(self):
+        self.controller.ace.enabled = True
+
+        await self.controller._handle_mmu_ace_status_update(
+            {"filament_hub": self._hub("ready")}, 0.0
+        )
+
+        self.assertEqual(self.spawned, [])
+        self.assertEqual(self.queries, 0)
 
 
 class MmuRecoverTests(unittest.IsolatedAsyncioTestCase):
