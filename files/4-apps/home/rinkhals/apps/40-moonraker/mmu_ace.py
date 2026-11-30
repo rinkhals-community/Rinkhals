@@ -43,7 +43,7 @@ from ..common import WebRequest, APITransport, RequestType
 from .mmu_ace_spool_store import MmuAceSpoolStore
 from .mmu_ace_sku import SkuFormat, parse_sku_id_formats
 from .mmu_ace_spool_matcher import MmuAceSpoolMatcher, SpoolmanUnavailable
-from .mmu_ace_dryer import MmuAceDryer, dryer_status_from_unit
+from .mmu_ace_dryer import DEFAULT_DRYER_DURATION, MmuAceDryer, dryer_status_from_unit
 
 if TYPE_CHECKING:
     FlexCallback = Callable[..., Optional[Coroutine]]
@@ -2386,7 +2386,7 @@ class MmuAcePatcher:
             temperature_sensor=config.getboolean("temperature_sensor", True),
             humidity_sensor=config.getboolean("humidity_sensor", False),
             # Minutes a dryer run lasts when a start does not give DURATION.
-            dryer_duration=config.getint("dryer_duration", 120),
+            dryer_duration=config.getint("dryer_duration", DEFAULT_DRYER_DURATION),
         )
         self.kobra.register_status_patcher(self.dryer.add_to_heaters)
 

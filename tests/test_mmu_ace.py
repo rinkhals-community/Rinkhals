@@ -5412,13 +5412,6 @@ class MmuDryerCommandTests(ControllerTestBase):
         asyncio.run(patcher.dryer.on_gcode_mmu_dryer({"UNIT": "1", "DURATION": "30", "TEMP": "50"}, None))
         self.assertEqual(self.starts, [{"UNIT": "1", "DURATION": "30", "TEMP": "50"}])
 
-    def test_an_ace_that_is_not_connected_is_rejected(self):
-        import asyncio
-        patcher = self._patcher()
-        with self.assertLogs(level="WARNING") as logs:
-            asyncio.run(patcher.dryer.on_gcode_mmu_dryer({"UNIT": "2", "TEMP": "50"}, None))
-        self.assertEqual(self.starts, [])
-        self.assertIn("UNIT=2", "\n".join(logs.output))
 
 
 class MmuDryerReviewFixTests(ControllerTestBase):
@@ -5479,3 +5472,70 @@ class MmuDryerStatusMapperTests(ControllerTestBase):
         dryer = self.module.dryer_status_from_unit(self._unit({"status": "stop"}))
 
         self.assertIsNone(dryer.remaining)
+
+
+class MmuDryerUnitIdTests(ControllerTestBase):
+    """The dryer addresses an ACE by its hub id: heater_generic mmuN, UNIT=N and
+    the id sent to GoKlipper are the same number, and an id with no connected
+    ACE is refused on every path, not sent to the hub."""
+
+    def _dryer(self, hub_ids):
+        import asyncio
+        units = []
+        for hub_id in hub_ids:
+            unit = self.module.MmuAceUnit(hub_id, f"ACE {hub_id + 1}")
+            unit.temp = 30
+            unit.humidity = 0
+            units.append(unit)
+        self.controller.ace.units = units
+        patcher = self.module.MmuAcePatcher.__new__(self.module.MmuAcePatcher)
+        patcher.ace_controller = self.controller
+        patcher.ace = self.controller.ace
+        self.sent = []
+
+        async def send(method, params):
+            self.sent.append((method, dict(params)))
+
+        patcher.dryer._send_request = send
+        self._run = asyncio.run
+        return patcher.dryer
+
+    def test_heater_is_named_by_hub_id(self):
+        dryer = self._dryer([1])
+
+        objects = dryer.heater_objects()
+
+        self.assertIn("heater_generic mmu1", objects)
+        self.assertNotIn("heater_generic mmu0", objects)
+        self.assertEqual(objects["heater_generic mmu1"]["index"], 1)
+
+    def test_heater_target_starts_the_hub_with_that_id(self):
+        dryer = self._dryer([1])
+
+        self._run(dryer.on_gcode_set_heater_temperature({"HEATER": "mmu1", "TARGET": "45"}, None))
+
+        self.assertEqual([(m, p["id"]) for m, p in self.sent], [("filament_hub/start_drying", 1)])
+
+    def test_mmu_dryer_accepts_a_connected_hub_id(self):
+        dryer = self._dryer([1])
+
+        self._run(dryer.on_gcode_mmu_dryer({"UNIT": "1", "TEMP": "50"}, None))
+
+        self.assertEqual([(m, p["id"]) for m, p in self.sent], [("filament_hub/start_drying", 1)])
+
+    def test_unknown_unit_is_refused_on_every_path(self):
+        dryer = self._dryer([0])
+        calls = [
+            dryer.on_gcode_mmu_dryer({"UNIT": "2", "TEMP": "50"}, None),
+            dryer.on_gcode_dryer_start({"UNIT": "2"}, None),
+            dryer.on_gcode_dryer_stop({"UNIT": "2"}, None),
+            dryer.on_gcode_dryer_fan_speed({"UNIT": "2", "SPEED": "4000"}, None),
+            dryer.on_gcode_set_heater_temperature({"HEATER": "mmu2", "TARGET": "45"}, None),
+            dryer.on_gcode_set_heater_temperature({"HEATER": "mmu2", "TARGET": "0"}, None),
+        ]
+        with self.assertLogs(level="WARNING") as logs:
+            for call in calls:
+                self._run(call)
+
+        self.assertEqual(self.sent, [])
+        self.assertEqual(sum("UNIT=2" in line for line in logs.output), len(calls))
