@@ -114,6 +114,47 @@ class MmuUnitStatus:
     dryer_humidity: int = 0
 
 @dataclass
+class MmuDryerStatus:
+    """The hub's dryer_status, in the units clients use."""
+    status: str = "stop"  # "stop", "drying", "heater_err"
+    target_temp: int = 0
+    duration: int = 0  # minutes the run was started with (0 when stopped)
+    remaining: Optional[int] = None  # minutes, rounded up; None if the hub sent no remain_time
+
+    @property
+    def drying(self) -> bool:
+        return self.status == "drying"
+
+def dryer_status_from_unit(unit) -> MmuDryerStatus:
+    """Map an ACE unit's dryer_status dict (GoKlipper filament_hubs[i]) to
+    MmuDryerStatus. remain_time is in seconds; remaining is minutes, rounded up."""
+    dryer = getattr(unit, "dryer", None) or {}
+    remain_seconds = dryer.get("remain_time")
+    return MmuDryerStatus(
+        status=dryer.get("status", "stop"),
+        target_temp=dryer.get("target_temp", 0),
+        duration=dryer.get("duration", 0),
+        remaining=-(-int(remain_seconds) // 60) if remain_seconds is not None else None,
+    )
+
+@dataclass
+class MmuDryerHeaterStatus:
+    """heater_generic mmuN: the ACE dryer as a heater (Fluidd/Mainsail Power and Target)."""
+    temperature: int
+    index: int
+    target: int
+    power: int
+    dryer_status: str
+    dryer_duration: int  # minutes the run was started with (0 when stopped)
+    dryer_remaining: int  # minutes
+
+@dataclass
+class MmuHumiditySensorStatus:
+    """temperature_sensor mmuN_humidity: humidity shown as a sensor reading."""
+    temperature: int
+    index: int
+
+@dataclass
 class MmuToolStatus:
     material: str
     temp: int
@@ -1607,7 +1648,8 @@ class MmuAceController:
 
         # Add dryer status if available
         if hasattr(unit, 'dryer') and unit.dryer:
-            status.dryer_status = unit.dryer.get("status", "stop")
+            dryer = dryer_status_from_unit(unit)
+            status.dryer_status = dryer.status
             # GoKlipper reports the ACE temperature and humidity on the hub
             # itself (filament_hubs[i].temp / .humidity) and the remaining
             # time as dryer_status.remain_time, in seconds (duration is in
@@ -1616,10 +1658,9 @@ class MmuAceController:
             temp = getattr(unit, 'temp', None)
             humidity = getattr(unit, 'humidity', None)
             status.dryer_temp = temp if temp is not None else unit.dryer.get("temp", 0)
-            status.dryer_target_temp = unit.dryer.get("target_temp", 0)
-            remain_seconds = unit.dryer.get("remain_time")
+            status.dryer_target_temp = dryer.target_temp
             status.dryer_remaining = (
-                -(-int(remain_seconds) // 60) if remain_seconds is not None
+                dryer.remaining if dryer.remaining is not None
                 else unit.dryer.get("remaining_time", 0)
             )
             status.dryer_humidity = humidity if humidity is not None else unit.dryer.get("humidity", 0)
@@ -3737,24 +3778,20 @@ class MmuAcePatcher:
                 continue
             name = f"mmu{index}"
             if temp_on:
-                dryer = getattr(unit, "dryer", None) or {}
-                drying = dryer.get("status") == "drying"
-                remain_s = dryer.get("remain_time")
-                objects[f"heater_generic {name}"] = {
-                    "temperature": temp,
-                    "index": index,
-                    "target": dryer.get("target_temp", 0) if drying else 0,
-                    "power": 1 if drying else 0,
-                    "dryer_status": dryer.get("status", "stop"),
-                    # Total minutes the hub was started with (0 when stopped).
-                    "dryer_duration": dryer.get("duration", 0),
-                    "dryer_remaining": -(-int(remain_s) // 60) if remain_s is not None else 0,
-                }
+                dryer = dryer_status_from_unit(unit)
+                objects[f"heater_generic {name}"] = asdict(MmuDryerHeaterStatus(
+                    temperature=temp,
+                    index=index,
+                    target=dryer.target_temp if dryer.drying else 0,
+                    power=1 if dryer.drying else 0,
+                    dryer_status=dryer.status,
+                    dryer_duration=dryer.duration,
+                    dryer_remaining=dryer.remaining or 0,
+                ))
             humidity = getattr(unit, "humidity", None)
             if humidity_on and humidity is not None:
-                objects[f"temperature_sensor {name}_humidity"] = {
-                    "temperature": humidity, "index": index,
-                }
+                objects[f"temperature_sensor {name}_humidity"] = asdict(
+                    MmuHumiditySensorStatus(temperature=humidity, index=index))
         return objects
 
     def patch_status(self, status: dict, is_subscription_update: bool = False,
