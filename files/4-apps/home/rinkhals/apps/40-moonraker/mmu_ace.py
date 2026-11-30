@@ -578,6 +578,8 @@ class MmuAceController:
         # re-entered (via reinit()); without tracking, overlapping retry loops
         # would both poll query_objects for up to ~20s.
         self._plan_load_task: Optional[asyncio.Task] = None
+        # The hub re-read after a reconnect; a newer reconnect replaces it.
+        self._reconnect_resync_task: Optional[asyncio.Task] = None
         self._status_update_delay = 0.2  # 200ms debounce for rapid commands
         self._throttle_delay = 0.3  # 300ms minimum delay between updates (max 3/sec)
         self._pending_update = False  # Flag to track if update is needed
@@ -1029,8 +1031,10 @@ class MmuAceController:
             if not self._has_filament_hub_data(result):
                 # Gone again. The push path disables it; nothing to rebuild here.
                 return
-            logging.info("[mmu_ace] Re-reading ACE slots after reconnect")
+            before = self._last_gate_fingerprint
             await self._handle_mmu_ace_status_update({"filament_hub": result["filament_hub"]}, 0.0)
+            if self._last_gate_fingerprint != before:
+                logging.info("[mmu_ace] ACE slots updated after reconnect")
 
     async def _handle_mmu_ace_status_update(self, status: Dict[str, Any], _: float):
         if "filament_hub" in status:
@@ -1374,7 +1378,9 @@ class MmuAceController:
         if ace.units and not ace.enabled:
             logging.info("[mmu_ace] ACE reconnected — re-enabling")
             ace.enabled = True
-            self._spawn(self._resync_after_reconnect())
+            if self._reconnect_resync_task is not None and not self._reconnect_resync_task.done():
+                self._reconnect_resync_task.cancel()
+            self._reconnect_resync_task = self._spawn(self._resync_after_reconnect())
 
         # Restore the previous tool-to-gate map if it still matches the
         # current topology (same tool count, and every entry points at a gate

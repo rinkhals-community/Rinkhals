@@ -677,9 +677,19 @@ class MmuAceReconnectResyncTests(unittest.IsolatedAsyncioTestCase):
         self.controller.ace = self.module.MmuAce()
         self.controller._handle_status_update = lambda *a, **kw: None
 
-        # Keep what the controller schedules so the test can run it.
+        # Keep what the controller schedules so the test can run it, and hand
+        # back a task stand-in that records whether it was cancelled.
         self.spawned = []
-        self.controller._spawn = lambda coro: self.spawned.append(coro)
+        self.tasks = []
+
+        def spawn(coro):
+            self.spawned.append(coro)
+            task = types.SimpleNamespace(cancelled=False, done=lambda: False)
+            task.cancel = lambda: setattr(task, "cancelled", True)
+            self.tasks.append(task)
+            return task
+
+        self.controller._spawn = spawn
 
         self.hub_now = self._hub("ready")
         self.queries = 0
@@ -756,6 +766,32 @@ class MmuAceReconnectResyncTests(unittest.IsolatedAsyncioTestCase):
         # disable anything on its own.
         self.assertTrue(self.controller.ace.enabled)
         self.assertEqual(self._gate_state()[0], [self.module.GATE_EMPTY] * 4)
+
+    async def test_a_new_reconnect_cancels_the_previous_resync(self):
+        # An ACE that flaps faster than the resync window must not stack re-reads.
+        await self.controller._handle_mmu_ace_status_update(
+            {"filament_hub": self._hub("empty")}, 0.0
+        )
+        await self.controller._handle_mmu_ace_status_update(
+            {"filament_hub": {"filament_hubs": None}}, 0.0
+        )
+        await self.controller._handle_mmu_ace_status_update(
+            {"filament_hub": self._hub("empty")}, 0.0
+        )
+
+        self.assertEqual([task.cancelled for task in self.tasks], [True, False])
+
+    async def test_a_resync_that_changes_nothing_logs_nothing(self):
+        await self.controller._handle_mmu_ace_status_update(
+            {"filament_hub": self._hub("empty")}, 0.0
+        )
+        with self.assertLogs(level="INFO") as logs:
+            await self._run_spawned()
+
+        updated = [m for m in logs.output if "after reconnect" in m]
+        # Two re-reads: the first finds the slots ready, the second finds nothing new.
+        self.assertEqual(self.queries, 2)
+        self.assertEqual(len(updated), 1, logs.output)
 
     async def test_no_resync_on_an_ordinary_update(self):
         self.controller.ace.enabled = True
