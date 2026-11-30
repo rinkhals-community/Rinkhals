@@ -113,11 +113,28 @@ class MmuAceDryer:
             ("/server/filament_hub/set_fan_speed", ['POST'], self.handle_set_fan_speed),
         ]
 
+    # ACE units
+
+    def _unit_ids(self) -> list:
+        """Hub ids of the connected ACE units (GoKlipper filament_hubs[i].id).
+        mmuN, UNIT=N and the id sent to the hub are all this number."""
+        units = getattr(self._get_ace(), "units", None) or []
+        return [getattr(unit, "id", index) for index, unit in enumerate(units)]
+
+    def _is_connected(self, command: str, unit: int) -> bool:
+        """True if an ACE with hub id `unit` is connected; warns otherwise."""
+        ids = self._unit_ids()
+        if unit in ids:
+            return True
+        logging.warning(
+            f"{command} UNIT={unit}: no such ACE (connected: {ids or 'none'}, UNIT is the 0-based hub id)")
+        return False
+
     # Published objects
 
     def heater_objects(self) -> dict:
-        """Klipper-style objects, one set per ACE unit, named by 0-based index
-        (mmu0, mmu1, ...), so Fluidd and Mainsail list each ACE in their
+        """Klipper-style objects, one set per ACE unit, named by its 0-based hub
+        id (mmu0, mmu1, ...), so Fluidd and Mainsail list each ACE in their
         temperature panels and can graph it: heater_generic mmuN (temperature,
         dryer target and on/off, plus index and dryer time), and
         temperature_sensor mmuN_humidity when humidity is enabled."""
@@ -125,10 +142,11 @@ class MmuAceDryer:
         if ace is None or not getattr(ace, "enabled", True) or not getattr(ace, "units", None):
             return {}
         objects = {}
-        for index, unit in enumerate(ace.units):
+        for position, unit in enumerate(ace.units):
             temp = getattr(unit, "temp", None)
             if temp is None:
                 continue
+            index = getattr(unit, "id", position)
             name = f"mmu{index}"
             if self.temperature_sensors_enabled:
                 dryer = dryer_status_from_unit(unit)
@@ -196,11 +214,6 @@ class MmuAceDryer:
         if duration <= 0 or temp <= 0:
             logging.warning(f"MMU_DRYER needs DURATION and TEMP above 0 (got {duration}, {temp})")
             return None
-        unit_count = len(getattr(self._get_ace(), "units", None) or [])
-        if not 0 <= unit < unit_count:
-            logging.warning(
-                f"MMU_DRYER UNIT={unit}: no such ACE ({unit_count} connected, UNIT is 0-based)")
-            return None
         await self.on_gcode_dryer_start(
             {"UNIT": str(unit), "DURATION": str(duration), "TEMP": str(temp)}, delegate)
         return None
@@ -247,6 +260,8 @@ class MmuAceDryer:
         duration = self._arg_int("DURATION", args, default=self.dryer_duration)  # minutes
         temp = self._arg_int("TEMP", args, default=DEFAULT_DRYER_TEMP)
         fan_speed = self._arg_int("FAN_SPEED", args, default=0)
+        if not self._is_connected("MMU_DRYER_START", unit):
+            return
 
         params = {
             "id": unit,
@@ -264,6 +279,8 @@ class MmuAceDryer:
     async def on_gcode_dryer_stop(self, args: dict[str, str | None], delegate):
         """Stop dryer: MMU_DRYER_STOP UNIT=0"""
         unit = self._arg_int("UNIT", args, default=0)
+        if not self._is_connected("MMU_DRYER_STOP", unit):
+            return
 
         try:
             await self._send_request("filament_hub/stop_drying", {"id": unit})
@@ -275,6 +292,8 @@ class MmuAceDryer:
         """Adjust fan: MMU_DRYER_FAN_SPEED UNIT=0 SPEED=4000"""
         unit = self._arg_int("UNIT", args, default=0)
         speed = self._arg_int("SPEED", args)
+        if not self._is_connected("MMU_DRYER_FAN_SPEED", unit):
+            return
 
         try:
             await self._send_request(
