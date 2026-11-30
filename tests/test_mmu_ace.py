@@ -5447,3 +5447,42 @@ class MmuDryerDurationCommandTests(ControllerTestBase):
         patcher = self._patcher()
         asyncio.run(patcher._on_gcode_mmu_dryer_duration({"DURATION": "0"}, None))
         self.assertEqual(patcher.dryer_duration, 120)
+
+
+class MmuDryerCommandTests(ControllerTestBase):
+    """MMU_DRYER DURATION=<min> TEMP=<°C> is handled on the Moonraker side, so
+    Fluidd's macro button (sent through Moonraker) starts the dryer. A Klipper
+    macro cannot call MMU_DRYER_START itself: GoKlipper does not know it."""
+
+    def _patcher(self):
+        patcher = self.module.MmuAcePatcher.__new__(self.module.MmuAcePatcher)
+        patcher.ace_controller = self.controller
+        patcher.ace = self.controller.ace
+        patcher.dryer_duration = 120
+        self.starts = []
+
+        async def start(args, delegate):
+            self.starts.append(dict(args))
+
+        patcher._on_gcode_dryer_start = start
+        return patcher
+
+    def test_starts_the_dryer_with_the_given_duration_and_temp(self):
+        import asyncio
+        patcher = self._patcher()
+        result = asyncio.run(patcher._on_gcode_mmu_dryer({"DURATION": "1", "TEMP": "40"}, None))
+        self.assertIsNone(result)
+        self.assertEqual(self.starts, [{"UNIT": "0", "DURATION": "1", "TEMP": "40"}])
+
+    def test_defaults_to_the_configured_duration_and_45_degrees(self):
+        import asyncio
+        patcher = self._patcher()
+        patcher.dryer_duration = 90
+        asyncio.run(patcher._on_gcode_mmu_dryer({}, None))
+        self.assertEqual(self.starts, [{"UNIT": "0", "DURATION": "90", "TEMP": "45"}])
+
+    def test_unit_can_be_chosen(self):
+        import asyncio
+        patcher = self._patcher()
+        asyncio.run(patcher._on_gcode_mmu_dryer({"UNIT": "1", "DURATION": "30", "TEMP": "50"}, None))
+        self.assertEqual(self.starts, [{"UNIT": "1", "DURATION": "30", "TEMP": "50"}])

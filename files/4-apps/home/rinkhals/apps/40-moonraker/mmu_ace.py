@@ -2511,6 +2511,7 @@ class MmuAcePatcher:
             "MMU_GATE_SKUS": self._on_gcode_mmu_gate_skus,
             "MMU_RECOVER": self._on_gcode_mmu_recover,
             "MMU_DRYER_START": self._on_gcode_dryer_start,
+            "MMU_DRYER": self._on_gcode_mmu_dryer,
             "MMU_DRYER_DURATION": self._on_gcode_mmu_dryer_duration,
             "SET_HEATER_TEMPERATURE": self._on_gcode_set_heater_temperature,
             "MMU_DRYER_STOP": self._on_gcode_dryer_stop,
@@ -3522,6 +3523,22 @@ class MmuAcePatcher:
             spool_id = None,  # already handled above
             speed_override = self._get_gcode_arg_int("SPEED_OVERRIDE", args, default=gate.speed_override),
         )
+
+    async def _on_gcode_mmu_dryer(self, args: dict[str, str | None], delegate):
+        """MMU_DRYER [UNIT=0] [DURATION=<minutes>] [TEMP=<celsius>]
+
+        Handled here so it works from the UI macro buttons: those are sent
+        through Moonraker. A Klipper macro of the same name only exists so
+        Fluidd and Mainsail list the parameters; GoKlipper cannot run
+        MMU_DRYER_START from inside a macro because it does not know it.
+        """
+        unit = self._get_gcode_arg_int("UNIT", args, default=0)
+        duration = self._get_gcode_arg_int(
+            "DURATION", args, default=getattr(self, "dryer_duration", 120))
+        temp = self._get_gcode_arg_int("TEMP", args, default=45)
+        await self._on_gcode_dryer_start(
+            {"UNIT": str(unit), "DURATION": str(duration), "TEMP": str(temp)}, delegate)
+        return None
 
     async def _on_gcode_mmu_dryer_duration(self, args: dict[str, str | None], delegate):
         """Set the dryer run length (minutes) for later starts:
