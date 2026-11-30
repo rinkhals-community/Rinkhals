@@ -9,7 +9,7 @@ The ACE Pro has a built-in filament dryer. Rinkhals exposes it as a heater named
 - Type a temperature in **Target** and press Enter to start the dryer at that temperature.
 - Set **Target** to `0` to stop it.
 
-The run length comes from the `dryer_duration` setting (default 120 minutes).
+The run length comes from the `dryer_duration` setting (default 120 minutes, see [Settings](#settings)).
 
 **Console or macro:**
 
@@ -57,13 +57,13 @@ The heater row shows:
 
 - **Temperature**: current hub temperature.
 - **Target**: the setpoint (0 when stopped).
-- **Power**: 100 % while drying, 0 when stopped.
+- **Power**: 100 % while drying, 0 when stopped. This is on/off only: the ACE does not report how hard its heater works, so it stays at 100 % even while holding temperature.
 
 Moonraker also reports these fields on the object `heater_generic mmu0`:
 
 | Field | Meaning |
 | --- | --- |
-| `dryer_status` | `drying` or `stop` |
+| `dryer_status` | `drying`, `stop`, or `heater_err` when the ACE reports a heater fault |
 | `dryer_duration` | Total minutes of the current run (0 when stopped) |
 | `dryer_remaining` | Minutes left |
 
@@ -73,9 +73,28 @@ Query it with:
 curl -s "http://<printer>:7125/printer/objects/query?heater_generic%20mmu0"
 ```
 
+## Settings
+
+Set these under `[mmu_ace]` in `moonraker.custom.conf`:
+
+```ini
+[mmu_ace]
+dryer_duration: 120
+temperature_sensor: True
+humidity_sensor: False
+```
+
+| Setting | Default | What it does |
+| --- | --- | --- |
+| `dryer_duration` | `120` | Run length in minutes when a start gives no `DURATION` (heater row Target, `SET_HEATER_TEMPERATURE`, `MMU_DRYER` without `DURATION`). |
+| `temperature_sensor` | `True` | Publish `heater_generic mmuN` for each ACE. `False` removes the heater row, its graph line and starting from **Target**; the `MMU_DRYER*` commands still work. |
+| `humidity_sensor` | `False` | Also publish `temperature_sensor mmuN_humidity`, with the humidity in percent as its reading. Off by default because the ACE Pro reports 0. |
+
+Reboot the printer after changing them (touch screen or power cycle). Restarting only Moonraker leaves GoKlipper unresponsive until the printer is power-cycled.
+
 ## Limits
 
 - **Duration** is in whole minutes. The ACE's maximum run length is not confirmed; runs of 120 and 240 minutes have been seen on the hub.
-- **Humidity:** the ACE Pro reports humidity as 0, so no humidity is shown.
+- **Humidity:** the ACE Pro reports humidity as 0, so no humidity is shown unless `humidity_sensor` is on.
 - **Restarts:** a dryer run is not restored after a Klipper or Moonraker restart. Start it again if needed.
 - **Happy Hare:** the dryer is not part of Happy Hare; these are Rinkhals commands.
