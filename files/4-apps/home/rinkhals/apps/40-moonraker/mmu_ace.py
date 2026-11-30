@@ -2430,7 +2430,6 @@ class MmuAcePatcher:
         self.humidity_sensors_enabled = config.getboolean("humidity_sensor", False)
         # Minutes a dryer run lasts when a start does not give DURATION.
         self.dryer_duration = config.getint("dryer_duration", 120)
-        self.kobra.register_objects_list_provider(self._temperature_sensor_names)
         self.kobra.register_status_patcher(self._add_ace_sensors_to_heaters)
 
         host = config.get("host", None)
@@ -3752,7 +3751,9 @@ class MmuAcePatcher:
         return status
 
     def _temperature_sensor_names(self) -> list:
-        """Object names _temperature_sensor_objects() publishes, for objects/list."""
+        """Object names _temperature_sensor_objects() publishes. They go into the
+        heaters lists, and kobra.py lists the names a patcher added there in
+        objects/list."""
         return list(self._temperature_sensor_objects())
 
     def _temperature_sensor_objects(self) -> dict:
