@@ -43,7 +43,7 @@ from ..common import WebRequest, APITransport, RequestType
 from .mmu_ace_spool_store import MmuAceSpoolStore
 from .mmu_ace_sku import SkuFormat, parse_sku_id_formats
 from .mmu_ace_spool_matcher import MmuAceSpoolMatcher, SpoolmanUnavailable
-from .mmu_ace_dryer import DEFAULT_DRYER_DURATION, MmuAceDryer, dryer_status_from_unit
+from .mmu_ace_dryer import DEFAULT_DRYER_DURATION, MmuAceDryer, MmuDryerState, dryer_status_from_unit
 
 if TYPE_CHECKING:
     FlexCallback = Callable[..., Optional[Coroutine]]
@@ -106,7 +106,7 @@ class MmuUnitStatus:
     has_bypass: bool
     multi_gear: bool
     # Dryer Status
-    dryer_status: str = "stop"  # "stop", "drying", "heater_err"
+    dryer_status: str = MmuDryerState.STOP  # an MmuDryerState, or an unknown hub string as sent
     dryer_temp: int = 0
     dryer_target_temp: int = 0
     dryer_remaining: int = 0  # minutes
@@ -1570,7 +1570,7 @@ class MmuAceController:
             filament_always_gripped=False,
             has_bypass=False,
             multi_gear=False,
-            dryer_status="stop",
+            dryer_status=MmuDryerState.STOP,
             dryer_temp=0,
             dryer_target_temp=0,
             dryer_remaining=0,

@@ -10,6 +10,7 @@ no Moonraker imports.
 import logging
 
 from dataclasses import dataclass, asdict
+from enum import StrEnum
 from typing import Any, Awaitable, Callable, Optional
 
 
@@ -17,17 +18,33 @@ DEFAULT_DRYER_DURATION = 120  # minutes, when a start gives no DURATION
 DEFAULT_DRYER_TEMP = 45  # °C (PLA); 55 for PETG, 65 for ABS
 
 
+class MmuDryerState(StrEnum):
+    """dryer_status.status values the ACE hub sends. Members are plain strings,
+    so they compare equal to and serialize as the hub's own text."""
+    STOP = "stop"
+    DRYING = "drying"
+    HEATER_ERR = "heater_err"
+
+    @classmethod
+    def parse(cls, raw) -> str:
+        """The member for raw, or raw unchanged if the hub sent something new."""
+        try:
+            return cls(raw)
+        except ValueError:
+            return raw
+
+
 @dataclass
 class MmuDryerStatus:
     """The hub's dryer_status, in the units clients use."""
-    status: str = "stop"  # "stop", "drying", "heater_err"
+    status: str = MmuDryerState.STOP  # an MmuDryerState, or an unknown hub string as sent
     target_temp: int = 0
     duration: int = 0  # minutes the run was started with (0 when stopped)
     remaining: Optional[int] = None  # minutes, rounded up; None if the hub sent no remain_time
 
     @property
     def drying(self) -> bool:
-        return self.status == "drying"
+        return self.status == MmuDryerState.DRYING
 
 
 def dryer_status_from_unit(unit) -> MmuDryerStatus:
@@ -36,7 +53,7 @@ def dryer_status_from_unit(unit) -> MmuDryerStatus:
     dryer = getattr(unit, "dryer", None) or {}
     remain_seconds = dryer.get("remain_time")
     return MmuDryerStatus(
-        status=dryer.get("status", "stop"),
+        status=MmuDryerState.parse(dryer.get("status", MmuDryerState.STOP)),
         target_temp=dryer.get("target_temp", 0),
         duration=dryer.get("duration", 0),
         remaining=-(-int(remain_seconds) // 60) if remain_seconds is not None else None,
