@@ -1,4 +1,5 @@
 import os
+import copy
 import uuid
 import json
 import re
@@ -253,7 +254,6 @@ class Kobra:
     # GCode handlers
     gcode_handlers: dict[str, FlexCallback] = {}
     status_patchers: List[Callable[..., dict]] = []
-    objects_list_providers: List[Callable[[], list]] = []
     print_data_patchers: List[Callable[[dict], dict]] = []
 
     def __init__(self, config):
@@ -1038,13 +1038,36 @@ class Kobra:
     # patcher(status: dict, is_subscription_update: bool, requested: Optional[set]) -> dict
     # requested is None when the caller cannot know what the client asked for
     # (add everything), or the set of requested object names (add only those).
-    # Callables returning extra object names (e.g. one temperature_sensor per ACE
-    # unit) to add to the objects/list response. Called at each list request.
-    def register_objects_list_provider(self, provider: Callable[[], list]):
-        self.objects_list_providers.append(provider)
-
     def register_status_patcher(self, patcher: Callable[..., dict]):
         self.status_patchers.append(patcher)
+
+    def _heater_names_added_by_patchers(self, heaters) -> list:
+        """Heater and sensor names our status patchers add to the heaters object
+        (e.g. mmu_ace's heater_generic mmuN), for the objects/list response.
+
+        Only names a patcher adds are returned: names GoKlipper itself reports
+        are not offered unverified, as subscribing to an absent object can
+        panic it. The objects/list wrapper sits inside the one that runs the
+        patchers on queries, so they are run here on a copy.
+        """
+        if not isinstance(heaters, dict):
+            return []
+        keys = ('available_heaters', 'available_sensors')
+        reported = set()
+        for key in keys:
+            if isinstance(heaters.get(key), list):
+                reported.update(heaters[key])
+        status = {'heaters': copy.deepcopy(heaters)}
+        for patcher in self.status_patchers:
+            status = patcher(status, False, {'heaters'})
+        patched = status.get('heaters') if isinstance(status, dict) else None
+        added = []
+        for key in keys:
+            names = patched.get(key) if isinstance(patched, dict) else None
+            for name in names if isinstance(names, list) else []:
+                if name not in reported and name not in added:
+                    added.append(name)
+        return added
 
     def register_print_data_patcher(self, patcher: Callable[[dict], dict]):
         self.print_data_patchers.append(patcher)
@@ -1773,16 +1796,6 @@ class Kobra:
                         "mmu_machine",
                         MMU_SOFTWARE_VARS_OBJECT
                     ]
-                    for provider in self.objects_list_providers:
-                        try:
-                            extra_names = provider()
-                        except Exception as e:
-                            logging.warning(f'[Kobra] objects list provider failed: {e}')
-                            continue
-                        for name in extra_names:
-                            if name not in objects:
-                                objects.append(name)
-
                     # For KS1M: Do not expose motion_report to avoid GoKlipper panic:
                     # "interface conversion: interface {} is chelper._Ctype_struct_pull_move, not *chelper._Ctype_struct_pull_movegoroutine"
                     # For other models, insert motion_report at same position as before to avoid any regression
@@ -1807,14 +1820,16 @@ class Kobra:
                         web_request.endpoint = 'objects/query'
                         args = web_request.get_args()
                         args.clear()
-                        args['objects'] = { 'heaters': ['available_heaters'] }
+                        args['objects'] = { 'heaters': ['available_heaters', 'available_sensors'] }
                         heater_result = await original_request(me, web_request)
-                        available_heaters = heater_result.get('status', {}).get(
-                            'heaters', {}
-                        ).get('available_heaters', [])
+                        heaters = heater_result.get('status', {}).get('heaters', {})
+                        available_heaters = heaters.get('available_heaters', [])
                         if (isinstance(available_heaters, list) and
                                 'chamber_temp' in available_heaters):
                             objects.append("chamber_temp")
+                        for name in self._heater_names_added_by_patchers(heaters):
+                            if name not in objects:
+                                objects.append(name)
                     except Exception as e:
                         # Fail closed. A missing chamber tile is preferable to advertising an
                         # unverified object that a client will immediately subscribe to.

@@ -4884,7 +4884,7 @@ class MmuAceMultiUnitSensorTests(unittest.TestCase):
         })
         self.assertNotIn("temperature_sensor ace", status)
 
-    def test_objects_list_names_follow_the_units(self):
+    def test_sensor_names_follow_the_units(self):
         units = [types.SimpleNamespace(id=0, temp=32, humidity=0),
                  types.SimpleNamespace(id=1, temp=28, humidity=0)]
         patcher = self._make_patcher(units)
@@ -4892,7 +4892,7 @@ class MmuAceMultiUnitSensorTests(unittest.TestCase):
         self.assertEqual(patcher._temperature_sensor_names(),
                          ["heater_generic mmu0", "heater_generic mmu1"])
 
-    def test_objects_list_includes_humidity_when_enabled(self):
+    def test_sensor_names_include_humidity_when_enabled(self):
         units = [types.SimpleNamespace(id=0, temp=32, humidity=0)]
         patcher = self._make_patcher(units)
         units[0].humidity = 40
@@ -4978,7 +4978,7 @@ class MmuMachineUnitsTests(ControllerTestBase):
         self.assertEqual(status["temperature_sensor mmu2_humidity"],
                          {"temperature": 55, "index": 2})
 
-    def test_objects_list_names_cover_all_four_units(self):
+    def test_sensor_names_cover_all_four_units(self):
         patcher = self._patcher(4)
         for unit in self.controller.ace.units:
             unit.temp = 30
