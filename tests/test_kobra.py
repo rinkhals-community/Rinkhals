@@ -322,7 +322,7 @@ class KobraObjectsListPatchTests(unittest.IsolatedAsyncioTestCase):
             requests[-1],
             (
                 "objects/query",
-                {"objects": {"heaters": ["available_heaters", "available_sensors"]}},
+                {"objects": {"heaters": ["available_heaters"]}},
             ),
         )
 
@@ -378,6 +378,26 @@ class KobraObjectsListPatchTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(objects.count("heater_generic mmu0"), 1)
         self.assertIn("temperature_sensor mmu0_humidity", objects)
+
+    async def test_patcher_names_are_listed_when_the_heaters_answer_is_already_patched(self):
+        # On the printer, patch_status_updates' wrapper patches the heaters
+        # answer before objects/list sees it, so the ACE names arrive in the
+        # reported lists already.
+        def add_ace(status, is_subscription_update=False, requested=None):
+            heaters = status["heaters"]
+            for key in ("available_heaters", "available_sensors"):
+                if "heater_generic mmu0" not in heaters[key]:
+                    heaters[key] = heaters[key] + ["heater_generic mmu0"]
+            return status
+        self.kobra.status_patchers = [add_ace]
+
+        objects, _requests = await self._objects_for(
+            "KS1", "2.7.2.7",
+            available_heaters=["heater_bed", "extruder", "heater_generic mmu0"],
+            available_sensors=["heater_bed", "extruder", "heater_generic mmu0"],
+        )
+
+        self.assertEqual(objects.count("heater_generic mmu0"), 1)
 
     async def test_reported_sensors_no_patcher_added_are_not_listed(self):
         # Only names our patchers add are offered: subscribing to an object
