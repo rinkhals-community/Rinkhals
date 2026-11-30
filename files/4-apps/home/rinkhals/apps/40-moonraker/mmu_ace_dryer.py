@@ -53,7 +53,7 @@ def dryer_status_from_unit(unit) -> MmuDryerStatus:
     dryer = getattr(unit, "dryer", None) or {}
     remain_seconds = dryer.get("remain_time")
     return MmuDryerStatus(
-        status=MmuDryerState.parse(dryer.get("status", MmuDryerState.STOP)),
+        status=MmuDryerState.parse(dryer.get("status") or MmuDryerState.STOP),
         target_temp=dryer.get("target_temp", 0),
         duration=dryer.get("duration", 0),
         remaining=-(-int(remain_seconds) // 60) if remain_seconds is not None else None,
