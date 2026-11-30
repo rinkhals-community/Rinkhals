@@ -3213,6 +3213,15 @@ class MmuAceSkuSpoolIdTests(MatcherTestBase):
         self.assertEqual(matcher.sku_spool_id, frozenset({"openspool", "spoolkid_ac"}))
         self.assertTrue(matcher.sku_spool_id_enabled)
 
+    def test_the_auto_match_mode_is_an_enum_member(self):
+        mode = self.module.SpoolAutoMatch
+        for raw, expected in (("latest", mode.LATEST), ("unique", mode.UNIQUE),
+                              ("off", mode.OFF), ("bogus", mode.OFF)):
+            with self.subTest(raw=raw):
+                matcher = self.module.MmuAceSpoolMatcher(self.server, raw)
+                self.assertIs(matcher.mode, expected)
+        self.assertEqual(self.module.MmuAceSpoolMatcher.MODES, tuple(mode))
+
     # --- spoolkid_ac -------------------------------------------------------------
 
     async def test_a_spoolkid_sku_binds_under_spoolkid_ac(self):
