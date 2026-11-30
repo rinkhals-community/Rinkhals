@@ -90,7 +90,9 @@ humidity_sensor: False
 | `temperature_sensor` | `True` | Publish `heater_generic mmuN` for each ACE. `False` removes the heater row, its graph line and starting from **Target**; the `MMU_DRYER*` commands still work. |
 | `humidity_sensor` | `False` | Also publish `temperature_sensor mmuN_humidity`, with the humidity in percent as its reading. Off by default because the ACE Pro reports 0. |
 
-Reboot the printer after changing them (touch screen or power cycle). Restarting only Moonraker leaves GoKlipper unresponsive until the printer is power-cycled.
+Reboot the printer after changing them (touch screen or power cycle). On the Kobra S1, do not restart only Moonraker; GoKlipper stops responding until the printer is power-cycled.
+
+For the ACE's print-start auto-feed settings (`auto_feed`, `auto_feed_length`, `auto_feed_speed`), see the [FAQ](../faq.md#does-rinkhals-feed-filament-from-the-ace-at-print-start).
 
 ## Limits
 
