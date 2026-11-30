@@ -111,12 +111,6 @@ class MmuUnitStatus:
     dryer_humidity: int = 0
 
 @dataclass
-class MmuMachineStatus:
-    num_units: int
-    unit_0: MmuUnitStatus
-    unit_1: MmuUnitStatus
-
-@dataclass
 class MmuToolStatus:
     material: str
     temp: int
@@ -179,7 +173,8 @@ class MmuStatus:
 @dataclass
 class MmuAceStatus:
     mmu: MmuStatus
-    mmu_machine: MmuMachineStatus
+    # num_units plus unit_0 .. unit_<n-1> (MmuUnitStatus); see get_machine_status.
+    mmu_machine: dict
 
 # Happy Hare's settings macro. Mainsail's Tool Mapping dialog reads
 # automap_strategy from it with no fallback, so without it the dialog throws
@@ -1580,11 +1575,15 @@ class MmuAceController:
             dryer_humidity=0
         )
 
-        return MmuMachineStatus(
-            num_units = len(self.ace.units),
-            unit_0 = self.get_unit_status(self.ace.units[0], 0) if len(self.ace.units) >= 1 else dummy_unit,
-            unit_1 = self.get_unit_status(self.ace.units[1], 1) if len(self.ace.units) >= 2 else dummy_unit,
-        )
+        # unit_0 and unit_1 are always present (dummy when missing); every
+        # further ACE found is added as unit_2, unit_3, ...
+        units = self.ace.units
+        machine = {"num_units": len(units)}
+        for index in range(max(2, len(units))):
+            machine[f"unit_{index}"] = (
+                self.get_unit_status(units[index], index) if index < len(units) else dummy_unit
+            )
+        return machine
 
     def get_unit_status(self, unit: MmuAceUnit, index: int):
         status = MmuUnitStatus(
@@ -3642,15 +3641,7 @@ class MmuAcePatcher:
         # self.selector.reinit()
 
     def get_status(self) -> dict:
-        status = asdict(self.ace_controller.get_status())
-        # MmuMachineStatus only has unit_0/unit_1 fields; add units 2+ so every
-        # ACE found is reported. get_unit_status also sets first_gate per unit.
-        machine = status["mmu_machine"]
-        units = self.ace_controller.ace.units
-        for index in range(2, len(units)):
-            machine[f"unit_{index}"] = asdict(
-                self.ace_controller.get_unit_status(units[index], index))
-        return status
+        return asdict(self.ace_controller.get_status())
 
     def _reset_mmu_status_cache(self):
         """Clear the subscription diff cache (see patch_status()).
