@@ -5013,7 +5013,8 @@ class MmuAceMultiUnitSensorTests(unittest.TestCase):
 
 
 class MmuMachineUnitsTests(ControllerTestBase):
-    """Seam: MmuAcePatcher.get_status() -> the mmu_machine dict clients read."""
+    """Seam: MmuAceController.get_machine_status() -> the mmu_machine dict
+    clients read (as serialised by asdict in MmuAcePatcher.get_status)."""
 
     def _patcher(self, unit_count):
         self.controller.ace.units = [
@@ -5024,8 +5025,15 @@ class MmuMachineUnitsTests(ControllerTestBase):
         patcher.ace = self.controller.ace
         return patcher
 
+    def _machine(self, unit_count):
+        import dataclasses
+        self._patcher(unit_count)
+        status = self.module.MmuAceStatus(
+            mmu=None, mmu_machine=self.controller.get_machine_status())
+        return dataclasses.asdict(status)["mmu_machine"]
+
     def test_four_units_are_all_reported(self):
-        machine = self._patcher(4).get_status()["mmu_machine"]
+        machine = self._machine(4)
 
         self.assertEqual(machine["num_units"], 4)
         for i in range(4):
@@ -5036,32 +5044,32 @@ class MmuMachineUnitsTests(ControllerTestBase):
         )
 
     def test_one_unit_keeps_the_dummy_unit_1_and_no_unit_2(self):
-        machine = self._patcher(1).get_status()["mmu_machine"]
+        machine = self._machine(1)
 
         self.assertEqual(machine["num_units"], 1)
         self.assertEqual(machine["unit_1"]["num_gates"], 0)
         self.assertNotIn("unit_2", machine)
 
     def test_two_units_report_exactly_unit_0_and_unit_1(self):
-        machine = self._patcher(2).get_status()["mmu_machine"]
+        machine = self._machine(2)
 
         self.assertEqual(machine["num_units"], 2)
         self.assertEqual(machine["unit_1"]["name"], "ACE 2")
         self.assertNotIn("unit_2", machine)
 
     def test_drying_state_is_reported_per_unit_beyond_unit_1(self):
-        patcher = self._patcher(3)
+        self._patcher(3)
         self.controller.ace.units[2].dryer = {
             "status": "drying", "target_temp": 50, "duration": 240, "remain_time": 600,
         }
         self.controller.ace.units[2].temp = 41
 
-        unit = patcher.get_status()["mmu_machine"]["unit_2"]
+        unit = self.controller.get_machine_status()["unit_2"]
 
-        self.assertEqual(unit["dryer_status"], "drying")
-        self.assertEqual(unit["dryer_target_temp"], 50)
-        self.assertEqual(unit["dryer_remaining"], 10)
-        self.assertEqual(unit["dryer_temp"], 41)
+        self.assertEqual(unit.dryer_status, "drying")
+        self.assertEqual(unit.dryer_target_temp, 50)
+        self.assertEqual(unit.dryer_remaining, 10)
+        self.assertEqual(unit.dryer_temp, 41)
 
     def test_humidity_sensor_on_unit_2_appears_only_when_reported(self):
         patcher = self._patcher(3)
