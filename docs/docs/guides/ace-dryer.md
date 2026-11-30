@@ -37,7 +37,7 @@ gcode:
 ```
 
 - `UNIT` (default 0) picks the ACE: `0` is the first, `1` the second, matching the heaters `mmu0`, `mmu1`.
-- `DURATION` (minutes, default 120) sets the run length.
+- `DURATION` (minutes, default 120) sets the run length. Fluidd and Mainsail fill in the macro's default, so the button always sends it and `dryer_duration` is not used there. If you change `dryer_duration`, change `default(120)` in the macro to match.
 - `TEMP` (°C, default 45) sets the target.
 - Run it from the Macros panel, or type `MMU_DRYER UNIT=1 DURATION=90 TEMP=50` in the console.
 - Reboot the printer after editing the file (touch screen or power cycle). Do not use `RESTART` or `FIRMWARE_RESTART`: GoKlipper does not support them and hangs until power-cycled.

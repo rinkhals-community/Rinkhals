@@ -5491,6 +5491,11 @@ class MmuDryerStatusMapperTests(ControllerTestBase):
             dryer = self.module.dryer_status_from_unit(self._unit({"status": raw}))
             self.assertIs(dryer.status, state)
 
+    def test_a_null_hub_state_maps_to_stop(self):
+        dryer = self.module.dryer_status_from_unit(self._unit({"status": None}))
+
+        self.assertIs(dryer.status, self.module.MmuDryerState.STOP)
+
     def test_an_unknown_hub_state_is_kept_as_sent_and_is_not_drying(self):
         dryer = self.module.dryer_status_from_unit(self._unit({"status": "preheat"}))
 
