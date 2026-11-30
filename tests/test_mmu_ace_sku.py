@@ -305,12 +305,6 @@ class MmuAceSkuIdFormatSettingTests(unittest.TestCase):
         self.assertEqual(formats, frozenset({"anycubic_style"}))
         self.assertIn("serial", logs.output[0])
 
-    def test_the_old_serial_value_says_what_replaces_it(self):
-        with self.assertLogs(level="WARNING") as logs:
-            formats = SKU.parse_sku_id_formats("serial")
-        self.assertEqual(formats, frozenset())
-        self.assertIn("openspool, anycubic_style", logs.output[0])
-
     def test_a_parsed_set_is_not_parsed_again(self):
         # spool_id runs on every gate change; a bad name in an already-parsed set
         # must not log each time.
@@ -336,7 +330,7 @@ class MmuAceSkuIdFormatSettingTests(unittest.TestCase):
         self.assertEqual(SKU.SkuIdFormat.SPOOLKID_AC, "spoolkid_ac")
 
     def test_setting_keywords_are_named(self):
-        self.assertEqual([k.value for k in SKU.SkuIdSetting], ["off", "all", "serial"])
+        self.assertEqual([k.value for k in SKU.SkuIdSetting], ["off", "all"])
 
     def test_identify_names_the_format_as_a_member(self):
         cases = {"OS-24": SKU.SkuIdFormat.OPENSPOOL,

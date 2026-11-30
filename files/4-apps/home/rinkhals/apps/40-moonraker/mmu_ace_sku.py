@@ -128,7 +128,6 @@ class SkuIdSetting(StrEnum):
     """Words sku_spool_id takes besides format names."""
     OFF = "off"  # no format (the default)
     ALL = "all"  # every format, including ones added in later releases
-    SERIAL = "serial"  # the retired single value; warned about and ignored
 
 
 SKU_ID_FORMATS = tuple(SkuIdFormat)
@@ -179,10 +178,6 @@ def parse_sku_id_formats(setting) -> frozenset:
             formats.update(SKU_ID_FORMATS)
         elif name in SKU_ID_FORMATS:
             formats.add(SkuIdFormat(name))
-        elif name == SkuIdSetting.SERIAL:
-            # The old single value: say what it became rather than just "unknown".
-            logging.warning("[mmu_ace] sku_spool_id 'serial' was split into named formats "
-                            "and is ignored; use 'openspool, anycubic_style' for what it read")
         else:
             logging.warning(f"[mmu_ace] Ignoring sku_spool_id format '{name}'. "
                             f"Valid: {SkuIdSetting.OFF}, {SkuIdSetting.ALL}, {', '.join(SKU_ID_FORMATS)}")
