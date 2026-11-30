@@ -15,7 +15,7 @@ The run length comes from the `dryer_duration` setting (default 120 minutes).
 
 | Command | What it does |
 | --- | --- |
-| `MMU_DRYER [UNIT=0] DURATION=<min> TEMP=<°C>` | Start a run of `DURATION` minutes (default `dryer_duration`) at `TEMP` °C (default 45). Works from the console and the macro button. |
+| `MMU_DRYER [UNIT=0] DURATION=<min> TEMP=<°C>` | Start a run on ACE `UNIT` (0-based, default 0) of `DURATION` minutes (default `dryer_duration`) at `TEMP` °C (default 45). An ACE that is not connected is refused with a warning. Works from the console and the macro button. |
 | `MMU_DRYER_DURATION DURATION=<min>` | Set the run length for later starts. Not saved across restarts. |
 | `SET_HEATER_TEMPERATURE HEATER=mmu0 TARGET=<°C>` | Start at `TARGET` °C with the current run length. `TARGET=0` stops. |
 | `MMU_DRYER_STOP UNIT=0` | Stop the dryer on unit 0. |
@@ -29,24 +29,26 @@ Add this to `printer.custom.cfg` (or any config file Klipper loads):
 
 ```ini
 [gcode_macro MMU_DRYER]
-description: Dry the ACE: DURATION=minutes TEMP=celsius
+description: Dry an ACE: UNIT=ACE index from 0 DURATION=minutes TEMP=celsius
 gcode:
+    MMU_DRYER_STOP UNIT={params.UNIT|default(0)}
     MMU_DRYER_DURATION DURATION={params.DURATION|default(120)}
-    MMU_DRYER_START UNIT=0 TEMP={params.TEMP|default(45)}
+    MMU_DRYER_START TEMP={params.TEMP|default(45)} UNIT={params.UNIT|default(0)}
 ```
 
+- `UNIT` (default 0) picks the ACE: `0` is the first, `1` the second, matching the heaters `mmu0`, `mmu1`.
 - `DURATION` (minutes, default 120) sets the run length.
 - `TEMP` (°C, default 45) sets the target.
-- Run it from the Macros panel, or type `MMU_DRYER DURATION=90 TEMP=50` in the console.
-- Restart Klipper after editing the file. Moonraker's restart is not enough.
+- Run it from the Macros panel, or type `MMU_DRYER UNIT=1 DURATION=90 TEMP=50` in the console.
+- Reboot the printer after editing the file (touch screen or power cycle). Do not use `RESTART` or `FIRMWARE_RESTART`: GoKlipper does not support them and hangs until power-cycled.
 
-`MMU_DRYER` is handled by Rinkhals in Moonraker, so the macro button and the console both start the dryer. The Klipper macro is there so Fluidd and Mainsail show the `DURATION` and `TEMP` inputs; its body is not what starts the dryer, because GoKlipper cannot run `MMU_DRYER_START` from inside a macro.
+`MMU_DRYER` is handled by Rinkhals in Moonraker, so the macro button and the console both start the dryer. The Klipper macro is there so Fluidd and Mainsail show the `UNIT`, `DURATION` and `TEMP` inputs; its body is not what starts the dryer, because GoKlipper cannot run `MMU_DRYER_START` from inside a macro.
 
 `MMU_DRYER` only starts the dryer when it is sent through Moonraker: the macro button or the console. In a print file, GoKlipper runs the macro body instead, which cannot start the dryer. Use the console or the heater row for that.
 
 When you edit the macro:
 
-- Keep one parameter per line. Fluidd reads one `params.NAME` per line, so a second one on the same line gets no input box.
+- Keep each parameter first on its own line. Fluidd reads only the first `params.NAME` on a line, so a parameter that only appears second gets no input box. That is why `UNIT` has the `MMU_DRYER_STOP` line to itself.
 - Do not use `{% set %}` statements. GoKlipper failed to start (error 11407) with them.
 
 ## Watching a run
