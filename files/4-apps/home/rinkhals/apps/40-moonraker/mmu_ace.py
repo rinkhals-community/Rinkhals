@@ -698,6 +698,7 @@ class MmuAceController:
             logging.info(f"ACE remains disabled: {reason}")
 
         self.ace.enabled = False
+        self._ace_sensors_announced = False
         self.ace.units = [MmuAceUnit(0, "ACE 1")]
         self.ace.tools = []
         self.ace.ttg_map = []
@@ -824,7 +825,8 @@ class MmuAceController:
     def _announce_ace_sensors(self, unit):
         # Moonraker's data store reads heaters.available_sensors once, at
         # klippy_ready, which is before the ACE reports its temperature. Ask it
-        # to read the list again now that a temperature exists (once).
+        # to read the list again now that a temperature exists. Once per ACE
+        # load: set_ace() and _disable_ace() clear the flag.
         if self._ace_sensors_announced or getattr(unit, "temp", None) is None:
             return
         store = self.server.lookup_component("data_store", None)
@@ -892,6 +894,7 @@ class MmuAceController:
 
     def set_ace(self, ace: MmuAce):
         self.ace = ace
+        self._ace_sensors_announced = False
         self._handle_status_update(force=True)
 
         # Cancel a retry loop left over from an earlier set_ace()/reinit() call
@@ -3524,6 +3527,10 @@ class MmuAcePatcher:
             speed_override = self._get_gcode_arg_int("SPEED_OVERRIDE", args, default=gate.speed_override),
         )
 
+    def _default_dryer_duration(self) -> int:
+        """Minutes a dryer run lasts when a start gives no DURATION."""
+        return getattr(self, "dryer_duration", 120)
+
     async def _on_gcode_mmu_dryer(self, args: dict[str, str | None], delegate):
         """MMU_DRYER [UNIT=0] [DURATION=<minutes>] [TEMP=<celsius>]
 
@@ -3534,8 +3541,11 @@ class MmuAcePatcher:
         """
         unit = self._get_gcode_arg_int("UNIT", args, default=0)
         duration = self._get_gcode_arg_int(
-            "DURATION", args, default=getattr(self, "dryer_duration", 120))
+            "DURATION", args, default=self._default_dryer_duration())
         temp = self._get_gcode_arg_int("TEMP", args, default=45)
+        if duration <= 0 or temp <= 0:
+            logging.warning(f"MMU_DRYER needs DURATION and TEMP above 0 (got {duration}, {temp})")
+            return None
         await self._on_gcode_dryer_start(
             {"UNIT": str(unit), "DURATION": str(duration), "TEMP": str(temp)}, delegate)
         return None
@@ -3553,8 +3563,9 @@ class MmuAcePatcher:
 
     async def _on_gcode_set_heater_temperature(self, args: dict[str, str | None], delegate):
         """SET_HEATER_TEMPERATURE HEATER="heater_generic mmuN" TARGET=n: a target
-        above 0 starts the dryer on that unit at that temperature (120 min),
-        0 stops it. Other heaters go to Klipper."""
+        above 0 starts the dryer on that unit at that temperature for the
+        configured run length (dryer_duration, MMU_DRYER_DURATION), 0 stops it.
+        Other heaters go to Klipper."""
         heater = str(args.get("HEATER") or "").strip()
         # Fluidd sends the short name (mmu0); accept the full object name too.
         if heater.startswith("heater_generic "):
@@ -3565,7 +3576,7 @@ class MmuAcePatcher:
         target = self._get_gcode_arg_int("TARGET", args, default=0)
         if target > 0:
             await self._on_gcode_dryer_start(
-                {"UNIT": unit, "DURATION": str(getattr(self, "dryer_duration", 120)),
+                {"UNIT": unit, "DURATION": str(self._default_dryer_duration()),
                  "TEMP": str(target)}, delegate)
         else:
             await self._on_gcode_dryer_stop({"UNIT": unit}, delegate)
@@ -3579,7 +3590,7 @@ class MmuAcePatcher:
         """
         unit = self._get_gcode_arg_int("UNIT", args, default=0)
         duration = self._get_gcode_arg_int(
-            "DURATION", args, default=getattr(self, "dryer_duration", 120))  # minutes
+            "DURATION", args, default=self._default_dryer_duration())  # minutes
         temp = self._get_gcode_arg_int("TEMP", args, default=45)  # Temperature °C (default: PLA)
         fan_speed = self._get_gcode_arg_int("FAN_SPEED", args, default=0)  # Fan speed
 
@@ -4202,7 +4213,7 @@ class MmuAcePatcher:
         """Start ACE dryer (Anycubic N033 protocol)"""
         hub_id = web_request.get_int("id")  # 0 or 1
         fan_speed = web_request.get_int("fan_speed", 0)  # Fan speed, default 0
-        duration = web_request.get_int("duration", getattr(self, "dryer_duration", 120))  # minutes
+        duration = web_request.get_int("duration", self._default_dryer_duration())  # minutes
         temp = web_request.get_int("temp")  # Temperature in °C (required)
 
         params = {

@@ -42,6 +42,8 @@ gcode:
 
 `MMU_DRYER` is handled by Rinkhals in Moonraker, so the macro button and the console both start the dryer. The Klipper macro is there so Fluidd and Mainsail show the `DURATION` and `TEMP` inputs; its body is not what starts the dryer, because GoKlipper cannot run `MMU_DRYER_START` from inside a macro.
 
+`MMU_DRYER` only starts the dryer when it is sent through Moonraker: the macro button or the console. In a print file, GoKlipper runs the macro body instead, which cannot start the dryer. Use the console or the heater row for that.
+
 When you edit the macro:
 
 - Keep one parameter per line. Fluidd reads one `params.NAME` per line, so a second one on the same line gets no input box.

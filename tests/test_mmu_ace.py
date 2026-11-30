@@ -5330,8 +5330,10 @@ class MmuDryerHeaterTests(ControllerTestBase):
         self.assertEqual(calls, ["delegate"])
 
 
-class MmuDryerHeaterShortNameTests(MmuDryerHeaterTests):
+class MmuDryerHeaterShortNameTests(ControllerTestBase):
     """Fluidd sends the short heater name (HEATER=mmu0), not heater_generic mmu0."""
+
+    _patcher = MmuDryerHeaterTests._patcher
 
     def test_short_heater_name_starts_the_dryer(self):
         patcher = self._patcher()
@@ -5486,3 +5488,31 @@ class MmuDryerCommandTests(ControllerTestBase):
         patcher = self._patcher()
         asyncio.run(patcher._on_gcode_mmu_dryer({"UNIT": "1", "DURATION": "30", "TEMP": "50"}, None))
         self.assertEqual(self.starts, [{"UNIT": "1", "DURATION": "30", "TEMP": "50"}])
+
+
+class MmuDryerReviewFixTests(ControllerTestBase):
+    def test_reannounce_flag_resets_when_the_ace_is_loaded_again(self):
+        self.controller._ace_sensors_announced = True
+        self.controller._spawn = lambda coro: coro.close()
+        self.controller.set_ace(self.module.MmuAce())
+        self.assertFalse(self.controller._ace_sensors_announced)
+
+    def test_reannounce_flag_resets_when_the_ace_is_disabled(self):
+        self.controller._ace_sensors_announced = True
+        self.controller._disable_ace("test")
+        self.assertFalse(self.controller._ace_sensors_announced)
+
+    def test_mmu_dryer_rejects_zero_temperature(self):
+        import asyncio
+        patcher = self.module.MmuAcePatcher.__new__(self.module.MmuAcePatcher)
+        patcher.ace_controller = self.controller
+        patcher.dryer_duration = 120
+        starts = []
+
+        async def start(args, delegate):
+            starts.append(args)
+
+        patcher._on_gcode_dryer_start = start
+        asyncio.run(patcher._on_gcode_mmu_dryer({"TEMP": "0"}, None))
+        asyncio.run(patcher._on_gcode_mmu_dryer({"DURATION": "-5", "TEMP": "45"}, None))
+        self.assertEqual(starts, [])
