@@ -5043,12 +5043,23 @@ class MmuMachineUnitsTests(ControllerTestBase):
             [0, 4, 8, 12],
         )
 
-    def test_one_unit_keeps_the_dummy_unit_1_and_no_unit_2(self):
+    def test_one_unit_reports_only_unit_0(self):
+        # Happy Hare's shape: num_units plus unit_0..unit_{n-1}. Fluidd and
+        # Mainsail loop to num_units and check each key, so no placeholder.
         machine = self._machine(1)
 
+        self.assertEqual(set(machine), {"num_units", "unit_0"})
         self.assertEqual(machine["num_units"], 1)
-        self.assertEqual(machine["unit_1"]["num_gates"], 0)
-        self.assertNotIn("unit_2", machine)
+        self.assertEqual(machine["unit_0"]["name"], "ACE 1")
+
+    def test_a_disabled_ace_reports_the_default_unit_only(self):
+        self._patcher(2)
+        self.controller._disable_ace("test")
+
+        machine = self.controller.get_machine_status()
+
+        self.assertEqual(set(machine), {"num_units", "unit_0"})
+        self.assertEqual(machine["unit_0"].name, "ACE 1")
 
     def test_two_units_report_exactly_unit_0_and_unit_1(self):
         machine = self._machine(2)

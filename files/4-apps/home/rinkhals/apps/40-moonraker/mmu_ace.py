@@ -377,10 +377,14 @@ class MmuAce:
     endless_spool_groups: List[int] = []
     action: str = ACTION_IDLE
 
+    @staticmethod
+    def default_units() -> List[MmuAceUnit]:
+        """The single placeholder unit kept while no ACE is connected, so the
+        MMU panel still has a unit to draw (shown as disabled)."""
+        return [MmuAceUnit(0, "ACE 1")]
+
     def __init__(self):
-        self.units = [
-            MmuAceUnit(0, "ACE 1")
-        ]
+        self.units = MmuAce.default_units()
 
         self.tools = []
 
@@ -694,7 +698,7 @@ class MmuAceController:
 
         self.ace.enabled = False
         self._ace_sensors_announced = False
-        self.ace.units = [MmuAceUnit(0, "ACE 1")]
+        self.ace.units = MmuAce.default_units()
         self.ace.tools = []
         self.ace.ttg_map = []
         self._invalidate_gate_cache()
@@ -1559,36 +1563,14 @@ class MmuAceController:
         )
 
     def get_machine_status(self):
-        # Fill missing units with a dummy one (Fluidd can't handle null).
-        # Up to 4 ACE units (16 colors, e.g. Kobra S1 Max with 4 ACE 2 Pro).
-        dummy_unit = MmuUnitStatus(
-            name="",
-            vendor="",
-            version="",
-            num_gates=0,
-            first_gate=0,
-            selector_type="",
-            variable_rotation_distances=False,
-            variable_bowden_lengths=False,
-            require_bowden_move=False,
-            filament_always_gripped=False,
-            has_bypass=False,
-            multi_gear=False,
-            dryer_status=MmuDryerState.STOP,
-            dryer_temp=0,
-            dryer_target_temp=0,
-            dryer_remaining=0,
-            dryer_humidity=0
-        )
-
-        # unit_0 and unit_1 are always present (dummy when missing); every
-        # further ACE found is added as unit_2, unit_3, ...
+        # Happy Hare's mmu_machine shape: num_units plus unit_0..unit_{n-1}, one
+        # per ACE. Fluidd and Mainsail loop to num_units and check each key, so
+        # no placeholder units are needed. units is never empty: a disabled or
+        # missing ACE leaves MmuAce.default_units() in place.
         units = self.ace.units
         machine = {"num_units": len(units)}
-        for index in range(max(2, len(units))):
-            machine[f"unit_{index}"] = (
-                self.get_unit_status(units[index], index) if index < len(units) else dummy_unit
-            )
+        for index, unit in enumerate(units):
+            machine[f"unit_{index}"] = self.get_unit_status(unit, index)
         return machine
 
     def get_unit_status(self, unit: MmuAceUnit, index: int):
