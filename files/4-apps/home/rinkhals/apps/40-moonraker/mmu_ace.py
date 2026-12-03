@@ -255,7 +255,7 @@ UNIT_UNKNOWN = -1
 TOOL_GATE_UNKNOWN = -1
 TOOL_GATE_BYPASS = -2
 
-# Der Drucker (Display/Firmware) legt Typ und Farbe der externen Spule hier ab,
+# The printer (display/firmware) stores the external spool type and color here,
 # z.B. {"type":"PLA","color":[255,255,255]}
 EXT_FILAMENT_PATH = "/useremain/dev/ext_filament"
 
@@ -1423,11 +1423,11 @@ class MmuAceController:
         return "readonly"
 
     def _read_ext_filament(self):
-        """Typ und RGB-Farbe der externen Spule aus der Druckerdatei lesen.
+        """Read the type and RGB color of the external spool from the printer file.
 
-        Liefert (type, [r, g, b]) oder None, wenn die Datei fehlt oder ungueltig ist.
-        Nur lesend, aendert nichts am Lade-/Entladeverhalten.
-        """
+        Returns (type, [r, g, b]) or None if the file is missing or invalid.
+        Read-only; does not change filament loading or unloading behavior.
+         """
         try:
             with open(EXT_FILAMENT_PATH, "r") as f:
                 data = json.load(f)
@@ -1487,7 +1487,7 @@ class MmuAceController:
                 # Gate is empty
                 filament_name = "Empty"
 
-        # ACE aus = Bypass aktiv: Typ und Farbe der externen Spule aus der Druckerdatei anzeigen
+        # ACE disabled = bypass active: display the external spool type and color from the printer file
         if not self.ace.enabled:
             ext = self._read_ext_filament()
             if ext:
@@ -1518,15 +1518,15 @@ class MmuAceController:
 
         return MmuAceStatus(
             mmu = MmuStatus(
-                enabled = True,  # MMU bleibt immer ENABLED; self.ace.enabled bleibt intern der ACE-Verbindungsstatus
+                enabled = True,  # MMU always remains ENABLED; self.ace.enabled internally retains the ACE connection status
                 encoder = encoder_status,
                 num_gates = num_gates,
                 print_state = self.ace.print_state.value,
                 is_paused = self.ace.is_paused,
                 is_homed = self.ace.is_homed,
                 unit = self.ace.unit,
-                gate = TOOL_GATE_BYPASS if not self.ace.enabled else self.ace.gate,  # ACE aus = Bypass ist die gewaehlte Quelle (nur Anzeige)
-                tool = TOOL_GATE_BYPASS if not self.ace.enabled else self.ace.tool,  # nur Anzeige, interner Zustand bleibt unveraendert
+                gate = TOOL_GATE_BYPASS if not self.ace.enabled else self.ace.gate,  # ACE disabled = bypass is the selected source (display only)
+                tool = TOOL_GATE_BYPASS if not self.ace.enabled else self.ace.tool,  # Display only; internal state remains unchanged
                 active_filament = active_filament_status,
                 num_toolchanges = self.ace.num_toolchanges,
                 last_tool = self.ace.last_tool,
@@ -1552,8 +1552,7 @@ class MmuAceController:
                 gate_vendor = gate_vendor,
                 slicer_tool_map = self.get_tools_status(),
                 action = self.ace.action,
-                has_bypass = not self.ace.enabled,  # Bypass nur aktiv, wenn ACE aus ist
-                sync_drive = False,
+                has_bypass = not self.ace.enabled,  # Bypass is active only when ACE is disabled
                 sync_feedback_enabled = False,
                 clog_detection_enabled = False,
                 endless_spool_enabled = True,  # Enable endless spool for backup roll functionality
@@ -1608,7 +1607,7 @@ class MmuAceController:
             variable_bowden_lengths = False,
             require_bowden_move = False,
             filament_always_gripped = False,
-            has_bypass = not self.ace.enabled,  # Bypass nur aktiv, wenn ACE aus ist
+            has_bypass = not self.ace.enabled,  # Bypass is active only when ACE is disabled
             multi_gear = False,
         )
 
