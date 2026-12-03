@@ -1,6 +1,8 @@
 package main
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -8,10 +10,13 @@ import (
 	"os/exec"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
+	"time"
 )
 
 // Locations that match tools.sh:
+//
 //   BUILTIN_APP_PATH = $RINKHALS_ROOT/home/rinkhals/apps   (system apps shipped in the SWU)
 //   USER_APP_PATH    = $RINKHALS_HOME/apps                 (user overrides + per-app .config files)
 //   TEMPORARY_APP_PATH = /tmp/rinkhals/apps                (session-only overrides)
@@ -59,6 +64,8 @@ type AppManifest struct {
 	Description  string                            `json:"description"`
 	AppVersion   string                            `json:"version"`
 	Requirements *AppRequirements                  `json:"requirements,omitempty"`
+	// Depends lists the apps (folder names) this one can't work without.
+	Depends    []string                          `json:"depends,omitempty"`
 	Properties   map[string]map[string]interface{} `json:"properties,omitempty"`
 	// Optional upstream-tracking declaration. Only catalog apps (and only those
 	// that actually pull binaries from somewhere) populate this. Local apps
@@ -76,6 +83,14 @@ type App struct {
 	Enabled      bool             `json:"enabled"`
 	Running      bool             `json:"running"`
 	Requirements *AppRequirements `json:"requirements,omitempty"`
+	// Depends is what the app declares. MissingDepends are the ones not
+	// installed or not enabled, which keep it from being enabled. Dependents
+	// are the installed apps that depend on this one (they block uninstalling
+	// it), and EnabledDependents the enabled ones (they block disabling it).
+	Depends           []string      `json:"depends,omitempty"`
+	MissingDepends    []string      `json:"missing_depends,omitempty"`
+	Dependents        []string      `json:"dependents,omitempty"`
+	EnabledDependents []string      `json:"enabled_dependents,omitempty"`
 	Properties   []AppProperty    `json:"properties"`
 }
 
@@ -123,7 +138,18 @@ func readManifest(root string) (*AppManifest, error) {
 	}
 	var m AppManifest
 	if err := json.Unmarshal(data, &m); err != nil {
-		return nil, err
+		// app.json may carry // comment lines, which tools.sh strips before
+		// parsing. Do the same, so the portal and tools.sh read the same
+		// manifest (and the same "depends").
+		var kept [][]byte
+		for _, line := range bytes.Split(data, []byte("\n")) {
+			if !bytes.HasPrefix(bytes.TrimSpace(line), []byte("//")) {
+				kept = append(kept, line)
+			}
+		}
+		if err2 := json.Unmarshal(bytes.Join(kept, []byte("\n")), &m); err2 != nil {
+			return nil, err
+		}
 	}
 	return &m, nil
 }
@@ -168,50 +194,78 @@ func readTempConfig(id string) map[string]string {
 	return readConfigFile(filepath.Join(temporaryAppPath, id+".config"))
 }
 
-// queryAppStates runs a single shell invocation that emits a line per app
-// with enabled and running flags. This keeps the cost flat (one fork) instead
-// of paying it per-app.
-func queryAppStates(ids []string) map[string]struct {
-	Enabled bool
-	Running bool
-} {
-	result := map[string]struct {
-		Enabled bool
-		Running bool
-	}{}
-	if len(ids) == 0 {
-		return result
-	}
+// isAppEnabled follows tools.sh's is_app_enabled: an enabled flag and no
+// disabled flag, each either in the app's folder or next to it in the user
+// apps folder.
+func isAppEnabled(id string) bool {
+	root, _ := resolveAppRoot(id)
+	exists := func(p string) bool { _, err := os.Stat(p); return err == nil }
 
-	// Build a small shell snippet that prints "<id>|<enabled>|<status>" for each.
-	// is_app_enabled prints 1 when enabled, blank otherwise. get_app_status
-	// prints "started" or "stopped".
-	var b strings.Builder
-	fmt.Fprintf(&b, ". %s\n", toolsSh)
-	for _, id := range ids {
-		fmt.Fprintf(&b,
-			"printf '%s|%%s|%%s\\n' \"$(is_app_enabled %s 2>/dev/null)\" \"$(get_app_status %s 2>/dev/null)\"\n",
-			id, id, id)
-	}
+	return (exists(filepath.Join(root, ".enabled")) || exists(filepath.Join(userAppPath, id+".enabled"))) &&
+		!exists(filepath.Join(root, ".disabled")) && !exists(filepath.Join(userAppPath, id+".disabled"))
+}
 
-	out, err := exec.Command("sh", "-c", b.String()).Output()
+// queryAppState asks one app whether it is running, and with which processes:
+// what its own "app.sh status" reports. The script is run directly and at the
+// lowest priority, so that asking never competes with Klipper for the
+// printer's one core.
+func queryAppState(id string) (appState, []int) {
+	state := appState{Enabled: isAppEnabled(id)}
+
+	root, _ := resolveAppRoot(id)
+	script := filepath.Join(root, "app.sh")
+	st, err := os.Stat(script)
 	if err != nil {
-		return result
+		return state, nil
 	}
-	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
-		parts := strings.SplitN(line, "|", 3)
-		if len(parts) != 3 {
-			continue
-		}
-		result[parts[0]] = struct {
-			Enabled bool
-			Running bool
-		}{
-			Enabled: strings.TrimSpace(parts[1]) == "1",
-			Running: strings.Contains(parts[2], "started"),
+	if st.Mode()&0111 == 0 {
+		_ = os.Chmod(script, st.Mode()|0755)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	out, _ := exec.CommandContext(ctx, "nice", appStatusArgs(script)...).Output()
+
+	var pids []int
+	state.Running, pids = parseAppStatus(string(out))
+	return state, pids
+}
+
+// appStatusArgs gives the arguments for "nice" that run an app's status
+// script the way a shell would: by itself when it names its interpreter, and
+// with sh when it doesn't. Most app.sh files have no "#!" line.
+func appStatusArgs(script string) []string {
+	args := []string{"-n", "19"}
+	head := make([]byte, 2)
+	if f, err := os.Open(script); err == nil {
+		n, _ := f.Read(head)
+		f.Close()
+		if n == 2 && string(head) == "#!" {
+			return append(args, script, "status")
 		}
 	}
-	return result
+	return append(args, "sh", script, "status")
+}
+
+// parseAppStatus reads the "Status:" and "PIDs:" lines that report_status
+// prints from an app.sh.
+func parseAppStatus(out string) (started bool, pids []int) {
+	for _, line := range strings.Split(out, "\n") {
+		if rest, ok := strings.CutPrefix(strings.TrimSpace(line), "Status:"); ok {
+			fields := strings.Fields(rest)
+			started = len(fields) > 0 && fields[0] == "started"
+		}
+		if rest, ok := strings.CutPrefix(strings.TrimSpace(line), "PIDs:"); ok {
+			for _, field := range strings.Fields(rest) {
+				if pid, err := strconv.Atoi(field); err == nil && pid > 0 {
+					pids = append(pids, pid)
+				}
+			}
+		}
+	}
+	if !started {
+		pids = nil
+	}
+	return started, pids
 }
 
 // buildProperties merges app.json's property declarations with the persisted
@@ -312,6 +366,19 @@ func loadApp(id string, state map[string]struct {
 	props := buildProperties(manifest, userCfg, tempCfg)
 
 	s := state[id]
+	allDepends := installedDepends()
+	enabledAndInstalled := func(dep string) bool {
+		return isAppInstalled(dep) && state[dep].Enabled
+	}
+	dependents := dependentsOf(id, allDepends, isAppInstalled)
+	var enabledDependents []string
+	for _, d := range dependentsOf(id, allDepends, enabledAndInstalled) {
+		if state[d].Enabled {
+			enabledDependents = append(enabledDependents, d)
+		}
+	}
+	missing := missingFrom(manifest.Depends, enabledAndInstalled)
+
 	return &App{
 		ID:           id,
 		Name:         strings.TrimSpace(stringOr(manifest.Name, id)),
@@ -321,6 +388,10 @@ func loadApp(id string, state map[string]struct {
 		Enabled:      s.Enabled,
 		Running:      s.Running,
 		Requirements: manifest.Requirements,
+		Depends:           manifest.Depends,
+		MissingDepends:    missing,
+		Dependents:        dependents,
+		EnabledDependents: enabledDependents,
 		Properties:   props,
 	}, nil
 }
@@ -345,7 +416,7 @@ func handleAppsList(w http.ResponseWriter, r *http.Request) {
 	}
 
 	ids := listAppIDs()
-	state := queryAppStates(ids)
+	state := cachedAppStates()
 
 	apps := make([]*App, 0, len(ids))
 	for _, id := range ids {
@@ -386,7 +457,9 @@ func handleApp(w http.ResponseWriter, r *http.Request) {
 
 	switch {
 	case sub == "" && r.Method == "GET":
-		state := queryAppStates([]string{id})
+		// All apps, not just this one: what it depends on and what depends on
+		// it are part of the answer.
+		state := cachedAppStates()
 		app, err := loadApp(id, state)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusNotFound)
@@ -415,10 +488,16 @@ func handleApp(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
+		if reason := uninstallBlockedBy(id); reason != "" {
+			refuse(w, http.StatusConflict, reason)
+			return
+		}
+
 		// Best-effort: stop and disable the app before removing files. We don't
 		// fail the uninstall if these fail; an already-stopped app is fine and
-		// disable_app on a missing dir is a no-op.
-		preCmd := fmt.Sprintf(". %s\nstop_app %s 2>/dev/null || true\ndisable_app %s 2>/dev/null || true\n",
+		// disable_app on a missing dir is a no-op. Nothing installed depends
+		// on it at this point, so "force" only skips a check already made.
+		preCmd := fmt.Sprintf(". %s\nstop_app %s 2>/dev/null || true\ndisable_app %s force 2>/dev/null || true\n",
 			toolsSh, shellQuote(id), shellQuote(id))
 		_ = exec.Command("sh", "-c", preCmd).Run()
 
@@ -436,6 +515,7 @@ func handleApp(w http.ResponseWriter, r *http.Request) {
 
 		// Catalog "Installed" state derives from app dirs on disk, so bust it.
 		invalidateCatalog()
+		invalidateAppStates()
 
 		resp := map[string]interface{}{
 			"success": len(rmErrs) == 0,
@@ -551,6 +631,8 @@ func runAppHelper(w http.ResponseWriter, helper, id string) {
 func runAppCmd(w http.ResponseWriter, body string) {
 	cmd := fmt.Sprintf(". %s\n%s\n", toolsSh, body)
 	out, err := exec.Command("sh", "-c", cmd).CombinedOutput()
+	// Whatever this did to an app, the remembered states may be out of date
+	invalidateAppStates()
 	json.NewEncoder(w).Encode(map[string]interface{}{
 		"success": err == nil,
 		"output":  string(out),

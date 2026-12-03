@@ -1,9 +1,9 @@
 <script lang="ts">
     import { onMount } from 'svelte';
-    import { page } from '$app/stores';
+    import { page } from '$app/state';
     import { Save, FileText, AlertCircle, Loader2 } from 'lucide-svelte';
 
-    let filePath = $state($page.url.searchParams.get("path") || "");
+    let filePath = $state(page.url.searchParams.get("path") || "");
 
     let content = $state('');
     let loading = $state(false);

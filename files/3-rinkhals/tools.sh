@@ -1,11 +1,42 @@
 export RINKHALS_ROOT=$(realpath /useremain/rinkhals/.current)
-export RINKHALS_VERSION=$(cat $RINKHALS_ROOT/.version)
+
+# Reads the first line of file $2 into variable $1, without starting a process.
+# This file is loaded by every login shell, every SSH command and every app.sh
+# call, and the stock firmware restarts a login shell on its unused console
+# about once a second, forever. Each "$(cat ...)" here used to cost the printer
+# a process every time, so the values below are read with shell builtins.
+read_first_line() {
+    eval "$1="
+    [ -r "$2" ] || return 0
+    IFS= read -r "$1" < "$2" || true
+}
+
+read_first_line RINKHALS_VERSION $RINKHALS_ROOT/.version
+export RINKHALS_VERSION
 export RINKHALS_HOME=/useremain/home/rinkhals
 export RINKHALS_LOGS=/tmp/rinkhals
 
 export ROOT_HOME=/useremain/home/root
 
-export KOBRA_MODEL_ID=$(cat /userdata/app/gk/config/api.cfg | sed -nr 's/.*"modelId"\s*:\s*"([0-9]+)".*/\1/p')
+# The model id is the number in the line  "modelId" : "20025"  of api.cfg
+KOBRA_MODEL_ID=
+if [ -r /userdata/app/gk/config/api.cfg ]; then
+    while IFS= read -r _line || [ -n "$_line" ]; do
+        case "$_line" in
+            *'"modelId"'*)
+                _line=${_line#*\"modelId\"}
+                _line=${_line#*\"}
+                _line=${_line%%\"*}
+                case "$_line" in
+                    ''|*[!0-9]*) ;;
+                    *) KOBRA_MODEL_ID=$_line; break ;;
+                esac
+                ;;
+        esac
+    done < /userdata/app/gk/config/api.cfg
+fi
+unset _line
+export KOBRA_MODEL_ID
 
 if [ "$KOBRA_MODEL_ID" == "20021" ]; then
     export KOBRA_MODEL="Anycubic Kobra 2 Pro"
@@ -27,8 +58,9 @@ elif [ "$KOBRA_MODEL_ID" == "20029" ]; then
     export KOBRA_MODEL_CODE=KS1M
 fi
 
-export KOBRA_VERSION=$(cat /useremain/dev/version)
-export KOBRA_DEVICE_ID=$(cat /useremain/dev/device_id 2> /dev/null)
+read_first_line KOBRA_VERSION /useremain/dev/version
+read_first_line KOBRA_DEVICE_ID /useremain/dev/device_id
+export KOBRA_VERSION KOBRA_DEVICE_ID
 
 export ORIGINAL_ROOT=/tmp/rinkhals/original
 
@@ -51,20 +83,28 @@ quit() {
     exit 1
 }
 
+# Prints the free (Available) space of the filesystem holding $1, in KB. -P keeps it on one line
+free_space_kb() {
+    df -kP $1 | tail -1 | awk '{print $4}'
+}
+
 check_compatibility() {
-    if [ "$KOBRA_MODEL_CODE" != "K2P" ] && [ "$KOBRA_MODEL_CODE" == "K3" ] && [ "$KOBRA_MODEL_CODE" == "KS1" ] && [ "$KOBRA_MODEL_CODE" == "K3M" ]; then
+    # KOBRA_MODEL_CODE is only set for the model ids tools.sh knows
+    if [ -z "$KOBRA_MODEL_CODE" ]; then
         log "Your printer's model is not recognized, exiting"
         quit
     fi
 }
 is_supported_firmware() {
     SUPPORTED=0
+    [ "$KOBRA_MODEL_CODE" = "KS1M" ] && [ "$KOBRA_VERSION" = "2.7.2.6" ] && SUPPORTED=1
     [ "$KOBRA_MODEL_CODE" = "KS1M" ] && [ "$KOBRA_VERSION" = "2.7.2.1" ] && SUPPORTED=1
     [ "$KOBRA_MODEL_CODE" = "KS1M" ] && [ "$KOBRA_VERSION" = "2.7.1.4" ] && SUPPORTED=1
     [ "$KOBRA_MODEL_CODE" = "KS1M" ] && [ "$KOBRA_VERSION" = "2.6.9.6" ] && SUPPORTED=1
     [ "$KOBRA_MODEL_CODE" = "KS1M" ] && [ "$KOBRA_VERSION" = "2.6.9.3" ] && SUPPORTED=1
     [ "$KOBRA_MODEL_CODE" = "KS1M" ] && [ "$KOBRA_VERSION" = "2.6.6" ] && SUPPORTED=1
     [ "$KOBRA_MODEL_CODE" = "KS1M" ] && [ "$KOBRA_VERSION" = "2.1.6" ] && SUPPORTED=1
+    [ "$KOBRA_MODEL_CODE" = "KS1" ] && [ "$KOBRA_VERSION" = "2.7.3.5" ] && SUPPORTED=1
     [ "$KOBRA_MODEL_CODE" = "KS1" ] && [ "$KOBRA_VERSION" = "2.7.2.7" ] && SUPPORTED=1
     [ "$KOBRA_MODEL_CODE" = "KS1" ] && [ "$KOBRA_VERSION" = "2.7.2.1" ] && SUPPORTED=1
     [ "$KOBRA_MODEL_CODE" = "KS1" ] && [ "$KOBRA_VERSION" = "2.7.0.9" ] && SUPPORTED=1
@@ -246,17 +286,40 @@ kill_by_port() {
     kill_by_id $PID $SIGNAL
 }
 
+# Resets the printer's MCUs through the reset line the mainboard gives Linux.
+# Returns 1 on models where we don't know that line.
+reset_mcus() {
+    case "$KOBRA_MODEL_CODE" in
+        KS1) MCU_RESET_GPIO=116 ;;
+        *) return 1 ;;
+    esac
+
+    [ -d /sys/class/gpio/gpio$MCU_RESET_GPIO ] || echo $MCU_RESET_GPIO > /sys/class/gpio/export
+    echo out > /sys/class/gpio/gpio$MCU_RESET_GPIO/direction
+    echo 0 > /sys/class/gpio/gpio$MCU_RESET_GPIO/value
+    sleep 1
+    echo 1 > /sys/class/gpio/gpio$MCU_RESET_GPIO/value
+}
+
+# Waits for something to listen on unix socket $1, for $2 ms. On a timeout it
+# logs $3 and quits, unless $3 is "return": then it only returns 1
 wait_for_socket() {
     DELAY=250
     TOTAL=${2:-30000}
 
     while [ 1 ]; do
-        timeout -t 1 socat $1 $1 2> /dev/null
+        # Only probe a socket that exists: given a path with nothing there,
+        # socat creates an empty file, which then is in the way of the socket
+        [ -S $1 ] && timeout -t 1 socat $1 $1 2> /dev/null
         if [ "$?" -gt 127 ]; then
             return
         fi
 
         if [ "$TOTAL" -lt 0 ]; then
+            if [ "$3" = "return" ]; then
+                return 1
+            fi
+
             if [ "$3" != "" ]; then
                 log "$3"
             else
@@ -269,6 +332,83 @@ wait_for_socket() {
         msleep $DELAY
         TOTAL=$(( $TOTAL - $DELAY ))
     done
+}
+
+# Stock binaries patched at startup (gkapi, K3SysUi). Every step has to survive a power cut
+# (https://github.com/rinkhals-community/Rinkhals/issues/198). Each function takes the directory
+# first so it can be tested away from /userdata/app/gk
+
+stock_binary_md5() {
+    md5sum $1 2> /dev/null | awk '{print $1}'
+}
+# Prints the stock MD5 a patch script expects ("# Before MD5: "), nothing if it has none
+stock_md5_of() {
+    sed -n 's/^# Before MD5: //p' $1 2> /dev/null
+}
+# Puts $2.original back at $1/$2 when $2 isn't stock and $2.original is. Returns 0 if it did
+restore_stock_binary() {
+    local dir=$1 target=$2 stock_md5=$3
+
+    [ -n "$stock_md5" ] || return 1
+    [ "$(stock_binary_md5 $dir/$target)" = "$stock_md5" ] && return 1
+    [ -e $dir/$target.original ] || return 1
+
+    if [ "$(stock_binary_md5 $dir/$target.original)" != "$stock_md5" ]; then
+        log "/!\ $target doesn't match the stock firmware and neither does $target.original, leaving both as they are"
+        return 1
+    fi
+
+    log "/!\ Restoring stock $target left over from an interrupted startup"
+    # Only report success when the stock binary is really in place (a read-only /userdata fails the mv),
+    # or the caller's reboot would loop
+    if ! mv -f $dir/$target.original $dir/$target || [ "$(stock_binary_md5 $dir/$target)" != "$stock_md5" ]; then
+        log "/!\ Failed to restore stock $target"
+        return 1
+    fi
+    sync
+    return 0
+}
+# Moves $2.tmp to $1/$2 and keeps the stock binary as $2.original. With a hardlink the stock
+# path never is empty; without hardlinks it falls back to two moves
+swap_in_patched_binary() {
+    local dir=$1 target=$2
+
+    rm -f $dir/$target.original
+    if ln -f $dir/$target $dir/$target.original 2> /dev/null; then
+        mv -f $dir/$target.tmp $dir/$target
+    else
+        mv $dir/$target $dir/$target.original
+        mv $dir/$target.tmp $dir/$target
+    fi
+    sync
+}
+# Puts $2.original back at $1/$2 and keeps the patched binary as $2.patch
+swap_back_stock_binary() {
+    local dir=$1 target=$2
+
+    [ -f $dir/$target.original ] || return 1
+
+    rm -f $dir/$target.patch
+    if ln -f $dir/$target $dir/$target.patch 2> /dev/null; then
+        mv -f $dir/$target.original $dir/$target
+    else
+        mv $dir/$target $dir/$target.patch
+        mv $dir/$target.original $dir/$target
+    fi
+    sync
+}
+# Restores the stock binaries in $1, given as pairs of name and stock MD5 ($2 $3 ...). A name without
+# a stock MD5 is skipped. Returns 0 if any was restored
+recover_stock_binaries() {
+    local gk_dir=$1 restored=1
+    shift
+
+    while [ $# -ge 2 ]; do
+        restore_stock_binary $gk_dir $1 "$2" && restored=0
+        shift 2
+    done
+
+    return $restored
 }
 
 export APP_STATUS_STARTED=started
@@ -356,9 +496,145 @@ is_app_enabled() {
         echo 0
     fi
 }
+
+# App dependencies. "depends" in an app's app.json lists the apps it can't work
+# without (their folder names). An entry can name alternatives, separated by |,
+# when any one of several apps will do: "vanilla-klipper|tunneled-klipper".
+# The rules, enforced here so that the touch UI, the web portal and the boot
+# sequence all agree:
+#   - an app can only be enabled while everything it depends on is installed
+#     and enabled
+#   - an app can't be disabled while an enabled app depends on it
+#   - an app can't be removed while an installed app depends on it (the callers
+#     that remove apps check get_app_dependents)
+
+is_app_installed() {
+    local root=$(get_app_root $1)
+
+    if [ -f $root/app.sh ] && [ -f $root/app.json ]; then
+        echo 1
+    else
+        echo 0
+    fi
+}
+# Lists the apps that $1 depends on, one per line
+get_app_depends() {
+    local root=$(get_app_root $1)
+
+    # Most apps declare nothing, and this runs for every app at boot: don't start jq for those
+    grep -q '"depends"' $root/app.json 2> /dev/null || return 0
+    sed '/^[[:space:]]*\/\//d' $root/app.json | jq -r '(.depends // []) | .[]' 2> /dev/null
+}
+# Tells whether one "depends" entry ($1, alternatives separated by |) is met:
+# one of its apps is installed and, with "enabled" as $2, enabled too. An app
+# named in $3 is left out, to ask "would it still be met without that app?"
+is_app_depend_met() {
+    local need=$2
+    local without=$3
+    local alternative
+
+    for alternative in $(echo $1 | tr '|' ' '); do
+        if [ "$alternative" = "$without" ] || [ "$(is_app_installed $alternative)" != "1" ]; then
+            continue
+        fi
+        if [ "$need" = "enabled" ] && [ "$(is_app_enabled $alternative)" != "1" ]; then
+            continue
+        fi
+        echo 1
+        return
+    done
+    echo 0
+}
+# Lists the "depends" entries of $1 that are not met: no app in the entry is
+# installed and enabled
+get_app_missing_depends() {
+    local dep
+
+    for dep in $(get_app_depends $1); do
+        if [ "$(is_app_depend_met $dep enabled)" != "1" ]; then
+            echo $dep
+        fi
+    done
+}
+# Lists the installed apps that would lose a dependency without $1: they name
+# it in a "depends" entry and no alternative in that entry is installed. With
+# "enabled" as $2, lists the enabled apps with no other enabled alternative
+get_app_dependents() {
+    local target=$1
+    local only=$2
+    local other
+    local dep
+
+    for other in $(list_apps); do
+        if [ "$other" = "$target" ] || [ "$(is_app_installed $other)" != "1" ]; then
+            continue
+        fi
+        if [ "$only" = "enabled" ] && [ "$(is_app_enabled $other)" != "1" ]; then
+            continue
+        fi
+        for dep in $(get_app_depends $other); do
+            case "|$dep|" in
+                *"|$target|"*)
+                    if [ "$(is_app_depend_met $dep "$only" $target)" != "1" ]; then
+                        echo $other
+                        break
+                    fi
+                    ;;
+            esac
+        done
+    done
+}
+# list_apps, ordered so that every app comes after the apps it depends on
+list_apps_in_start_order() {
+    local remaining="$(list_apps)"
+    local ordered=""
+    local waiting
+    local progress
+    local ready
+    local app
+    local dep
+
+    while [ -n "$remaining" ]; do
+        waiting=""
+        progress=0
+
+        for app in $remaining; do
+            ready=1
+            for dep in $(get_app_depends $app | tr '|' ' '); do
+                case " $remaining " in
+                    *" $dep "*) [ "$dep" != "$app" ] && ready=0 ;;
+                esac
+            done
+
+            if [ "$ready" = "1" ]; then
+                ordered="$ordered $app"
+                progress=1
+            else
+                waiting="$waiting $app"
+            fi
+        done
+
+        remaining=$(echo $waiting)
+
+        # Apps that depend on each other in a loop: keep them in their usual order
+        if [ "$progress" = "0" ]; then
+            ordered="$ordered $remaining"
+            break
+        fi
+    done
+
+    echo $ordered
+}
+
 enable_app() {
     app=$1
     app_root=$(get_app_root $app)
+
+    local missing=$(echo $(get_app_missing_depends $app))
+    if [ -n "$missing" ]; then
+        echo "Can't enable $app. It needs these apps installed and enabled first: $(echo $missing | sed 's/|/ or /g')"
+        return 1
+    fi
 
     if [ ! -d $RINKHALS_HOME/apps ]; then
         mkdir -p $RINKHALS_HOME/apps
@@ -381,9 +657,19 @@ enable_app() {
         touch $RINKHALS_HOME/apps/$app/.enabled
     fi
 }
+# Pass "force" as $2 to disable an app that enabled apps still depend on, when
+# it is about to be removed along with them
 disable_app() {
     app=$1
     app_root=$(get_app_root $app)
+
+    if [ "$2" != "force" ]; then
+        local dependents=$(echo $(get_app_dependents $app enabled))
+        if [ -n "$dependents" ]; then
+            echo "Can't disable $app. These apps depend on it, disable them first: $dependents"
+            return 1
+        fi
+    fi
 
     if [ ! -d $RINKHALS_HOME/apps ]; then
         mkdir -p $RINKHALS_HOME/apps

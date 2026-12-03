@@ -39,6 +39,17 @@ updates:
       - dependency-name: typescript
         update-types:
           - version-update:semver-major
+      # A SvelteKit or adapter-static major needs the Vite, vite-plugin-svelte and
+      # TypeScript majors held above, so its PR can't pass npm ci on its own
+      # (#225, #226, #218, #271). SvelteKit 3, adapter-static 4, Vite 8,
+      # vite-plugin-svelte 7 and TypeScript 6 came in together as one migration
+      # PR; do the next majors the same way.
+      - dependency-name: "@sveltejs/kit"
+        update-types:
+          - version-update:semver-major
+      - dependency-name: "@sveltejs/adapter-static"
+        update-types:
+          - version-update:semver-major
 
   # Go backend for the web portal.
   - package-ecosystem: gomod

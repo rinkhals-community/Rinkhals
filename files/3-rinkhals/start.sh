@@ -281,14 +281,39 @@ for TARGET in $TARGETS; do
     if [ -f $TARGET_PATCH ]; then
         # Little dance to patch binaries
         # We should be able to delete the file after starting it, Linux will keep the inode alive until the process exits (https://stackoverflow.com/a/196910)
-        # But those binaries checks for their location, so moving does the trick instead
-        # Then directly restore the original file to keep everything tidy
+        # But those binaries checks for their location, so we start the patched copy from the stock path,
+        # then put the stock binary back once the apps are running
+        #
+        # Every step has to survive a power cut (https://github.com/rinkhals-community/Rinkhals/issues/198):
+        # the stock binary is only ever moved, never deleted, and the patched copy is synced and checked
+        # before it takes the stock path, so after a reboot the path holds a complete binary or nothing,
+        # and a missing or damaged one is recovered from $TARGET.original below
+        # (start-rinkhals.sh does the same recovery earlier, even when Rinkhals is disabled)
 
-        rm -rf $TARGET.original 2> /dev/null
-        mv $TARGET $TARGET.original
-        cp $TARGET.original $TARGET
-        $TARGET_PATCH $TARGET &> /dev/null
-        chmod +x $TARGET
+        STOCK_MD5=$(stock_md5_of $TARGET_PATCH)
+        PATCHED_MD5=$(sed -n 's/^# After MD5: //p' $TARGET_PATCH)
+
+        # A previous boot didn't get to put the stock binary back
+        restore_stock_binary /userdata/app/gk $TARGET $STOCK_MD5
+
+        if [ "$(stock_binary_md5 $TARGET)" != "$STOCK_MD5" ]; then
+            log "/!\ $TARGET doesn't match the stock firmware, starting it as it is"
+            continue
+        fi
+
+        rm -f $TARGET.tmp
+        cp $TARGET $TARGET.tmp
+        $TARGET_PATCH $TARGET.tmp &> /dev/null
+        chmod +x $TARGET.tmp
+        sync
+
+        if [ "$(stock_binary_md5 $TARGET.tmp)" != "$PATCHED_MD5" ]; then
+            log "/!\ Failed to patch $TARGET, starting it without the Rinkhals patch"
+            rm -f $TARGET.tmp
+            continue
+        fi
+
+        swap_in_patched_binary /userdata/app/gk $TARGET
     fi
 done
 
@@ -311,14 +336,22 @@ fi
 ./gkcam >> $RINKHALS_LOGS/gkcam.log 2>&1 &
 
 for TARGET in $TARGETS; do
-    if [ -f $TARGET.original ]; then
-        rm -rf $TARGET.patch 2> /dev/null
-        mv $TARGET $TARGET.patch
-        mv $TARGET.original $TARGET
-    fi
+    swap_back_stock_binary /userdata/app/gk $TARGET
 done
 
-wait_for_socket /tmp/unix_uds1 30000 "/!\ Timeout waiting for gklib to start"
+# gklib configures the MCUs when it starts. If another Klipper host configured them last and they have
+# not lost power since, it can't: that is a reboot with Klipper (vanilla) or a tunneled Klipper running.
+# gklib then hangs without ever opening its socket. Reset the MCUs and start it once more before giving up
+if ! wait_for_socket /tmp/unix_uds1 15000 return; then
+    if reset_mcus; then
+        log "/!\ gklib is not starting. Its MCUs may still be set up by another Klipper: they were reset, starting gklib again"
+        kill_by_name gklib
+        rm -f /tmp/unix_uds1
+        nice -n -5 ./gklib -a /tmp/unix_uds1 rinkhals_gklib.cfg >> $RINKHALS_LOGS/gklib.log 2>&1 &
+    fi
+
+    wait_for_socket /tmp/unix_uds1 30000 "/!\ Timeout waiting for gklib to start"
+fi
 
 
 ################
@@ -327,7 +360,7 @@ log "> Starting apps..."
 OLD_LD_LIBRARY_PATH=$LD_LIBRARY_PATH
 export LD_LIBRARY_PATH=/lib:/usr/lib:$LD_LIBRARY_PATH
 
-APPS=$(list_apps)
+APPS=$(list_apps_in_start_order)
 for APP in $APPS; do
     APP_ROOT=$(get_app_root $APP)
 
@@ -348,7 +381,11 @@ for APP in $APPS; do
 
     APP_ENABLED=$(is_app_enabled $APP)
 
-    if [ "$APP_ENABLED" = "1" ]; then
+    APP_MISSING_DEPENDS=$(echo $(get_app_missing_depends $APP) | sed 's/|/ or /g')
+
+    if [ "$APP_ENABLED" = "1" ] && [ -n "$APP_MISSING_DEPENDS" ]; then
+        log "  - Skipped $APP ($APP_ROOT) as it needs these apps installed and enabled: $APP_MISSING_DEPENDS"
+    elif [ "$APP_ENABLED" = "1" ]; then
         log "  - Starting $APP ($APP_ROOT)..."
         start_app $APP 5
     else

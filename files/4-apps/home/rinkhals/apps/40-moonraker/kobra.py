@@ -84,6 +84,49 @@ def _find_pid_by_name(process_name: str) -> int:
     return None
 
 
+STOCK_PRINTER_CFG = "/userdata/app/gk/printer.cfg"
+
+
+def read_led_gpio(path=STOCK_PRINTER_CFG):
+    """Linux GPIO number of the printer's light, from [led_pin] in the stock config.
+
+    The light hangs off the Linux board, not the MCU. Returns None when the
+    config has no such section.
+    """
+    try:
+        with open(path, 'r') as f:
+            in_section = False
+            for line in f:
+                line = line.split('#', 1)[0].strip()
+                if line.startswith('['):
+                    in_section = line == '[led_pin]'
+                elif in_section:
+                    match = re.match(r'gpio\s*[:=]\s*(\d+)$', line)
+                    if match:
+                        return int(match.group(1))
+    except OSError:
+        pass
+    return None
+
+
+def led_power_command(state, gpio):
+    """Shell command that switches the printer's light on (1) or off (0).
+
+    GoKlipper switches it through its led/set_led request. Nothing else
+    answers that request, so when gklib isn't running (Vanilla Klipper,
+    Tunneled Klipper) the Moonraker light device did nothing. In that case
+    drive the GPIO from the stock config directly.
+    """
+    gklib = ("printf '{\"method\":\"led/set_led\",\"params\":{\"S\":%d},\"id\":37}\x03'"
+             " | socat -t0 -,ignoreeof UNIX-CONNECT:/tmp/unix_uds1,escape=0x03" % state)
+    if gpio is None:
+        return gklib
+    pin = f'/sys/class/gpio/gpio{gpio}'
+    return (f"if ps | grep -q '[.]/gklib'; then {gklib}; "
+            f"else [ -d {pin} ] || {{ echo {gpio} > /sys/class/gpio/export; echo out > {pin}/direction; }}; "
+            f"echo {state} > {pin}/value; fi")
+
+
 PRINTER_MUTABLE_CFG = "/userdata/app/gk/printer_data/config/printer_mutable.cfg"
 BED_MESH_PROFILE_ALIASES = ('bed_mesh default', 'bed_mesh "default"')
 
@@ -169,6 +212,12 @@ def is_live_bed_mesh(status):
 LIVE_BED_MESH_VERIFIED = (
     ('KS1', '2.7.2.7'),
 )
+
+
+# Happy Hare settings macro Mainsail's Tool Mapping dialog reads with no
+# fallback (#239). Listed and kept away from GoKlipper here; mmu_ace.py fills it
+# in under the same name (tests check both match).
+MMU_SOFTWARE_VARS_OBJECT = "gcode_macro _MMU_SOFTWARE_VARS"
 
 
 class Kobra:
@@ -264,6 +313,7 @@ class Kobra:
         self.get_remote_mode()
 
     async def component_init(self):
+        led_gpio = read_led_gpio()
 
         if self.KOBRA_MODEL_CODE in ('K3', 'K3M', 'K3V2'):
             # Add camera and head lights power devices for K3, K3 Max and K3 V2
@@ -277,8 +327,8 @@ class Kobra:
                 },
                 'power head_light': {
                     'type': 'shell',
-                    'power_on_command': "printf '{\"method\":\"led/set_led\",\"params\":{\"S\":1},\"id\":37}\x03' | socat -t0 -,ignoreeof UNIX-CONNECT:/tmp/unix_uds1,escape=0x03",
-                    'power_off_command': "printf '{\"method\":\"led/set_led\",\"params\":{\"S\":0},\"id\":37}\x03' | socat -t0 -,ignoreeof UNIX-CONNECT:/tmp/unix_uds1,escape=0x03",
+                    'power_on_command': led_power_command(1, led_gpio),
+                    'power_off_command': led_power_command(0, led_gpio),
                     'default_state': 'on'
                 }
             })
@@ -291,8 +341,8 @@ class Kobra:
             config = self.server.config.read_supplemental_dict({
                 'power chamber_light': {
                     'type': 'shell',
-                    'power_on_command': "printf '{\"method\":\"led/set_led\",\"params\":{\"S\":1},\"id\":37}\x03' | socat -t0 -,ignoreeof UNIX-CONNECT:/tmp/unix_uds1,escape=0x03",
-                    'power_off_command': "printf '{\"method\":\"led/set_led\",\"params\":{\"S\":0},\"id\":37}\x03' | socat -t0 -,ignoreeof UNIX-CONNECT:/tmp/unix_uds1,escape=0x03",
+                    'power_on_command': led_power_command(1, led_gpio),
+                    'power_off_command': led_power_command(0, led_gpio),
                     'default_state': 'on'
                 }
             })
@@ -514,6 +564,9 @@ class Kobra:
         prefix = '/useremain/app/gk/gcodes/'
         if file_path.startswith(prefix):
             file_path = file_path.replace(prefix, '', 1)
+        elif file_path == prefix.rstrip('/'):
+            # GoKlipper sends the directory without the trailing slash
+            file_path = ''
 
         # After a print, virtual_sdcard.file_path can be just the gcodes directory
         # while print_stats.filename still names the file. Switching to '' and back
@@ -1409,9 +1462,12 @@ class Kobra:
         self.register_gcode_handler('EXCLUDE_OBJECT', handle_gcode_exclude_object)
 
     # Models where re-homing Z once the bed is hot has been checked: Felixoid on a
-    # K3 running 2.4.6.7 (#127). Add the S1 and S1 Max once a calibration has been
-    # run on each and G28 Z is confirmed to move to safe_z_home first.
-    HOT_Z_REHOME_MODELS = ('K3',)
+    # K3 running 2.4.6.7 (#127), and our KS1 on 2.7.3.5. Z homes on the nozzle
+    # probe, so homing cold and probing at 140/55 put the KS1 mesh about 0.3 mm
+    # high; homing hot brought it back in line with 2.7.2.7. G28 Z on the KS1
+    # moves to safe_z_home (125,125) first from any position. Add the S1 Max once
+    # the same has been checked on one.
+    HOT_Z_REHOME_MODELS = ('K3', 'KS1')
 
     # Models that still get the calibration script from before #190. On an S1 Max
     # (fw 2.7.1.4, 20261027_01_test) the new sequence never finished: four runs
@@ -1440,6 +1496,8 @@ class Kobra:
         - the per-model choices otherwise match what we sent before, so the K3
           family and the Kobra 2 Pro only lose commands they never had, plus a
           hot Z re-home on HOT_Z_REHOME_MODELS (#127).
+        - on the S1 family the head parks over the purge chute once the mesh is
+          saved (#205).
         """
         s1_family = self.KOBRA_MODEL_CODE in ('KS1', 'KS1M')
 
@@ -1494,6 +1552,13 @@ class Kobra:
             script.append('G28 Z')
 
         script += ['BED_MESH_CALIBRATE', 'TURN_OFF_HEATERS', 'M106 S0', 'SAVE_CONFIG']
+
+        # Park over the purge chute instead of leaving the head over the last
+        # probe point (#205). After SAVE_CONFIG, so a failed move can't cost the
+        # save. S1 only for now, since that's the one it was tested on.
+        if s1_family and 'TO_THROW_POSITION' in commands:
+            script.append('TO_THROW_POSITION')
+
         return script
 
     def patch_bed_mesh(self):
@@ -1699,7 +1764,8 @@ class Kobra:
                         "bed_mesh \"default\"",
                         "idle_timeout",
                         "mmu",
-                        "mmu_machine"
+                        "mmu_machine",
+                        MMU_SOFTWARE_VARS_OBJECT
                     ]
 
                     # For KS1M: Do not expose motion_report to avoid GoKlipper panic:
@@ -1711,7 +1777,8 @@ class Kobra:
                     web_request.endpoint = 'gcode/help'
                     result = await original_request(me, web_request)
                     for gcode in result:
-                        objects.append(f"gcode_macro {gcode}")
+                        if f"gcode_macro {gcode}" not in objects:
+                            objects.append(f"gcode_macro {gcode}")
                     
                     if self.KOBRA_MODEL_CODE == 'KS1' or self.KOBRA_MODEL_CODE == 'KS1M':
                         objects.append("fan_generic air_filter_fan")
@@ -1772,6 +1839,7 @@ class Kobra:
                         web_request.get_endpoint() in ('objects/query', 'objects/subscribe')):
                     args['objects'].pop('mmu', None)
                     args['objects'].pop('mmu_machine', None)
+                    args['objects'].pop(MMU_SOFTWARE_VARS_OBJECT, None)
 
                 return await original__request_standard(me, web_request, timeout)
             return _request_standard
@@ -2218,6 +2286,16 @@ class Kobra:
         setattr(KlippyConnection, 'request', wrap_request(KlippyConnection.request))
 
 
+# A shell power command that hangs must not hang Moonraker with it
+SHELL_POWER_TIMEOUT = 10
+
+
+def run_shell_power_command(command: str, timeout: float = SHELL_POWER_TIMEOUT) -> str:
+    # Raises subprocess.TimeoutExpired when the command runs longer than timeout seconds
+    result = subprocess.check_output(['sh', '-c', command], timeout=timeout)
+    return result.decode('utf-8').strip()
+
+
 class ShellPowerDevice(PowerDevice):
     def __init__(self, config):
         super().__init__(config)
@@ -2239,8 +2317,7 @@ class ShellPowerDevice(PowerDevice):
 
         try:
             command = self.get_state_command
-            result = subprocess.check_output(['sh', '-c', command])
-            result = result.decode('utf-8').strip()
+            result = run_shell_power_command(command)
             logging.debug(f'ShellPowerDevice "{command}" => "{result}"')
 
             previous_state = self.state
@@ -2264,8 +2341,7 @@ class ShellPowerDevice(PowerDevice):
 
         try:
             command = self.power_on_command if state else self.power_off_command
-            result = subprocess.check_output(['sh', '-c', command])
-            result = result.decode('utf-8').strip()
+            result = run_shell_power_command(command)
             logging.debug(f'ShellPowerDevice "{command}" => "{result}"')
         except:
             logging.exception(f"ShellPowerDevice error: {self.name}")

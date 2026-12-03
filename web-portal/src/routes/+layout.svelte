@@ -1,6 +1,6 @@
 <script lang="ts">
 	import { onMount } from "svelte";
-	import { page } from "$app/stores";
+	import { page } from "$app/state";
 	import "../app.css";
 	import { LayoutDashboard, FolderOpen, Terminal, Settings, FileText, ScrollText, ShieldAlert, Sun, Moon, Monitor, Boxes, Cpu } from "lucide-svelte";
 	import { themePreference, resolvedTheme, cycleTheme, type ThemePreference } from "$lib/theme";
@@ -10,7 +10,7 @@
 	// The terminal panel is mounted here, once, for the lifetime of the app -
 	// see TerminalPanel.svelte for why. Routing to /terminal only flips this
 	// flag to swap CSS visibility; it never mounts/unmounts the panel.
-	let onTerminalRoute = $derived($page.url.pathname.startsWith("/terminal"));
+	let onTerminalRoute = $derived(page.url.pathname.startsWith("/terminal"));
 
 	const themeLabels: Record<ThemePreference, string> = {
 		system: "System theme",
@@ -95,7 +95,7 @@
 		<nav class="flex-1 py-5 px-3 space-y-1">
 			{#each nav as item}
 				{@const Icon = item.icon}
-				{@const active = $page.url.pathname === item.href || (item.href !== "/" && $page.url.pathname.startsWith(item.href))}
+				{@const active = page.url.pathname === item.href || (item.href !== "/" && page.url.pathname.startsWith(item.href))}
 				<a
 					href={item.href}
 					class="flex items-center gap-3 px-3 py-2.5 rounded-lg transition-colors text-sm font-medium

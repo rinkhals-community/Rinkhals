@@ -47,6 +47,12 @@
 		enabled: boolean;
 		running: boolean;
 		requirements?: { memory?: number; cpu?: number };
+		// App dependencies: what this app needs, which of those are not installed
+		// or not enabled, and which installed / enabled apps need this one.
+		depends?: string[];
+		missing_depends?: string[];
+		dependents?: string[];
+		enabled_dependents?: string[];
 		properties: Property[];
 	};
 
@@ -57,6 +63,7 @@
 		version: string;
 		requirements?: { memory?: number; cpu?: number };
 		depends?: string[];
+		missing_depends?: string[];
 		available_for_model: boolean;
 		download_url?: string;
 		asset_size?: number;
@@ -311,6 +318,11 @@
 		if (on) next.add(id);
 		else next.delete(id);
 		busyApps = next;
+	}
+
+	// A "depends" entry can list alternatives separated by |: "a|b" reads "a or b".
+	function spellDepends(entries: string[] = []) {
+		return entries.map((e) => e.split("|").join(" or ")).join(", ");
 	}
 
 	async function callApp(id: string, path: string, init: RequestInit = {}) {
@@ -669,10 +681,17 @@
 		<div class="bg-surface-warm border border-accent/40 rounded-xl px-4 py-3 flex items-start gap-3">
 			<AlertCircle size={18} class="text-accent shrink-0 mt-0.5" />
 			<div class="flex-1 text-sm">
-				<p class="font-medium text-ink">Printer is busy</p>
-				<p class="text-ink-muted mt-0.5">
-					{$printerState.reason ?? "A print is in progress"}. Installs and uninstalls are disabled until the print completes. App start, stop, restart, and Configure remain available.
-				</p>
+				{#if $printerState.state === "remote"}
+					<p class="font-medium text-ink">Klipper is running elsewhere</p>
+					<p class="text-ink-muted mt-0.5">
+						{$printerState.reason}. Installs and uninstalls are disabled while it is, since they can restart the printer. Stop the tunnel app first. App start, stop, restart, and Configure remain available.
+					</p>
+				{:else}
+					<p class="font-medium text-ink">Printer is busy</p>
+					<p class="text-ink-muted mt-0.5">
+						{$printerState.reason ?? "A print is in progress"}. Installs and uninstalls are disabled until the print completes. App start, stop, restart, and Configure remain available.
+					</p>
+				{/if}
 			</div>
 		</div>
 	{/if}
@@ -740,6 +759,17 @@
 						</div>
 					{/if}
 
+					{#if app.depends?.length}
+						<p class="text-[11px] {app.missing_depends?.length ? 'text-coral' : 'text-ink-faint'}">
+							Needs <span class="font-mono">{spellDepends(app.depends)}</span>{#if app.missing_depends?.length}. Install and enable <span class="font-mono">{spellDepends(app.missing_depends)}</span> to use this app{/if}
+						</p>
+					{/if}
+					{#if app.dependents?.length}
+						<p class="text-[11px] text-ink-faint">
+							Needed by <span class="font-mono">{app.dependents.join(", ")}</span>
+						</p>
+					{/if}
+
 					<div class="flex items-center gap-2 flex-wrap">
 						<span class="px-2.5 py-1 rounded-full text-[11px] font-semibold uppercase tracking-wider border {pill.classes}">
 							{pill.label}
@@ -802,8 +832,8 @@
 							<button
 								type="button"
 								onclick={() => confirmUninstall(app)}
-								disabled={isBusy || !$printerState.can_install}
-								title={!$printerState.can_install ? "Disabled while printer is busy" : "Uninstall this app"}
+								disabled={isBusy || !$printerState.can_install || !!app.dependents?.length}
+								title={app.dependents?.length ? `Uninstall ${app.dependents.join(", ")} first: it needs this app` : !$printerState.can_install ? "Disabled while printer is busy" : "Uninstall this app"}
 								aria-label="Uninstall {app.name}"
 								class="{hasVisibleProperties(app) ? '' : 'ml-auto '}p-1.5 rounded-lg text-ink-faint hover:text-coral hover:bg-surface-accent transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
 							>
@@ -917,6 +947,12 @@
 							</div>
 						{/if}
 
+						{#if entry.depends?.length}
+							<p class="text-[11px] {entry.missing_depends?.length ? 'text-coral' : 'text-ink-faint'}">
+								Needs <span class="font-mono">{spellDepends(entry.depends)}</span>{#if entry.missing_depends?.length}. Install <span class="font-mono">{spellDepends(entry.missing_depends)}</span> first{/if}
+							</p>
+						{/if}
+
 						<div class="flex items-center gap-2 mt-auto pt-3 border-t border-line-soft">
 							{#if !entry.available_for_model}
 								<span class="text-[11px] text-ink-faint italic">No SWU for this printer</span>
@@ -938,8 +974,8 @@
 								<button
 									type="button"
 									onclick={() => installCatalogApp(entry)}
-									disabled={installing || !$printerState.can_install}
-									title={!$printerState.can_install ? "Disabled while printer is busy" : (upgradeAvailable ? "Upgrade to the latest version" : "Install this app")}
+									disabled={installing || !$printerState.can_install || !!entry.missing_depends?.length}
+									title={entry.missing_depends?.length ? `Install ${spellDepends(entry.missing_depends)} first` : !$printerState.can_install ? "Disabled while printer is busy" : (upgradeAvailable ? "Upgrade to the latest version" : "Install this app")}
 									class="flex items-center gap-1.5 px-2.5 py-1.5 bg-brand hover:bg-brand-hover text-white rounded-lg text-xs font-medium disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
 								>
 									{#if installing}
