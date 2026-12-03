@@ -110,8 +110,10 @@ def _build_klippy_connection_module():
     klippy_connection_module = types.ModuleType(KLIPPY_CONNECTION_NAME)
 
     class KlippyConnection:
-        def __init__(self, available_heaters=None, heater_error=None, help_commands=None):
+        def __init__(self, available_heaters=None, heater_error=None, help_commands=None,
+                     available_sensors=None):
             self.available_heaters = available_heaters or []
+            self.available_sensors = available_sensors or []
             self.heater_error = heater_error
             self.help_commands = help_commands or {"TEST_MACRO": "test"}
             self.requests = []
@@ -129,6 +131,7 @@ def _build_klippy_connection_module():
                     "status": {
                         "heaters": {
                             "available_heaters": self.available_heaters,
+                            "available_sensors": self.available_sensors,
                         }
                     }
                 }
@@ -289,9 +292,11 @@ class KobraObjectsListPatchTests(unittest.IsolatedAsyncioTestCase):
         self.klippy_connection_module = _build_klippy_connection_module()
         self.kobra = self.module.Kobra.__new__(self.module.Kobra)
         self.kobra.is_goklipper_running = lambda: True
+        # Kobra.status_patchers is a class-level list; give this instance its own.
+        self.kobra.status_patchers = []
 
     async def _objects_for(self, model, version, available_heaters=None, heater_error=None,
-                           help_commands=None):
+                           help_commands=None, available_sensors=None):
         self.kobra.KOBRA_MODEL_CODE = model
         self.kobra.KOBRA_VERSION = version
         self.kobra.patch_objects_list()
@@ -299,6 +304,7 @@ class KobraObjectsListPatchTests(unittest.IsolatedAsyncioTestCase):
             available_heaters=available_heaters,
             heater_error=heater_error,
             help_commands=help_commands,
+            available_sensors=available_sensors,
         )
         result = await connection.request(DummyWebRequest("objects/list"))
         return result["objects"], connection.requests
@@ -352,6 +358,57 @@ class KobraObjectsListPatchTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("fan_generic chamber_fan", objects)
         self.assertNotIn("fan_generic exhaust_fan", objects)
         self.assertNotIn("controller_fan controller_fan", objects)
+
+    async def test_names_a_status_patcher_adds_to_heaters_are_listed(self):
+        # mmu_ace adds the ACE dryer (heater_generic mmuN) and humidity sensor to
+        # the heaters lists; objects/list must offer them so clients subscribe.
+        def add_ace(status, is_subscription_update=False, requested=None):
+            heaters = status["heaters"]
+            heaters["available_heaters"] = heaters["available_heaters"] + ["heater_generic mmu0"]
+            heaters["available_sensors"] = heaters["available_sensors"] + [
+                "heater_generic mmu0", "temperature_sensor mmu0_humidity"]
+            return status
+        self.kobra.status_patchers = [add_ace]
+
+        objects, _requests = await self._objects_for(
+            "KS1", "2.7.2.7",
+            available_heaters=["heater_bed", "extruder"],
+            available_sensors=["heater_bed", "extruder"],
+        )
+
+        self.assertEqual(objects.count("heater_generic mmu0"), 1)
+        self.assertIn("temperature_sensor mmu0_humidity", objects)
+
+    async def test_patcher_names_are_listed_when_the_heaters_answer_is_already_patched(self):
+        # On the printer, patch_status_updates' wrapper patches the heaters
+        # answer before objects/list sees it, so the ACE names arrive in the
+        # reported lists already.
+        def add_ace(status, is_subscription_update=False, requested=None):
+            heaters = status["heaters"]
+            for key in ("available_heaters", "available_sensors"):
+                if "heater_generic mmu0" not in heaters[key]:
+                    heaters[key] = heaters[key] + ["heater_generic mmu0"]
+            return status
+        self.kobra.status_patchers = [add_ace]
+
+        objects, _requests = await self._objects_for(
+            "KS1", "2.7.2.7",
+            available_heaters=["heater_bed", "extruder", "heater_generic mmu0"],
+            available_sensors=["heater_bed", "extruder", "heater_generic mmu0"],
+        )
+
+        self.assertEqual(objects.count("heater_generic mmu0"), 1)
+
+    async def test_reported_sensors_no_patcher_added_are_not_listed(self):
+        # Only names our patchers add are offered: subscribing to an object
+        # GoKlipper does not really serve can panic it.
+        objects, _requests = await self._objects_for(
+            "KS1", "2.7.2.7",
+            available_heaters=["heater_bed", "extruder"],
+            available_sensors=["heater_bed", "extruder", "temperature_sensor box"],
+        )
+
+        self.assertNotIn("temperature_sensor box", objects)
 
     async def test_mmu_software_vars_is_listed_for_mainsail(self):
         # Mainsail's Tool Mapping dialog reads automap_strategy from this

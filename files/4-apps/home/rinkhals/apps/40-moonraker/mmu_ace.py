@@ -16,6 +16,7 @@ import sys
 import time
 import traceback
 import tempfile
+import functools
 
 from collections import OrderedDict
 from dataclasses import dataclass, asdict
@@ -42,6 +43,7 @@ from ..common import WebRequest, APITransport, RequestType
 from .mmu_ace_spool_store import MmuAceSpoolStore
 from .mmu_ace_sku import SkuFormat, parse_sku_id_formats
 from .mmu_ace_spool_matcher import MmuAceSpoolMatcher, SpoolmanUnavailable
+from .mmu_ace_dryer import DEFAULT_DRYER_DURATION, MmuAceDryer, MmuDryerState, dryer_status_from_unit
 
 if TYPE_CHECKING:
     FlexCallback = Callable[..., Optional[Coroutine]]
@@ -104,17 +106,11 @@ class MmuUnitStatus:
     has_bypass: bool
     multi_gear: bool
     # Dryer Status
-    dryer_status: str = "stop"  # "stop", "drying", "heater_err"
+    dryer_status: str = MmuDryerState.STOP  # an MmuDryerState, or an unknown hub string as sent
     dryer_temp: int = 0
     dryer_target_temp: int = 0
     dryer_remaining: int = 0  # minutes
     dryer_humidity: int = 0
-
-@dataclass
-class MmuMachineStatus:
-    num_units: int
-    unit_0: MmuUnitStatus
-    unit_1: MmuUnitStatus
 
 @dataclass
 class MmuToolStatus:
@@ -179,7 +175,8 @@ class MmuStatus:
 @dataclass
 class MmuAceStatus:
     mmu: MmuStatus
-    mmu_machine: MmuMachineStatus
+    # num_units plus unit_0 .. unit_<n-1> (MmuUnitStatus); see get_machine_status.
+    mmu_machine: dict
 
 # Happy Hare's settings macro. Mainsail's Tool Mapping dialog reads
 # automap_strategy from it with no fallback, so without it the dialog throws
@@ -377,10 +374,14 @@ class MmuAce:
     endless_spool_groups: List[int] = []
     action: str = ACTION_IDLE
 
+    @staticmethod
+    def default_units() -> List[MmuAceUnit]:
+        """The single placeholder unit kept while no ACE is connected, so the
+        MMU panel still has a unit to draw (shown as disabled)."""
+        return [MmuAceUnit(0, "ACE 1")]
+
     def __init__(self):
-        self.units = [
-            MmuAceUnit(0, "ACE 1")
-        ]
+        self.units = MmuAce.default_units()
 
         self.tools = []
 
@@ -644,6 +645,7 @@ class MmuAceController:
             self.printer = RemotePrinterController(self.server, host)
 
         self._last_gate_fingerprint: str = ""
+        self._ace_sensors_announced = False
         # Last temperature message logged per (unit_id, gate_index), used to
         # log gate temperatures only when they change (issue #130).
         self._last_gate_temp_log: Dict[tuple, Optional[str]] = {}
@@ -692,7 +694,8 @@ class MmuAceController:
             logging.info(f"ACE remains disabled: {reason}")
 
         self.ace.enabled = False
-        self.ace.units = [MmuAceUnit(0, "ACE 1")]
+        self._ace_sensors_announced = False
+        self.ace.units = MmuAce.default_units()
         self.ace.tools = []
         self.ace.ttg_map = []
         self._invalidate_gate_cache()
@@ -815,6 +818,24 @@ class MmuAceController:
 
         return None
 
+    def _announce_ace_sensors(self, unit):
+        # Moonraker's data store reads heaters.available_sensors once, at
+        # klippy_ready, which is before the ACE reports its temperature. Ask it
+        # to read the list again now that a temperature exists. Once per ACE
+        # load: set_ace() and _disable_ace() clear the flag.
+        if self._ace_sensors_announced or getattr(unit, "temp", None) is None:
+            return
+        store = self.server.lookup_component("data_store", None)
+        init = getattr(store, "_init_sensors", None)
+        self._ace_sensors_announced = True
+        if init is None:
+            logging.warning(
+                "mmu_ace: Moonraker data_store has no _init_sensors; "
+                "ACE temperature will not be graphed until Moonraker restarts"
+            )
+            return
+        self._spawn(init())
+
     def _invalidate_gate_cache(self):
         """Invalidate gate lookup cache when units change."""
         self._gate_lookup_cache.clear()
@@ -873,6 +894,7 @@ class MmuAceController:
 
     def set_ace(self, ace: MmuAce):
         self.ace = ace
+        self._ace_sensors_announced = False
         self._handle_status_update(force=True)
 
         # Cancel a retry loop left over from an earlier set_ace()/reinit() call
@@ -1267,6 +1289,7 @@ class MmuAceController:
             unit.status = hub["status"] if "status" in hub else None
             unit.temp = hub["temp"] if "temp" in hub else None
             unit.humidity = hub["humidity"] if "humidity" in hub else None
+            self._announce_ace_sensors(unit)
 
             if "dryer_status" in hub:
                 unit.dryer = hub["dryer_status"]
@@ -1537,32 +1560,15 @@ class MmuAceController:
         )
 
     def get_machine_status(self):
-        # Create dummy unit_1 if only 1 unit exists (Fluidd can't handle null)
-        dummy_unit = MmuUnitStatus(
-            name="",
-            vendor="",
-            version="",
-            num_gates=0,
-            first_gate=0,
-            selector_type="",
-            variable_rotation_distances=False,
-            variable_bowden_lengths=False,
-            require_bowden_move=False,
-            filament_always_gripped=False,
-            has_bypass=False,
-            multi_gear=False,
-            dryer_status="stop",
-            dryer_temp=0,
-            dryer_target_temp=0,
-            dryer_remaining=0,
-            dryer_humidity=0
-        )
-
-        return MmuMachineStatus(
-            num_units = len(self.ace.units),
-            unit_0 = self.get_unit_status(self.ace.units[0], 0) if len(self.ace.units) >= 1 else dummy_unit,
-            unit_1 = self.get_unit_status(self.ace.units[1], 1) if len(self.ace.units) >= 2 else dummy_unit,
-        )
+        # Happy Hare's mmu_machine shape: num_units plus unit_0..unit_{n-1}, one
+        # per ACE. Fluidd and Mainsail loop to num_units and check each key, so
+        # no placeholder units are needed. units is never empty: a disabled or
+        # missing ACE leaves MmuAce.default_units() in place.
+        units = self.ace.units
+        machine = {"num_units": len(units)}
+        for index, unit in enumerate(units):
+            machine[f"unit_{index}"] = self.get_unit_status(unit, index)
+        return machine
 
     def get_unit_status(self, unit: MmuAceUnit, index: int):
         status = MmuUnitStatus(
@@ -1582,7 +1588,8 @@ class MmuAceController:
 
         # Add dryer status if available
         if hasattr(unit, 'dryer') and unit.dryer:
-            status.dryer_status = unit.dryer.get("status", "stop")
+            dryer = dryer_status_from_unit(unit)
+            status.dryer_status = dryer.status
             # GoKlipper reports the ACE temperature and humidity on the hub
             # itself (filament_hubs[i].temp / .humidity) and the remaining
             # time as dryer_status.remain_time, in seconds (duration is in
@@ -1591,10 +1598,9 @@ class MmuAceController:
             temp = getattr(unit, 'temp', None)
             humidity = getattr(unit, 'humidity', None)
             status.dryer_temp = temp if temp is not None else unit.dryer.get("temp", 0)
-            status.dryer_target_temp = unit.dryer.get("target_temp", 0)
-            remain_seconds = unit.dryer.get("remain_time")
+            status.dryer_target_temp = dryer.target_temp
             status.dryer_remaining = (
-                -(-int(remain_seconds) // 60) if remain_seconds is not None
+                dryer.remaining if dryer.remaining is not None
                 else unit.dryer.get("remaining_time", 0)
             )
             status.dryer_humidity = humidity if humidity is not None else unit.dryer.get("humidity", 0)
@@ -2357,6 +2363,15 @@ class MmuAcePatcher:
         self.server = config.get_server()
         self.name = config.get_name()
         self.kobra = self.server.load_component(self.server.config, 'kobra')
+        # Dryer objects, commands and endpoints (mmu_ace_dryer.py). Temperature
+        # objects on by default; humidity off, since most hubs report none.
+        self.dryer = self._new_dryer(
+            temperature_sensor=config.getboolean("temperature_sensor", True),
+            humidity_sensor=config.getboolean("humidity_sensor", False),
+            # Minutes a dryer run lasts when a start does not give DURATION.
+            dryer_duration=config.getint("dryer_duration", DEFAULT_DRYER_DURATION),
+        )
+        self.kobra.register_status_patcher(self.dryer.add_to_heaters)
 
         host = config.get("host", None)
 
@@ -2417,9 +2432,8 @@ class MmuAcePatcher:
         # Spoolman emulation removed - causes system freeze
 
         # dryer control endpoints
-        self.server.register_endpoint("/server/filament_hub/start_drying", ['POST'], self._handle_start_drying)
-        self.server.register_endpoint("/server/filament_hub/stop_drying", ['POST'], self._handle_stop_drying)
-        self.server.register_endpoint("/server/filament_hub/set_fan_speed", ['POST'], self._handle_set_fan_speed)
+        for path, methods, handler in self.dryer.endpoints():
+            self.server.register_endpoint(path, methods, handler)
 
         # mmu status update notification
         self.server.register_notification("mmu_ace:status_update", "mmu_ace_status_update")
@@ -2472,9 +2486,7 @@ class MmuAcePatcher:
             "MMU_CHECK_GATES": self._on_gcode_mmu_check_gates,
             "MMU_GATE_SKUS": self._on_gcode_mmu_gate_skus,
             "MMU_RECOVER": self._on_gcode_mmu_recover,
-            "MMU_DRYER_START": self._on_gcode_dryer_start,
-            "MMU_DRYER_STOP": self._on_gcode_dryer_stop,
-            "MMU_DRYER_FAN_SPEED": self._on_gcode_dryer_fan_speed,
+            **self.dryer.gcode_handlers(),
         }
 
     def register_gcode_handler(self, cmd, callback: FlexCallback):
@@ -3456,59 +3468,20 @@ class MmuAcePatcher:
             speed_override = self._get_gcode_arg_int("SPEED_OVERRIDE", args, default=gate.speed_override),
         )
 
-    async def _on_gcode_dryer_start(self, args: dict[str, str | None], delegate):
-        """Start dryer: MMU_DRYER_START UNIT=0 DURATION=120 [TEMP=45] [FAN_SPEED=0]
+    def _new_dryer(self, **settings) -> MmuAceDryer:
+        return MmuAceDryer(
+            get_ace=lambda: getattr(self, "ace", None),
+            send_request=lambda method, params: self.ace_controller.printer.send_request(method, params),
+            arg_int=self._get_gcode_arg_int,
+            error=lambda message: self.server.error(message),
+            **settings,
+        )
 
-        TEMP is optional and defaults to 45°C (suitable for PLA).
-        Use 55°C for PETG, 65°C for ABS.
-        """
-        unit = self._get_gcode_arg_int("UNIT", args, default=0)
-        duration = self._get_gcode_arg_int("DURATION", args)  # minutes
-        temp = self._get_gcode_arg_int("TEMP", args, default=45)  # Temperature °C (default: PLA)
-        fan_speed = self._get_gcode_arg_int("FAN_SPEED", args, default=0)  # Fan speed
-
-        params = {
-            "id": unit,
-            "duration": duration,
-            "temp": temp,
-            "fan_speed": fan_speed
-        }
-
-        try:
-            await self.ace_controller.printer.send_request(
-                "filament_hub/start_drying",
-                params
-            )
-            logging.info(f"Started dryer on unit {unit} for {duration} minutes")
-        except Exception as e:
-            logging.error(f"Dryer start failed: {e}")
-
-    async def _on_gcode_dryer_stop(self, args: dict[str, str | None], delegate):
-        """Stop dryer: MMU_DRYER_STOP UNIT=0"""
-        unit = self._get_gcode_arg_int("UNIT", args, default=0)
-
-        try:
-            await self.ace_controller.printer.send_request(
-                "filament_hub/stop_drying",
-                {"id": unit}
-            )
-            logging.info(f"Stopped dryer on unit {unit}")
-        except Exception as e:
-            logging.error(f"Dryer stop failed: {e}")
-
-    async def _on_gcode_dryer_fan_speed(self, args: dict[str, str | None], delegate):
-        """Adjust fan: MMU_DRYER_FAN_SPEED UNIT=0 SPEED=4000"""
-        unit = self._get_gcode_arg_int("UNIT", args, default=0)
-        speed = self._get_gcode_arg_int("SPEED", args)
-
-        try:
-            await self.ace_controller.printer.send_request(
-                "filament_hub/set_fan_speed",
-                {"id": unit, "fan_speed": speed}
-            )
-            logging.info(f"Set dryer fan speed to {speed} RPM on unit {unit}")
-        except Exception as e:
-            logging.error(f"Fan speed change failed: {e}")
+    @functools.cached_property
+    def dryer(self) -> MmuAceDryer:
+        """The dryer with default settings. __init__ replaces it with one built
+        from [mmu_ace]; this only serves patchers built without __init__."""
+        return self._new_dryer()
 
     def reinit(self):
 
@@ -3580,7 +3553,8 @@ class MmuAcePatcher:
 
         # Fresh copies: status values can end up in caches that update in place.
         mmu_status = {**self.get_status(),
-                      **{name: dict(value) for name, value in MMU_SOFTWARE_VARS_STATUS.items()}}
+                      **{name: dict(value) for name, value in MMU_SOFTWARE_VARS_STATUS.items()},
+                      **self.dryer.heater_objects()}
 
         # return the full, current status
         if not is_subscription_update:
@@ -3999,59 +3973,6 @@ class MmuAcePatcher:
                 destination[key] = value
 
         return destination
-
-    async def _handle_start_drying(self, web_request):
-        """Start ACE dryer (Anycubic N033 protocol)"""
-        hub_id = web_request.get_int("id")  # 0 or 1
-        fan_speed = web_request.get_int("fan_speed", 0)  # Fan speed, default 0
-        duration = web_request.get_int("duration")  # minutes
-        temp = web_request.get_int("temp")  # Temperature in °C (required)
-
-        params = {
-            "id": hub_id,
-            "duration": duration,
-            "temp": temp,
-            "fan_speed": fan_speed
-        }
-
-        try:
-            result = await self.ace_controller.printer.send_request(
-                "filament_hub/start_drying",
-                params
-            )
-            return {"result": "ok", "data": result}
-        except Exception as e:
-            logging.error(f"Failed to start dryer: {e}")
-            raise self.server.error(f"Dryer start failed: {e}")
-
-    async def _handle_stop_drying(self, web_request):
-        """Stop ACE dryer"""
-        hub_id = web_request.get_int("id")
-
-        try:
-            result = await self.ace_controller.printer.send_request(
-                "filament_hub/stop_drying",
-                {"id": hub_id}
-            )
-            return {"result": "ok"}
-        except Exception as e:
-            logging.error(f"Failed to stop dryer: {e}")
-            raise self.server.error(f"Dryer stop failed: {e}")
-
-    async def _handle_set_fan_speed(self, web_request):
-        """Adjust ACE dryer fan speed during operation"""
-        hub_id = web_request.get_int("id")
-        fan_speed = web_request.get_int("fan_speed")  # RPM
-
-        try:
-            result = await self.ace_controller.printer.send_request(
-                "filament_hub/set_fan_speed",
-                {"id": hub_id, "fan_speed": fan_speed}
-            )
-            return {"result": "ok"}
-        except Exception as e:
-            logging.error(f"Failed to set fan speed: {e}")
-            raise self.server.error(f"Fan speed change failed: {e}")
 
     async def _handle_mmu_request(self, web_request):
         return {
