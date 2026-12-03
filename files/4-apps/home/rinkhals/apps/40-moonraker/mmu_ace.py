@@ -255,6 +255,10 @@ UNIT_UNKNOWN = -1
 TOOL_GATE_UNKNOWN = -1
 TOOL_GATE_BYPASS = -2
 
+# Der Drucker (Display/Firmware) legt Typ und Farbe der externen Spule hier ab,
+# z.B. {"type":"PLA","color":[255,255,255]}
+EXT_FILAMENT_PATH = "/useremain/dev/ext_filament"
+
 # Maximum tools for memory management (prevents unbounded list growth)
 MAX_TOOLS = 32  # Reasonable limit for multi-material printing
 
@@ -1265,7 +1269,6 @@ class MmuAceController:
 
             unit.status = hub["status"] if "status" in hub else None
             unit.temp = hub["temp"] if "temp" in hub else None
-
             if "dryer_status" in hub:
                 unit.dryer = hub["dryer_status"]
 
@@ -1419,6 +1422,28 @@ class MmuAceController:
             return "off"
         return "readonly"
 
+    def _read_ext_filament(self):
+        """Typ und RGB-Farbe der externen Spule aus der Druckerdatei lesen.
+
+        Liefert (type, [r, g, b]) oder None, wenn die Datei fehlt oder ungueltig ist.
+        Nur lesend, aendert nichts am Lade-/Entladeverhalten.
+        """
+        try:
+            with open(EXT_FILAMENT_PATH, "r") as f:
+                data = json.load(f)
+            ext_type = data.get("type")
+            color = data.get("color")
+            if not isinstance(ext_type, str) or not ext_type:
+                return None
+            if not isinstance(color, list) or len(color) < 3:
+                return None
+            rgb = [max(0, min(255, int(c))) for c in color[:3]]
+            return ext_type, rgb
+        except (OSError, ValueError, TypeError, AttributeError) as e:
+            logging.debug(f"[mmu_ace] ext_filament not readable: {e}")
+            return None
+
+
     def get_status(self) -> MmuAceStatus:
 
         gates = [gate for gates in [unit.gates for unit in self.ace.units] for gate in gates]
@@ -1462,6 +1487,15 @@ class MmuAceController:
                 # Gate is empty
                 filament_name = "Empty"
 
+        # ACE aus = Bypass aktiv: Typ und Farbe der externen Spule aus der Druckerdatei anzeigen
+        if not self.ace.enabled:
+            ext = self._read_ext_filament()
+            if ext:
+                ext_type, ext_rgb = ext
+                filament_name = ext_type
+                filament_material = ext_type
+                filament_color = rgba_to_hex(ext_rgb + [255])
+
         # Create active_filament status with proper structure
         # empty is True if no filament loaded, False if loaded
         active_filament_status = ActiveFilamentStatus(
@@ -1484,15 +1518,15 @@ class MmuAceController:
 
         return MmuAceStatus(
             mmu = MmuStatus(
-                enabled = self.ace.enabled,
+                enabled = True,  # MMU bleibt immer ENABLED; self.ace.enabled bleibt intern der ACE-Verbindungsstatus
                 encoder = encoder_status,
                 num_gates = num_gates,
                 print_state = self.ace.print_state.value,
                 is_paused = self.ace.is_paused,
                 is_homed = self.ace.is_homed,
                 unit = self.ace.unit,
-                gate = self.ace.gate,
-                tool = self.ace.tool,
+                gate = TOOL_GATE_BYPASS if not self.ace.enabled else self.ace.gate,  # ACE aus = Bypass ist die gewaehlte Quelle (nur Anzeige)
+                tool = TOOL_GATE_BYPASS if not self.ace.enabled else self.ace.tool,  # nur Anzeige, interner Zustand bleibt unveraendert
                 active_filament = active_filament_status,
                 num_toolchanges = self.ace.num_toolchanges,
                 last_tool = self.ace.last_tool,
@@ -1518,7 +1552,7 @@ class MmuAceController:
                 gate_vendor = gate_vendor,
                 slicer_tool_map = self.get_tools_status(),
                 action = self.ace.action,
-                has_bypass = False,
+                has_bypass = not self.ace.enabled,  # Bypass nur aktiv, wenn ACE aus ist
                 sync_drive = False,
                 sync_feedback_enabled = False,
                 clog_detection_enabled = False,
@@ -1574,7 +1608,7 @@ class MmuAceController:
             variable_bowden_lengths = False,
             require_bowden_move = False,
             filament_always_gripped = False,
-            has_bypass = False,
+            has_bypass = not self.ace.enabled,  # Bypass nur aktiv, wenn ACE aus ist
             multi_gear = False,
         )
 
@@ -1585,7 +1619,6 @@ class MmuAceController:
             status.dryer_target_temp = unit.dryer.get("target_temp", 0)
             status.dryer_remaining = unit.dryer.get("remaining_time", 0)
             status.dryer_humidity = unit.dryer.get("humidity", 0)
-
         return status
 
     def get_tools_status(self):
