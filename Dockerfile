@@ -104,7 +104,7 @@ RUN npm run build
 
 ###############################################################
 # build-web-backend builds the Go backend
-FROM golang:1.24-alpine AS build-web-backend
+FROM golang:1.26-alpine AS build-web-backend
 COPY ./files/4-apps/home/rinkhals/apps/65-rinkhals-web /app
 COPY --from=build-web-ui /web-portal/build /app/ui
 WORKDIR /app
