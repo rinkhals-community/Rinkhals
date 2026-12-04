@@ -42,6 +42,7 @@ from ..common import WebRequest, APITransport, RequestType
 from .mmu_ace_spool_store import MmuAceSpoolStore
 from .mmu_ace_sku import SkuFormat, parse_sku_id_formats
 from .mmu_ace_spool_matcher import MmuAceSpoolMatcher, SpoolmanUnavailable
+from .mmu_ace_gkapi import ExtSpoolInfo, ExtSpoolMaterial, GkapiRpcClient, GkapiRpcError
 
 if TYPE_CHECKING:
     FlexCallback = Callable[..., Optional[Coroutine]]
@@ -723,6 +724,12 @@ class MmuAceController:
         # The bypass spool being fetched, and when its last fetch failed.
         self._bypass_spool_fetching: Optional[int] = None
         self._bypass_spool_failed_at: Optional[float] = None
+        # Sends a Spoolman pick for the bypass on to the printer's own external
+        # spool setting (gkapi). None = off. Set by MmuAcePatcher.
+        self.gkapi: Optional[GkapiRpcClient] = None
+        # The spool picked in Spoolman whose details are still on their way;
+        # only a pick is sent on, so a value set on the screen since is kept.
+        self._ext_spool_sync_pending: Optional[int] = None
 
         # Start periodic cache cleanup task (runs every 60 seconds)
         # Removes expired temperature cache entries to prevent slow memory leak
@@ -886,8 +893,42 @@ class MmuAceController:
             return
         before = self.bypass_filament
         self._refresh_bypass_spool()
+        self._ext_spool_sync_pending = self._bypass_spool_id
+        if self._bypass_spool_id is not None and self._bypass_spool_info.known:
+            self._sync_ext_spool(self._bypass_spool_info)
         if self.bypass_filament != before:
             self._handle_status_update(force=True)
+
+    def _sync_ext_spool(self, bypass: BypassFilament):
+        """Send a picked bypass spool to the printer's external spool setting."""
+        if self._ext_spool_sync_pending != bypass.spool_id:
+            return
+        self._ext_spool_sync_pending = None
+        if self.gkapi is None:
+            return
+        material = ExtSpoolMaterial.parse(bypass.material)
+        if material is None or len(bypass.color) < 6:
+            logging.info(f"[mmu_ace] Spool {bypass.spool_id}: material {bypass.material!r} "
+                         "or its colour has no match on the printer screen; "
+                         "external spool setting left as it is")
+            return
+        info = ExtSpoolInfo(material=material, rgb=tuple(hex_to_rgb(bypass.color[:6])))
+        current = self._ext_filament
+        if current.material == material.value and current.color[:6] == bypass.color[:6]:
+            return
+        self._spawn(self._send_ext_spool(info))
+
+    async def _send_ext_spool(self, info: ExtSpoolInfo):
+        """Background task (see _spawn): nothing waits on it, a failure is only logged."""
+        gkapi = self.gkapi
+        if gkapi is None:
+            return
+        try:
+            await gkapi.set_ext_spool(info)
+            logging.info(f"[mmu_ace] Printer external spool set to {info.material.value} "
+                         f"#{rgba_to_hex(rgb_to_rgba(list(info.rgb)))[:6]} (screen shows it after a restart)")
+        except Exception as e:
+            logging.error(f"[mmu_ace] Could not set the printer's external spool: {e}")
 
     async def _fetch_bypass_spool(self, spool_id: int):
         try:
@@ -912,6 +953,7 @@ class MmuAceController:
             self._bypass_spool_info = info
             if self.ace.external_spool:
                 self._handle_status_update(force=True)
+        self._sync_ext_spool(info)
 
     @classmethod
     def _bypass_info_from_spool(cls, spool: dict) -> BypassFilament:
@@ -2694,6 +2736,11 @@ class MmuAcePatcher:
                                                sku_spool_id=sku_spool_id,
                                                vendor_prefixes=vendor_prefixes)
         self.ace_controller._on_ace_disabled = self._reset_mmu_status_cache
+        # A Spoolman pick for the external spool also sets the printer's own
+        # external spool setting (what the slicer and the print checks see, and
+        # the touchscreen after a restart). On by default; this printer only.
+        if host is None and config.getboolean("external_spool_sync", True):
+            self.ace_controller.gkapi = GkapiRpcClient()
         # The bypass follows Spoolman's active spool while the external spool is in use.
         self.server.register_event_handler(
             "spoolman:active_spool_set",

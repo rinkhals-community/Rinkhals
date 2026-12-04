@@ -427,6 +427,36 @@ no ACE.
 spool from the gate's mapping — or clears it, if that gate has none — so whatever `M555` set
 is replaced as soon as the printer loads a gate.
 
+## External spool (no ACE connected)
+
+With the ACE off or unplugged, the printer feeds from the external spool holder. The MMU panel
+then shows the **Bypass** gate selected, and Loaded/Unloaded follows the toolhead filament
+sensor. MMU load, unload, eject and dryer commands answer in the console instead of acting, and
+gate or tool-map edits are refused: the four gates shown are only placeholders until the ACE is
+back.
+
+What the bypass holds is published the way Happy Hare 4.2 does it, in `mmu.active_filament`
+(name, vendor, material, colour, spool ID, temperature):
+
+- the Spoolman **active spool**, if one is set and it is not assigned to an ACE gate (with the
+  ACE off, the active spool is often just the last ACE roll loaded);
+- otherwise the external spool set on the **printer screen** (material and colour).
+
+Mainsail and Fluidd do not draw `active_filament` yet. Fluidd shows the Spoolman active spool
+on the bypass; Mainsail colours the filament path from it but names the bypass spool "Unknown".
+
+Picking a spool in Spoolman while the external spool is in use also sets the printer's own
+external spool setting to the spool's material and colour: what the slicer and the print checks
+see. The touchscreen only reads that setting at boot, so it shows the change after the next
+power cycle. Only materials the screen offers are sent (PLA, PLA+, PLA Silk/Matte/Metal/Marble/
+Glow/Galaxy, PLA-CF, PETG, PETG-CF, ABS, ASA, TPU, TPU 95A, PVA, PA, PC). A setting changed on
+the screen afterwards is kept until the next Spoolman pick. To turn the sync off:
+
+```
+[mmu_ace]
+external_spool_sync: False
+```
+
 ## Troubleshooting
 
 | Symptom | Cause |
