@@ -261,6 +261,9 @@ UNIT_UNKNOWN = -1
 TOOL_GATE_UNKNOWN = -1
 TOOL_GATE_BYPASS = -2
 
+# Answer to gate, tool-map and spool edits while the external spool is in use.
+GATE_EDIT_HINT = "Gate and tool-map edits apply to the ACE; set the external spool in Spoolman."
+
 # Maximum tools for memory management (prevents unbounded list growth)
 MAX_TOOLS = 32  # Reasonable limit for multi-material printing
 
@@ -381,6 +384,13 @@ class MmuAce:
     filament: MmuAceFilament = MmuAceFilament()
     endless_spool_groups: List[int] = []
     action: str = ACTION_IDLE
+    # No ACE connected and GoKlipper reports the external spool in use
+    # (filament_hub.ext_spool). Reported to the web UIs as the bypass gate;
+    # `enabled` keeps meaning "ACE hardware present" for everything else.
+    external_spool: bool = False
+    # filament_hub.filament_present: the toolhead filament sensor (an encoder
+    # on KS1) sees filament. Only meaningful while external_spool is set.
+    external_filament_present: bool = False
 
     def __init__(self):
         self.units = [
@@ -658,6 +668,10 @@ class MmuAceController:
         # since that cache lives on the patcher, not the controller.
         self._on_ace_disabled: Optional[Callable[[], None]] = None
 
+        # Last filament_hub.ext_spool seen. Subscription updates only carry the
+        # keys that changed, so this outlives the update that set it.
+        self._hub_ext_spool: bool = False
+
         # Start periodic cache cleanup task (runs every 60 seconds)
         # Removes expired temperature cache entries to prevent slow memory leak
         asyncio.create_task(self._periodic_cache_cleanup())
@@ -706,6 +720,42 @@ class MmuAceController:
 
         if self._on_ace_disabled is not None:
             self._on_ace_disabled()
+
+    def _update_external_spool(self, filament_hub: Any) -> bool:
+        """Track GoKlipper's external-spool fields from a filament_hub status.
+
+        Decoded from gklib (KS1 2.7.3.5, FilamentHub.Get_status):
+        ext_spool = no ACE connected and the current print is not an ACE print;
+        filament_present = toolhead filament sensor. Checked on a KS1 with the
+        ACE off: hand-loading filament sets filament_present 1, pulling it out 0.
+
+        Returns True when what get_status() reports changed, so the caller
+        pushes an update.
+        """
+        if not isinstance(filament_hub, dict):
+            return False
+
+        if "ext_spool" in filament_hub:
+            self._hub_ext_spool = bool(filament_hub["ext_spool"])
+        present = self.ace.external_filament_present
+        if "filament_present" in filament_hub:
+            present = bool(filament_hub["filament_present"])
+
+        active = self._hub_ext_spool and not self.ace.enabled
+        mode_changed = active != self.ace.external_spool
+        present_changed = present != self.ace.external_filament_present
+
+        self.ace.external_spool = active
+        self.ace.external_filament_present = present
+
+        if mode_changed:
+            logging.info(f"[mmu_ace] External spool mode {'on' if active else 'off'}")
+            # Same reason as in _disable_ace: the next push must be a full
+            # snapshot, not a diff against the other mode.
+            if self._on_ace_disabled is not None:
+                self._on_ace_disabled()
+
+        return mode_changed or (active and present_changed)
 
     def _handle_status_update(self, force: bool = False, throttle: bool = False):
         """Send status update notification with debouncing or throttling.
@@ -914,6 +964,10 @@ class MmuAceController:
                 result = await klippy_apis.query_objects({ "filament_hub": None })
                 if not self._has_filament_hub_data(result):
                     self._disable_ace("ACE not connected at startup — will re-enable on reconnect")
+                    # The same answer says whether the external spool is in use;
+                    # later updates only carry changes, so read it now.
+                    if isinstance(result, dict) and self._update_external_spool(result.get("filament_hub")):
+                        self._handle_status_update(force=True)
                     try:
                         await self.printer.subscribe_objects(
                             {"filament_hub": None},
@@ -988,6 +1042,8 @@ class MmuAceController:
 
         if not self._has_filament_hub_data(result):
             self._disable_ace("filament_hub missing from subscription response")
+            if isinstance(result, dict) and self._update_external_spool(result.get("filament_hub")):
+                self._handle_status_update(force=True)
             return
 
         logging.debug(f"mmu ace status subscribe: {result}")
@@ -1038,11 +1094,15 @@ class MmuAceController:
                 return
 
             if "filament_hubs" not in filament_hub:
-                # Partial update: filament_hubs unchanged, only current_filament may have changed
+                # Partial update: filament_hubs unchanged. current_filament or the
+                # external-spool fields (ext_spool, filament_present) may have changed.
+                external_changed = self._update_external_spool(filament_hub)
                 current_filament = filament_hub.get("current_filament")
 
                 if current_filament is not None:
                     self._sync_loaded_gate_from_current_filament(current_filament)
+                    self._handle_status_update(force=True)
+                elif external_changed:
                     self._handle_status_update(force=True)
                 else:
                     logging.debug(
@@ -1059,6 +1119,8 @@ class MmuAceController:
                 # subscription callback handles re-enable automatically.
                 if self.ace.enabled:
                     self._disable_ace("ACE cable disconnected (filament_hubs=null)")
+                if self._update_external_spool(filament_hub):
+                    self._handle_status_update(force=True)
                 return
 
             # Fetch temperature info for all gates with material
@@ -1372,6 +1434,10 @@ class MmuAceController:
             logging.info("[mmu_ace] ACE reconnected — re-enabling")
             ace.enabled = True
 
+        # A connected ACE ends external spool mode, whatever ext_spool last said.
+        if self._update_external_spool(filament_hub):
+            self._last_gate_fingerprint = ""  # force the push below
+
         # Restore the previous tool-to-gate map if it still matches the
         # current topology (same tool count, and every entry points at a gate
         # that still exists). A custom mapping the user set via MMU_TTG_MAP
@@ -1469,6 +1535,21 @@ class MmuAceController:
                 # Gate is empty
                 filament_name = "Empty"
 
+        # No ACE, external spool in use: report it as the bypass gate. Both web
+        # UIs then show the panel enabled with Bypass selected, take the spool
+        # colour from Spoolman's active spool, and skip the tool-map step at
+        # print start. The ACE's own gate/tool state is left alone, so it is
+        # back as it was when the ACE reconnects.
+        external = self.ace.external_spool
+        gate = TOOL_GATE_BYPASS if external else self.ace.gate
+        tool = TOOL_GATE_BYPASS if external else self.ace.tool
+        if external:
+            loaded = self.ace.external_filament_present
+            filament_pos = FILAMENT_POS_LOADED if loaded else FILAMENT_POS_UNLOADED
+            # Mainsail reads `filament` as Happy Hare's loaded state.
+            filament_name = "Loaded" if loaded else "Unloaded"
+            filament_vendor = filament_material = filament_color = ""
+
         # Create active_filament status with proper structure
         # empty is True if no filament loaded, False if loaded
         active_filament_status = ActiveFilamentStatus(
@@ -1491,15 +1572,15 @@ class MmuAceController:
 
         return MmuAceStatus(
             mmu = MmuStatus(
-                enabled = self.ace.enabled,
+                enabled = self.ace.enabled or external,
                 encoder = encoder_status,
                 num_gates = num_gates,
                 print_state = self.ace.print_state.value,
                 is_paused = self.ace.is_paused,
                 is_homed = self.ace.is_homed,
                 unit = self.ace.unit,
-                gate = self.ace.gate,
-                tool = self.ace.tool,
+                gate = gate,
+                tool = tool,
                 active_filament = active_filament_status,
                 num_toolchanges = self.ace.num_toolchanges,
                 last_tool = self.ace.last_tool,
@@ -1525,7 +1606,7 @@ class MmuAceController:
                 gate_vendor = gate_vendor,
                 slicer_tool_map = self.get_tools_status(),
                 action = self.ace.action,
-                has_bypass = False,
+                has_bypass = external,
                 sync_drive = False,
                 sync_feedback_enabled = False,
                 clog_detection_enabled = False,
@@ -1589,7 +1670,8 @@ class MmuAceController:
             variable_bowden_lengths = False,
             require_bowden_move = False,
             filament_always_gripped = False,
-            has_bypass = False,
+            # Fluidd draws the bypass spool only when the unit and mmu both say so.
+            has_bypass = index == 0 and self.ace.external_spool,
             multi_gear = False,
         )
 
@@ -2481,6 +2563,8 @@ class MmuAcePatcher:
             "MMU_UNLOAD": self._on_gcode_mmu_unload,
             "MMU_EJECT": self._on_gcode_mmu_eject,
             "MMU_CHANGE_TOOL": self._on_gcode_mmu_change_tool,
+            "MMU_PRELOAD": self._on_gcode_mmu_preload,
+            "MMU_UNLOCK": self._on_gcode_mmu_unlock,
             "MMU_HOME": self._on_gcode_mmu_home,
             "MMU_CHECK_GATE": self._on_gcode_mmu_check_gate,
             "MMU_CHECK_GATES": self._on_gcode_mmu_check_gates,
@@ -2540,6 +2624,14 @@ class MmuAcePatcher:
         tool = self._get_gcode_arg_int("TOOL", args, default=-1)
         gate = self._get_gcode_arg_int("GATE", args, default=-1)
         bypass = self._get_gcode_arg_int("BYPASS", args, default=0)
+
+        if getattr(self.ace, "external_spool", False):
+            if bypass == 1:
+                # Already the only choice; nothing to change.
+                await self._send_gcode_response("MMU_SELECT: external spool (bypass) is selected")
+                return None
+            await self._refuse_on_external_spool("MMU_SELECT")
+            return None
 
         if bypass == 1:
             # ACE has no bypass - log warning
@@ -2624,6 +2716,30 @@ class MmuAcePatcher:
             self.server.send_event("server:gcode_response", message)
         except Exception as e:
             logging.error(f"Failed to send gcode response: {e}")
+
+    async def _refuse_on_external_spool(self, command: str,
+                                        hint: str = "Load and unload it at the extruder.") -> bool:
+        """In external spool mode there is no ACE to drive: answer instead of
+        heating the nozzle or sending ACE commands to GoKlipper. Returns True
+        when the command was answered and must stop here."""
+        if not getattr(self.ace, "external_spool", False):
+            return False
+        message = f"{command}: no ACE connected, the external spool is in use. {hint}"
+        logging.info(message)
+        await self._send_gcode_response(message)
+        return True
+
+    async def _on_gcode_mmu_preload(self, args: dict[str, str | None], delegate):
+        """Not an ACE command; registered only to answer in external spool mode."""
+        if await self._refuse_on_external_spool("MMU_PRELOAD"):
+            return None
+        return await delegate()
+
+    async def _on_gcode_mmu_unlock(self, args: dict[str, str | None], delegate):
+        """Not an ACE command; registered only to answer in external spool mode."""
+        if await self._refuse_on_external_spool("MMU_UNLOCK"):
+            return None
+        return await delegate()
 
     async def _ensure_extruder_temp(self, gate: int, min_temp: int = 170) -> bool:
         """Ensure extruder is heated to proper temperature for filament operations.
@@ -2728,6 +2844,8 @@ class MmuAcePatcher:
         Automatically heats extruder to proper temperature for selected gate.
         If GATE not specified, uses currently selected gate from MMU_SELECT.
         """
+        if await self._refuse_on_external_spool("MMU_LOAD"):
+            return None
         gate = self._get_gcode_arg_int("GATE", args, -1)
         length = self._get_gcode_arg_float("LENGTH", args, default=100.0)
         speed = self._get_gcode_arg_float("SPEED", args, default=25.0)
@@ -2803,6 +2921,8 @@ class MmuAcePatcher:
         Automatically heats extruder to min_extrude_temp if needed.
         If GATE not specified, uses UNWIND_ALL_FILAMENT to unload all gates.
         """
+        if await self._refuse_on_external_spool("MMU_UNLOAD"):
+            return None
         gate = self._get_gcode_arg_int("GATE", args, -1)
         length = self._get_gcode_arg_float("LENGTH", args, default=100.0)
         speed = self._get_gcode_arg_float("SPEED", args, default=20.0)
@@ -2986,6 +3106,8 @@ class MmuAcePatcher:
         Uses GoKlipper's UNWIND_FILAMENT G-code command internally with longer distance.
         Automatically heats extruder to min_extrude_temp if needed.
         """
+        if await self._refuse_on_external_spool("MMU_EJECT"):
+            return None
         gate = self._get_gcode_arg_int("GATE", args, -1)
         length = self._get_gcode_arg_float("LENGTH", args, default=500.0)  # Eject more for full removal
         speed = self._get_gcode_arg_float("SPEED", args, default=20.0)
@@ -3041,6 +3163,8 @@ class MmuAcePatcher:
 
     async def _on_gcode_mmu_check_gate(self, args: dict[str, str | None], delegate):
         """Check a specific gate for filament - ACE detects via RFID automatically"""
+        if await self._refuse_on_external_spool("MMU_CHECK_GATE"):
+            return None
         gate = self._get_gcode_arg_int("GATE", args, -1)
 
         # Trigger status update to refresh RFID data
@@ -3064,6 +3188,8 @@ class MmuAcePatcher:
 
     async def _on_gcode_mmu_check_gates(self, args: dict[str, str | None], delegate):
         """Check all gates for filament - ACE detects via RFID automatically"""
+        if await self._refuse_on_external_spool("MMU_CHECK_GATES"):
+            return None
 
         # Trigger status update to refresh RFID data
         self.ace_controller._handle_status_update(force=True)
@@ -3111,6 +3237,8 @@ class MmuAcePatcher:
 
     async def _on_gcode_mmu_recover(self, args: dict[str, str | None], delegate):
         """Recover MMU state by refreshing ACE status and RFID data."""
+        if await self._refuse_on_external_spool("MMU_RECOVER"):
+            return None
 
         if args:
             unsupported = ", ".join(
@@ -3140,6 +3268,8 @@ class MmuAcePatcher:
     # Triggered on ToolToGate edit in ui
     async def _on_gcode_mmu_ttg_map(self, args: dict[str, str | None], delegate):
         logging.debug(f"handle mmu_ttg_map: {json.dumps(args)}")
+        if await self._refuse_on_external_spool("MMU_TTG_MAP", GATE_EDIT_HINT):
+            return None
 
         # Check if this is a reset command
         reset = self._get_gcode_arg_int("RESET", args, default=0)
@@ -3203,6 +3333,8 @@ class MmuAcePatcher:
         """MMU_REMAP_TTG TOOL=<t> GATE=<g> maps one tool. In Happy Hare,
         MMU_TTG_MAP is an alias of this command, so without TOOL/GATE it takes
         RESET and MAP the same way."""
+        if await self._refuse_on_external_spool("MMU_REMAP_TTG", GATE_EDIT_HINT):
+            return None
         if "TOOL" not in args and "GATE" not in args:
             return await self._on_gcode_mmu_ttg_map(args, delegate)
 
@@ -3262,6 +3394,8 @@ class MmuAcePatcher:
     # Triggered on ToolToGate edit in ui
     async def _on_gcode_mmu_endless_spool(self, args: dict[str, str | None], delegate):
         """Configure endless spool groups (Happy Hare compatible)"""
+        if await self._refuse_on_external_spool("MMU_ENDLESS_SPOOL", GATE_EDIT_HINT):
+            return None
         logging.debug(f"handle _on_gcode_mmu_endless_spool: {json.dumps(args)}")
         num_gates = sum(len(unit.gates) for unit in self.ace.units)
 
@@ -3329,7 +3463,14 @@ class MmuAcePatcher:
 
         # Tested for the value, not just presence, matching _on_gcode_mmu_ttg_map:
         # RESET=0 is a legitimate "not a reset" and must not wipe every assignment.
-        if self._get_gcode_arg_int("RESET", args, default=0) == 1:
+        reset = self._get_gcode_arg_int("RESET", args, default=0) == 1
+        # The gates shown without an ACE are placeholders: a spool assigned to
+        # one would be remembered and could bind to whatever roll sits in that
+        # gate when the ACE comes back. A full reset is still allowed.
+        if not reset and await self._refuse_on_external_spool("MMU_GATE_MAP", GATE_EDIT_HINT):
+            return None
+
+        if reset:
             # Only the Spoolman assignments are ours to reset. Everything else in the
             # gate map (status, material, colour, temperature) is rebuilt from the
             # ACE hub on the next poll, so clearing it here would be undone in ~20s.
@@ -3431,6 +3572,8 @@ class MmuAcePatcher:
         Does the same job as the UI's spool picker, for the console, macros and
         slicer start-gcode. A non-positive SPOOLID clears the assignment.
         """
+        if await self._refuse_on_external_spool("MMU_SET_SPOOL", GATE_EDIT_HINT):
+            return None
         try:
             gate_index = self._get_gcode_arg_int("GATE", args)
             spool_id = self._get_gcode_arg_int("SPOOLID", args)
@@ -3503,6 +3646,8 @@ class MmuAcePatcher:
         TEMP is optional and defaults to 45°C (suitable for PLA).
         Use 55°C for PETG, 65°C for ABS.
         """
+        if await self._refuse_on_external_spool("MMU_DRYER_START"):
+            return None
         unit = self._get_gcode_arg_int("UNIT", args, default=0)
         duration = self._get_gcode_arg_int("DURATION", args)  # minutes
         temp = self._get_gcode_arg_int("TEMP", args, default=45)  # Temperature °C (default: PLA)
@@ -3526,6 +3671,8 @@ class MmuAcePatcher:
 
     async def _on_gcode_dryer_stop(self, args: dict[str, str | None], delegate):
         """Stop dryer: MMU_DRYER_STOP UNIT=0"""
+        if await self._refuse_on_external_spool("MMU_DRYER_STOP"):
+            return None
         unit = self._get_gcode_arg_int("UNIT", args, default=0)
 
         try:
@@ -3539,6 +3686,8 @@ class MmuAcePatcher:
 
     async def _on_gcode_dryer_fan_speed(self, args: dict[str, str | None], delegate):
         """Adjust fan: MMU_DRYER_FAN_SPEED UNIT=0 SPEED=4000"""
+        if await self._refuse_on_external_spool("MMU_DRYER_FAN_SPEED"):
+            return None
         unit = self._get_gcode_arg_int("UNIT", args, default=0)
         speed = self._get_gcode_arg_int("SPEED", args)
 
