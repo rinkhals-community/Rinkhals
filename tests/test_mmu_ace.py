@@ -1,12 +1,16 @@
 import asyncio
 import importlib.util
+import json
 import logging
+import os
 import re
 import sys
+import tempfile
 import time
 import types
 import unittest
 import urllib.parse
+from dataclasses import asdict
 from pathlib import Path
 from unittest import mock
 
@@ -5152,6 +5156,208 @@ class MmuAceExternalSpoolCommandTests(unittest.IsolatedAsyncioTestCase):
         handlers = self.patcher._gcode_handlers()
         self.assertEqual(handlers["MMU_PRELOAD"], self.patcher._on_gcode_mmu_preload)
         self.assertEqual(handlers["MMU_UNLOCK"], self.patcher._on_gcode_mmu_unlock)
+
+
+class MmuAceBypassFilamentTests(unittest.IsolatedAsyncioTestCase):
+    """Happy Hare 4.2 publishes the bypass filament in active_filament (frontends
+    read it when gate == -2). With the external spool in use it comes from
+    Spoolman's active spool, else from the printer's own ext_filament setting."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.module = load_mmu_ace_module()
+
+    def setUp(self):
+        self.original_create_task = self.module.asyncio.create_task
+        self.module.asyncio.create_task = lambda coro: DummyTask(coro)
+        self.tmp = tempfile.TemporaryDirectory()
+        self.ext_path = os.path.join(self.tmp.name, "ext_filament")
+        self.original_ext_path = self.module.EXT_FILAMENT_PATH
+        self.module.EXT_FILAMENT_PATH = self.ext_path
+
+        self.server = DummyServer()
+        self.controller = self.module.MmuAceController(self.server, host=None)
+        self.controller.ace = self.module.MmuAce()
+        self.controller.ace.enabled = False
+        self.status_updates = []
+        self.controller._handle_status_update = lambda *a, **kw: self.status_updates.append(kw)
+        self.controller._on_ace_disabled = lambda: None
+        self.spawned = []
+        self.controller._spawn = lambda coro: self.spawned.append(coro)
+        self.spools = {}
+
+        async def get_spool(spool_id):
+            return self.spools.get(spool_id)
+        self.controller._matcher.get_spool = get_spool
+
+    def tearDown(self):
+        self.module.asyncio.create_task = self.original_create_task
+        self.module.EXT_FILAMENT_PATH = self.original_ext_path
+        for coro in self.spawned:
+            coro.close()
+        self.tmp.cleanup()
+
+    def _write_ext(self, material, rgb, mtime):
+        with open(self.ext_path, "w") as f:
+            json.dump({"type": material, "color": rgb}, f)
+        os.utime(self.ext_path, (mtime, mtime))
+
+    async def _update(self, **filament_hub):
+        await self.controller._handle_mmu_ace_status_update({"filament_hub": filament_hub}, 0.0)
+
+    async def _run_spawned(self):
+        while self.spawned:
+            await self.spawned.pop(0)
+
+    def _active(self):
+        return self.controller.get_status().mmu.active_filament
+
+    @staticmethod
+    def _spool(spool_id, vendor="Jayo", name="PLA Red", material="PLA",
+               color_hex="ff0000", temp=210):
+        return {"id": spool_id, "filament": {
+            "vendor": {"name": vendor}, "name": name, "material": material,
+            "color_hex": color_hex, "settings_extruder_temp": temp}}
+
+    async def test_printer_setting_fills_the_bypass_without_spoolman(self):
+        self._write_ext("TPU", [135, 206, 235], 1000)
+
+        await self._update(ext_spool=1, filament_present=1)
+
+        active = self._active()
+        self.assertEqual(active.filament_name, "TPU")
+        self.assertEqual(active.material, "TPU")
+        self.assertEqual(active.color, "87CEEBFF")
+        self.assertEqual(active.spool_id, -1)
+        self.assertFalse(active.empty)
+
+    async def test_screen_change_is_picked_up_and_pushed(self):
+        self._write_ext("TPU", [135, 206, 235], 1000)
+        await self._update(ext_spool=1, filament_present=0)
+        self.status_updates.clear()
+
+        self._write_ext("PLA", [255, 0, 0], 2000)
+        await self._update(filament_present=0, tracker_filament_present=1)
+
+        self.assertEqual(self.status_updates, [{"force": True}])
+        self.assertEqual(self._active().material, "PLA")
+        self.assertEqual(self._active().color, "FF0000FF")
+
+    async def test_unchanged_file_is_not_reread(self):
+        self._write_ext("TPU", [135, 206, 235], 1000)
+        await self._update(ext_spool=1, filament_present=0)
+        self.status_updates.clear()
+
+        await self._update(tracker_filament_present=1)
+
+        self.assertEqual(self.status_updates, [])
+
+    async def test_garbage_file_leaves_the_bypass_blank(self):
+        with open(self.ext_path, "w") as f:
+            f.write("{not json")
+
+        await self._update(ext_spool=1, filament_present=0)
+
+        active = self._active()
+        self.assertEqual(active.filament_name, "")
+        self.assertEqual(active.color, "")
+        self.assertEqual(active.spool_id, -1)
+
+    async def test_spoolman_active_spool_wins_over_the_printer_setting(self):
+        self._write_ext("TPU", [135, 206, 235], 1000)
+        spoolman = self.server.add_spoolman()
+        spoolman.spool_id = 23
+        self.spools[23] = self._spool(23)
+
+        await self._update(ext_spool=1, filament_present=1)
+        # Printer setting until Spoolman answers.
+        self.assertEqual(self._active().material, "TPU")
+        await self._run_spawned()
+
+        active = self._active()
+        self.assertEqual(active.filament_name, "Jayo PLA Red")
+        self.assertEqual(active.vendor, "Jayo")
+        self.assertEqual(active.manufacturer, "Jayo")
+        self.assertEqual(active.material, "PLA")
+        self.assertEqual(active.color, "FF0000FF")
+        self.assertEqual(active.spool_id, 23)
+        self.assertEqual(active.temperature, 210)
+        self.assertIn({"force": True}, self.status_updates)
+
+    async def test_picking_a_spool_updates_the_bypass(self):
+        spoolman = self.server.add_spoolman()
+        await self._update(ext_spool=1, filament_present=1)
+        self.spools[7] = self._spool(7, vendor="", name="Galaxy Black", color_hex="111111")
+
+        spoolman.spool_id = 7
+        self.controller.on_active_spool_set(7)
+        await self._run_spawned()
+
+        self.assertEqual(self._active().filament_name, "Galaxy Black")
+        self.assertEqual(self._active().spool_id, 7)
+
+    async def test_clearing_the_pick_falls_back_to_the_printer_setting(self):
+        self._write_ext("TPU", [135, 206, 235], 1000)
+        spoolman = self.server.add_spoolman()
+        spoolman.spool_id = 23
+        self.spools[23] = self._spool(23)
+        await self._update(ext_spool=1, filament_present=1)
+        await self._run_spawned()
+        self.status_updates.clear()
+
+        spoolman.spool_id = None
+        self.controller.on_active_spool_set(None)
+
+        self.assertEqual(self._active().material, "TPU")
+        self.assertEqual(self.status_updates, [{"force": True}])
+
+    async def test_last_ace_roll_is_not_shown_as_the_bypass(self):
+        self._write_ext("TPU", [135, 206, 235], 1000)
+        spoolman = self.server.add_spoolman()
+        self.controller._manual_spool_overrides[0] = 25
+        self.spools[25] = self._spool(25)
+        await self.controller._activate_spoolman_for_gate(0)
+        spoolman.spool_id = 25
+        self.controller.on_active_spool_set(25)
+
+        await self._update(ext_spool=1, filament_present=1)
+
+        self.assertEqual(self.spawned, [])
+        self.assertEqual(self._active().material, "TPU")
+        self.assertEqual(self._active().spool_id, -1)
+
+    async def test_spoolman_outage_keeps_the_printer_setting(self):
+        self._write_ext("TPU", [135, 206, 235], 1000)
+        spoolman = self.server.add_spoolman()
+        spoolman.spool_id = 23
+
+        async def unavailable(spool_id):
+            raise self.module.SpoolmanUnavailable("down")
+        self.controller._matcher.get_spool = unavailable
+
+        await self._update(ext_spool=1, filament_present=1)
+        await self._run_spawned()
+
+        self.assertEqual(self._active().material, "TPU")
+
+    async def test_pick_while_the_ace_is_connected_changes_nothing(self):
+        self.controller.ace.enabled = True
+        spoolman = self.server.add_spoolman()
+        spoolman.spool_id = 23
+
+        self.controller.on_active_spool_set(23)
+
+        self.assertEqual(self.spawned, [])
+        self.assertEqual(self.status_updates, [])
+
+    async def test_active_filament_keeps_its_keys_in_ace_mode(self):
+        self.controller.ace.enabled = True
+
+        active = asdict(self._active())
+
+        for key in ("filament_name", "material", "vendor", "color",
+                    "spool_id", "temperature", "td", "empty"):
+            self.assertIn(key, active)
 
 
 class MmuAceExternalSpoolPrintDataTests(unittest.TestCase):
