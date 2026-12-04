@@ -103,6 +103,9 @@ class MmuUnitStatus:
     filament_always_gripped: bool
     has_bypass: bool
     multi_gear: bool
+    # Any gate can be preloaded or ejected, not only the selected one: the ACE
+    # unwinds any slot. Fluidd 1.38 greys those actions out without it.
+    can_crossload: bool = True
     # Dryer Status
     dryer_status: str = "stop"  # "stop", "drying", "heater_err"
     dryer_temp: int = 0
@@ -2467,6 +2470,7 @@ class MmuAcePatcher:
             "MMU_LOAD": self._on_gcode_mmu_load,
             "MMU_UNLOAD": self._on_gcode_mmu_unload,
             "MMU_EJECT": self._on_gcode_mmu_eject,
+            "MMU_CHANGE_TOOL": self._on_gcode_mmu_change_tool,
             "MMU_HOME": self._on_gcode_mmu_home,
             "MMU_CHECK_GATE": self._on_gcode_mmu_check_gate,
             "MMU_CHECK_GATES": self._on_gcode_mmu_check_gates,
@@ -2938,6 +2942,33 @@ class MmuAcePatcher:
             await self._send_gcode_response(message)
 
         return None  # Don't execute original command
+
+    async def _on_gcode_mmu_change_tool(self, args: dict[str, str | None], delegate):
+        """MMU_CHANGE_TOOL GATE=<g> | TOOL=<t>: load that gate, unloading the
+        loaded one first, which is what MMU_LOAD does.
+
+        Fluidd 1.38's gate menu sends GATE= ("Change tool"). gklib registers no
+        MMU_* commands, so without this handler it fails as unknown. TOOL= is
+        resolved through the tool-to-gate map, as in Happy Hare.
+        """
+        num_gates = sum(len(unit.gates) for unit in self.ace.units)
+        gate = self._get_gcode_arg_int("GATE", args, default=-1)
+        tool = self._get_gcode_arg_int("TOOL", args, default=-1)
+        if gate < 0 and tool >= 0:
+            if tool < len(self.ace.ttg_map):
+                gate = self.ace.ttg_map[tool]
+            else:
+                await self._send_gcode_response(
+                    f"MMU_CHANGE_TOOL: tool {tool} is not in the tool map")
+                return None
+        if gate < 0:
+            await self._send_gcode_response("MMU_CHANGE_TOOL: give GATE=<gate> or TOOL=<tool>")
+            return None
+        if gate >= num_gates:
+            await self._send_gcode_response(
+                f"MMU_CHANGE_TOOL: gate {gate} does not exist ({num_gates} gates)")
+            return None
+        return await self._on_gcode_mmu_load({"GATE": str(gate)}, delegate)
 
     async def _on_gcode_mmu_eject(self, args: dict[str, str | None], delegate):
         """Manual eject filament: MMU_EJECT GATE=0 [LENGTH=500] [SPEED=20]
