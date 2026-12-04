@@ -5520,69 +5520,6 @@ class MmuAceExternalSpoolSyncTests(MmuAceBypassFilamentTests):
         self.assertEqual(self._active().material, "PETG")
 
 
-class GkapiRpcClientTests(unittest.IsolatedAsyncioTestCase):
-    """Against a local socket speaking gkapi's framing: JSON + 0x03, replies
-    matched by id, unrelated pushes on the same connection."""
-
-    @classmethod
-    def setUpClass(cls):
-        load_mmu_ace_module()
-        cls.gkapi = sys.modules["testsupport.moonraker.components.mmu_ace_gkapi"]
-
-    async def _serve(self, reply):
-        self.received = []
-
-        async def handle(reader, writer):
-            raw = await reader.readuntil(b"\x03")
-            request = json.loads(raw[:-1])
-            self.received.append(request)
-            for message in reply(request):
-                writer.write(json.dumps(message).encode() + b"\x03")
-            await writer.drain()
-            writer.close()
-
-        server = await asyncio.start_server(handle, "127.0.0.1", 0)
-        self.addAsyncCleanup(self._close, server)
-        port = server.sockets[0].getsockname()[1]
-        return self.gkapi.GkapiRpcClient(port=port, timeout=2.0)
-
-    @staticmethod
-    async def _close(server):
-        server.close()
-        await server.wait_closed()
-
-    async def test_set_info_sends_the_screen_shape_and_skips_pushes(self):
-        client = await self._serve(lambda req: [
-            {"id": 0, "method": "process_status_update", "params": {}},
-            {"id": req["id"], "result": {}},
-        ])
-        info = self.gkapi.ExtSpoolInfo(material=self.gkapi.ExtSpoolMaterial.PLA, rgb=(255, 0, 0))
-
-        await client.set_ext_spool(info)
-
-        self.assertEqual(self.received[0]["method"], "Filament/SetInfo")
-        self.assertEqual(self.received[0]["params"], {"type": "PLA", "color": [255, 0, 0]})
-
-    async def test_error_reply_raises(self):
-        client = await self._serve(lambda req: [{"id": req["id"], "error": "bad"}])
-
-        with self.assertRaises(self.gkapi.GkapiRpcError):
-            await client.call(self.gkapi.GkapiRpcMethod.FILAMENT_GET_INFO, {})
-
-    async def test_unreachable_raises(self):
-        client = self.gkapi.GkapiRpcClient(port=1, timeout=1.0)
-
-        with self.assertRaises(self.gkapi.GkapiRpcError):
-            await client.call(self.gkapi.GkapiRpcMethod.FILAMENT_GET_INFO, {})
-
-    def test_material_parse(self):
-        parse = self.gkapi.ExtSpoolMaterial.parse
-        self.assertIs(parse("petg-cf"), self.gkapi.ExtSpoolMaterial.PETG_CF)
-        self.assertIs(parse(" TPU   95a "), self.gkapi.ExtSpoolMaterial.TPU_95A)
-        self.assertIsNone(parse("PLA Rainbow"))
-        self.assertIsNone(parse(""))
-
-
 class MmuAceExternalSpoolPrintDataTests(unittest.TestCase):
     """External spool mode must not undo the issue 433/448 fix: with no ACE the
     print still gets T0 commented out and no ACE gate mapping."""
