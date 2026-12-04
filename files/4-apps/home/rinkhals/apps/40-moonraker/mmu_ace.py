@@ -87,6 +87,35 @@ class ActiveFilamentStatus:
     temperature: int = -1
     td: Optional[float] = None
 
+@dataclass(frozen=True)
+class BypassFilament:
+    """What the external spool holds: Happy Hare 4.2's bypass_filament."""
+    filament_name: str = ""
+    material: str = ""
+    vendor: str = ""
+    color: str = ""  # RRGGBBAA, as the gate colours
+    spool_id: int = -1
+    temperature: int = -1
+
+    @property
+    def known(self) -> bool:
+        return self != NO_BYPASS_FILAMENT
+
+    @classmethod
+    def from_ext_filament(cls, data: Any) -> "BypassFilament":
+        """The printer's own setting, {"type": "PLA", "color": [r, g, b]}."""
+        if not isinstance(data, dict):
+            return NO_BYPASS_FILAMENT
+        material = str(data.get("type") or "").strip()
+        rgb = data.get("color")
+        color = ""
+        if (isinstance(rgb, list) and len(rgb) >= 3
+                and all(isinstance(c, int) and 0 <= c <= 255 for c in rgb[:3])):
+            color = rgba_to_hex(rgb_to_rgba(rgb[:3]))
+        return cls(filament_name=material, material=material, color=color)
+
+NO_BYPASS_FILAMENT = BypassFilament()
+
 @dataclass
 class MmuEncoderStatus:
     encoder_pos: int
@@ -688,8 +717,8 @@ class MmuAceController:
         # 4.2's bypass_filament). The Spoolman active spool wins; without one,
         # the printer's own external spool setting. See bypass_filament.
         self._bypass_spool_id: Optional[int] = None
-        self._bypass_spool_info: dict = {}
-        self._ext_filament: dict = {}
+        self._bypass_spool_info: BypassFilament = NO_BYPASS_FILAMENT
+        self._ext_filament: BypassFilament = NO_BYPASS_FILAMENT
         self._ext_filament_mtime: Optional[float] = None
         # The bypass spool being fetched, and when its last fetch failed.
         self._bypass_spool_fetching: Optional[int] = None
@@ -798,22 +827,12 @@ class MmuAceController:
             return False
         self._ext_filament_mtime = mtime
 
-        info: dict = {}
+        info = NO_BYPASS_FILAMENT
         if mtime is not None:
             try:
                 with open(EXT_FILAMENT_PATH, "r") as f:
-                    data = json.load(f)
-                material = str(data.get("type") or "").strip()
-                rgb = data.get("color")
-                color = ""
-                if (isinstance(rgb, list) and len(rgb) >= 3
-                        and all(isinstance(c, int) and 0 <= c <= 255 for c in rgb[:3])):
-                    color = rgba_to_hex(rgb_to_rgba(rgb[:3]))
-                if material or color:
-                    info = {"filament_name": material, "material": material,
-                            "vendor": "", "color": color,
-                            "spool_id": -1, "temperature": -1}
-            except Exception as e:
+                    info = BypassFilament.from_ext_filament(json.load(f))
+            except (OSError, ValueError) as e:
                 logging.debug(f"[mmu_ace] {EXT_FILAMENT_PATH} not readable: {e}")
 
         changed = info != self._ext_filament
@@ -843,13 +862,13 @@ class MmuAceController:
 
         if spool_id != self._bypass_spool_id:
             self._bypass_spool_id = spool_id
-            self._bypass_spool_info = {}
+            self._bypass_spool_info = NO_BYPASS_FILAMENT
             self._bypass_spool_failed_at = None
             refetch = True
         if spool_id is None or self._bypass_spool_fetching == spool_id:
             return
         if not refetch:
-            if self._bypass_spool_info:
+            if self._bypass_spool_info.known:
                 return
             failed_at = self._bypass_spool_failed_at
             if failed_at is not None and time.monotonic() - failed_at < self.SPOOL_INFO_RETRY_S:
@@ -857,8 +876,12 @@ class MmuAceController:
         self._bypass_spool_fetching = spool_id
         self._spawn(self._fetch_bypass_spool(spool_id))
 
-    def on_active_spool_set(self, spool_id: Any):
-        """spoolman:active_spool_set: a new pick for the bypass, if the mode is on."""
+    def on_active_spool_set(self, spool_id: Optional[int]):
+        """spoolman:active_spool_set: a new pick for the bypass, if the mode is on.
+
+        Spoolman's own spool_id is read again in _refresh_bypass_spool, so the
+        argument only says that something changed.
+        """
         if not self.ace.external_spool:
             return
         before = self.bypass_filament
@@ -891,30 +914,30 @@ class MmuAceController:
                 self._handle_status_update(force=True)
 
     @classmethod
-    def _bypass_info_from_spool(cls, spool: dict) -> dict:
-        """A Spoolman spool as Happy Hare 4.2's bypass_filament."""
+    def _bypass_info_from_spool(cls, spool: dict) -> BypassFilament:
+        """A Spoolman spool (its raw JSON) as the bypass filament."""
         filament = spool.get("filament") or {}
         naming = cls._read_spoolman_info(spool)
-        vendor = naming["vendor"] or ""
-        name = naming["name"] or ""
-        material = (filament.get("material") or "").strip()
-        hexes = (filament.get("color_hex") or filament.get("multi_color_hexes") or "")
+        vendor: str = naming["vendor"] or ""
+        name: str = naming["name"] or ""
+        material = str(filament.get("material") or "").strip()
+        hexes = str(filament.get("color_hex") or filament.get("multi_color_hexes") or "")
         hex6 = hexes.split(",")[0].strip().lstrip("#").upper()[:6]
-        color = f"{hex6}FF" if len(hex6) == 6 else ""
+        spool_id = spool.get("id")
         temperature = filament.get("settings_extruder_temp")
-        return {
-            "filament_name": cls._spoolman_filament_name(vendor, name) or material,
-            "material": material,
-            "vendor": vendor,
-            "color": color,
-            "spool_id": spool.get("id") if isinstance(spool.get("id"), int) else -1,
-            "temperature": temperature if isinstance(temperature, int) else -1,
-        }
+        return BypassFilament(
+            filament_name=cls._spoolman_filament_name(vendor, name) or material,
+            material=material,
+            vendor=vendor,
+            color=f"{hex6}FF" if len(hex6) == 6 else "",
+            spool_id=spool_id if isinstance(spool_id, int) else -1,
+            temperature=temperature if isinstance(temperature, int) else -1,
+        )
 
     @property
-    def bypass_filament(self) -> dict:
+    def bypass_filament(self) -> BypassFilament:
         """What the bypass holds: the Spoolman pick, else the printer's setting."""
-        if self._bypass_spool_id is not None and self._bypass_spool_info:
+        if self._bypass_spool_id is not None and self._bypass_spool_info.known:
             return self._bypass_spool_info
         return self._ext_filament
 
@@ -1718,12 +1741,12 @@ class MmuAceController:
             # Happy Hare 4.2 publishes the bypass filament in active_filament,
             # whether or not it is loaded.
             bypass = self.bypass_filament
-            filament_vendor = bypass.get("vendor", "")
-            filament_material = bypass.get("material", "")
-            filament_color = bypass.get("color", "")
-            active_name = bypass.get("filament_name", "")
-            active_spool_id = bypass.get("spool_id", -1)
-            active_temperature = bypass.get("temperature", -1)
+            filament_vendor = bypass.vendor
+            filament_material = bypass.material
+            filament_color = bypass.color
+            active_name = bypass.filament_name
+            active_spool_id = bypass.spool_id
+            active_temperature = bypass.temperature
 
         # Create active_filament status with proper structure
         # empty is True if no filament loaded, False if loaded
