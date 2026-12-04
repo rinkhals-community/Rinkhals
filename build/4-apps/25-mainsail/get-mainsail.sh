@@ -8,7 +8,7 @@ cd "$WORK"
 
 FILES_DIR="${FILES_DIR:-/files}"
 
-MAINSAIL_VERSION="2.17.0"
+MAINSAIL_VERSION="2.19.0"
 MAINSAIL_DIRECTORY=$FILES_DIR/4-apps/home/rinkhals/apps/25-mainsail
 
 
