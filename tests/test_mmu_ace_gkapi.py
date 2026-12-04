@@ -160,3 +160,35 @@ class ExtSpoolModelTests(unittest.TestCase):
     def test_methods_are_the_wire_names(self):
         self.assertEqual(GKAPI.GkapiRpcMethod.FILAMENT_SET_INFO, "Filament/SetInfo")
         self.assertEqual(GKAPI.GkapiRpcMethod.FILAMENT_GET_INFO, "Filament/GetInfo")
+
+
+class GkapiRpcDeadlineTests(unittest.IsolatedAsyncioTestCase):
+    gkapi = GKAPI
+
+    @staticmethod
+    async def _close(server):
+        server.close()
+        await server.wait_closed()
+
+    async def test_pushes_do_not_extend_the_timeout(self):
+        # gkapi keeps pushing status updates; the missing reply must still time out.
+        async def handle(reader, writer):
+            await reader.readuntil(b"\x03")
+            try:
+                while True:
+                    writer.write(json.dumps({"id": 0, "method": "process_status_update"}).encode() + b"\x03")
+                    await writer.drain()
+                    await asyncio.sleep(0.05)
+            except (ConnectionError, OSError):
+                pass
+
+        server = await asyncio.start_server(handle, "127.0.0.1", 0)
+        self.addAsyncCleanup(self._close, server)
+        client = self.gkapi.GkapiRpcClient(port=server.sockets[0].getsockname()[1], timeout=0.3)
+
+        with self.assertRaises(self.gkapi.GkapiRpcError):
+            await asyncio.wait_for(client.call(self.gkapi.GkapiRpcMethod.FILAMENT_GET_INFO, {}), 2.0)
+
+    def test_hex(self):
+        info = GKAPI.ExtSpoolInfo(material=GKAPI.ExtSpoolMaterial.PLA, rgb=(150, 224, 5))
+        self.assertEqual(info.hex, "96E005")

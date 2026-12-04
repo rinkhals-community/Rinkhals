@@ -5510,6 +5510,52 @@ class MmuAceExternalSpoolSyncTests(MmuAceBypassFilamentTests):
 
         self.assertEqual(self._active().spool_id, 23)
 
+    async def test_a_screen_change_since_the_last_update_is_seen(self):
+        self.spools[23] = self._spool(23, material="TPU", color_hex="87ceeb")
+        await self._update(ext_spool=1, filament_present=1)
+        # Set on the screen, no hub update since.
+        self._write_ext("PLA", [255, 0, 0], 2000)
+
+        await self._pick(23)
+
+        self.assertEqual(self.gkapi.sent, [{"type": "TPU", "color": [135, 206, 235]}])
+
+    async def test_a_non_hex_colour_is_not_sent_and_does_not_raise(self):
+        await self._update(ext_spool=1, filament_present=1)
+        self.spools[23] = self._spool(23, material="PETG", color_hex="GGGGGG")
+
+        await self._pick(23)
+
+        self.assertEqual(self.gkapi.sent, [])
+        self.assertEqual(self._active().color, "")
+
+    async def test_quick_picks_reach_gkapi_in_order(self):
+        await self._update(ext_spool=1, filament_present=1)
+        self.spools[23] = self._spool(23, material="PETG", color_hex="ff0000")
+        self.spools[24] = self._spool(24, material="ABS", color_hex="00ff00")
+
+        release = asyncio.Event()
+        sent = self.gkapi.sent
+
+        async def slow_first(info):
+            if not sent:
+                await release.wait()
+            sent.append(info.to_params())
+        self.gkapi.set_ext_spool = slow_first
+
+        self.spoolman.spool_id = 23
+        self.controller.on_active_spool_set(23)
+        await self.spawned.pop(0)            # fetch 23 -> starts the sender
+        sender = asyncio.ensure_future(self.spawned.pop(0))
+        await asyncio.sleep(0)
+        self.spoolman.spool_id = 24
+        self.controller.on_active_spool_set(24)
+        await self._run_spawned()            # fetch 24 -> queued, no 2nd sender
+        release.set()
+        await sender
+
+        self.assertEqual([p["type"] for p in sent], ["PETG", "ABS"])
+
     async def test_sync_off_sends_nothing(self):
         self.controller.gkapi = None
         await self._update(ext_spool=1, filament_present=1)

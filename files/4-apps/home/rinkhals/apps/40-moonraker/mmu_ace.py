@@ -12,6 +12,7 @@ import inspect
 import os
 import asyncio
 import shutil
+import string
 import sys
 import time
 import traceback
@@ -730,6 +731,9 @@ class MmuAceController:
         # The spool picked in Spoolman whose details are still on their way;
         # only a pick is sent on, so a value set on the screen since is kept.
         self._ext_spool_sync_pending: Optional[int] = None
+        # The next setting to send, and whether a sender task is running.
+        self._ext_spool_outbox: Optional[ExtSpoolInfo] = None
+        self._ext_spool_sending: bool = False
 
         # Start periodic cache cleanup task (runs every 60 seconds)
         # Removes expired temperature cache entries to prevent slow memory leak
@@ -913,22 +917,36 @@ class MmuAceController:
                          "external spool setting left as it is")
             return
         info = ExtSpoolInfo(material=material, rgb=tuple(hex_to_rgb(bypass.color[:6])))
+        # The screen may have changed it since the last hub update re-read it.
+        self._read_ext_filament()
         current = self._ext_filament
-        if current.material == material.value and current.color[:6] == bypass.color[:6]:
+        if current.material == material.value and current.color[:6] == info.hex:
             return
-        self._spawn(self._send_ext_spool(info))
+        self._ext_spool_outbox = info
+        if not self._ext_spool_sending:
+            self._ext_spool_sending = True
+            self._spawn(self._send_ext_spool())
 
-    async def _send_ext_spool(self, info: ExtSpoolInfo):
-        """Background task (see _spawn): nothing waits on it, a failure is only logged."""
-        gkapi = self.gkapi
-        if gkapi is None:
-            return
+    async def _send_ext_spool(self):
+        """Background task (see _spawn): nothing waits on it, a failure is only logged.
+
+        One sender at a time, always sending the latest pick, so two quick
+        picks cannot reach gkapi in the wrong order.
+        """
         try:
-            await gkapi.set_ext_spool(info)
-            logging.info(f"[mmu_ace] Printer external spool set to {info.material.value} "
-                         f"#{rgba_to_hex(rgb_to_rgba(list(info.rgb)))[:6]} (screen shows it after a restart)")
-        except Exception as e:
-            logging.error(f"[mmu_ace] Could not set the printer's external spool: {e}")
+            while self._ext_spool_outbox is not None:
+                info, self._ext_spool_outbox = self._ext_spool_outbox, None
+                gkapi = self.gkapi
+                if gkapi is None:
+                    return
+                try:
+                    await gkapi.set_ext_spool(info)
+                    logging.info(f"[mmu_ace] Printer external spool set to {info.material.value} "
+                                 f"#{info.hex} (screen shows it after a restart)")
+                except Exception as e:
+                    logging.error(f"[mmu_ace] Could not set the printer's external spool: {e}")
+        finally:
+            self._ext_spool_sending = False
 
     async def _fetch_bypass_spool(self, spool_id: int):
         try:
@@ -965,6 +983,8 @@ class MmuAceController:
         material = str(filament.get("material") or "").strip()
         hexes = str(filament.get("color_hex") or filament.get("multi_color_hexes") or "")
         hex6 = hexes.split(",")[0].strip().lstrip("#").upper()[:6]
+        if len(hex6) != 6 or any(c not in string.hexdigits for c in hex6):
+            hex6 = ""
         spool_id = spool.get("id")
         temperature = filament.get("settings_extruder_temp")
         return BypassFilament(

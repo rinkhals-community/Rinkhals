@@ -80,6 +80,10 @@ class ExtSpoolInfo:
     def to_params(self) -> dict[str, Any]:
         return {"type": self.material.value, "color": list(self.rgb)}
 
+    @property
+    def hex(self) -> str:
+        return "{:02X}{:02X}{:02X}".format(*self.rgb)
+
 
 class GkapiRpcError(Exception):
     pass
@@ -95,8 +99,15 @@ class GkapiRpcClient:
         self._ids = itertools.count(0x6D6D0000)
 
     async def call(self, method: GkapiRpcMethod, params: dict[str, Any]) -> dict[str, Any]:
-        """One request on a fresh connection; the result, or GkapiRpcError."""
+        """One request on a fresh connection; the result, or GkapiRpcError.
+
+        The timeout covers the whole call: gkapi pushes status updates on the
+        same connection every few hundred ms, so a per-read timeout would never
+        fire for a reply that does not come.
+        """
         request_id = next(self._ids)
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + self.timeout
         try:
             reader, writer = await asyncio.wait_for(
                 asyncio.open_connection(self.host, self.port), self.timeout)
@@ -107,7 +118,10 @@ class GkapiRpcClient:
             writer.write(payload.encode() + GKAPI_RPC_TERMINATOR)
             await writer.drain()
             while True:
-                raw = await asyncio.wait_for(reader.readuntil(GKAPI_RPC_TERMINATOR), self.timeout)
+                remaining = deadline - loop.time()
+                if remaining <= 0:
+                    raise asyncio.TimeoutError(f"no reply within {self.timeout}s")
+                raw = await asyncio.wait_for(reader.readuntil(GKAPI_RPC_TERMINATOR), remaining)
                 try:
                     message = json.loads(raw[:-1])
                 except ValueError:
