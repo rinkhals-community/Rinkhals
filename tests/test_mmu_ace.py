@@ -5326,6 +5326,58 @@ class MmuAceBypassFilamentTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self._active().material, "TPU")
         self.assertEqual(self._active().spool_id, -1)
 
+    async def test_remembered_ace_roll_is_not_the_bypass_after_a_restart(self):
+        # Only the persisted assignment is left after a Moonraker restart.
+        self._write_ext("TPU", [135, 206, 235], 1000)
+        spoolman = self.server.add_spoolman()
+        spoolman.spool_id = 25
+        self.controller._spool_store.entries[0] = {"spool_id": 25, "sku": "OS-25"}
+
+        await self._update(ext_spool=1, filament_present=1)
+
+        self.assertEqual(self.spawned, [])
+        self.assertEqual(self._active().material, "TPU")
+
+    async def test_failed_fetch_is_retried(self):
+        spoolman = self.server.add_spoolman()
+        spoolman.spool_id = 23
+        calls = []
+
+        async def flaky(spool_id):
+            calls.append(spool_id)
+            if len(calls) == 1:
+                raise self.module.SpoolmanUnavailable("down")
+            return self._spool(23)
+        self.controller._matcher.get_spool = flaky
+
+        await self._update(ext_spool=1, filament_present=1)
+        await self._run_spawned()
+        self.assertEqual(self._active().spool_id, -1)
+
+        # Within the retry window nothing is asked; after it, the next update retries.
+        await self._update(filament_present=0)
+        self.assertEqual(self.spawned, [])
+        self.controller._bypass_spool_failed_at -= self.controller.SPOOL_INFO_RETRY_S
+        await self._update(filament_present=1)
+        await self._run_spawned()
+
+        self.assertEqual(calls, [23, 23])
+        self.assertEqual(self._active().spool_id, 23)
+
+    async def test_spoolman_edit_shows_after_the_mode_turns_on_again(self):
+        spoolman = self.server.add_spoolman()
+        spoolman.spool_id = 23
+        self.spools[23] = self._spool(23)
+        await self._update(ext_spool=1, filament_present=1)
+        await self._run_spawned()
+
+        self.spools[23] = self._spool(23, color_hex="00ff00")
+        await self._update(ext_spool=0)
+        await self._update(ext_spool=1)
+        await self._run_spawned()
+
+        self.assertEqual(self._active().color, "00FF00FF")
+
     async def test_spoolman_outage_keeps_the_printer_setting(self):
         self._write_ext("TPU", [135, 206, 235], 1000)
         spoolman = self.server.add_spoolman()

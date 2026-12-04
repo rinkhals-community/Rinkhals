@@ -691,9 +691,9 @@ class MmuAceController:
         self._bypass_spool_info: dict = {}
         self._ext_filament: dict = {}
         self._ext_filament_mtime: Optional[float] = None
-        # The spool _activate_spoolman_for_gate last made active. Still being
-        # active when the ACE goes away means an ACE roll, not a bypass pick.
-        self._gate_activated_spool_id: Optional[int] = None
+        # The bypass spool being fetched, and when its last fetch failed.
+        self._bypass_spool_fetching: Optional[int] = None
+        self._bypass_spool_failed_at: Optional[float] = None
 
         # Start periodic cache cleanup task (runs every 60 seconds)
         # Removes expired temperature cache entries to prevent slow memory leak
@@ -777,8 +777,10 @@ class MmuAceController:
             # snapshot, not a diff against the other mode.
             if self._on_ace_disabled is not None:
                 self._on_ace_disabled()
-            if active:
-                self._refresh_bypass_spool()
+        if active:
+            # Refetched each time the mode turns on, so a rename or recolour in
+            # Spoolman shows up; otherwise only retried after a failed fetch.
+            self._refresh_bypass_spool(refetch=mode_changed)
 
         # A stat per hub update: the screen setting can change at any time and
         # nothing announces it.
@@ -818,27 +820,45 @@ class MmuAceController:
         self._ext_filament = info
         return changed
 
-    def _refresh_bypass_spool(self):
+    def _spool_in_ace(self, spool_id: int) -> bool:
+        """True when an ACE gate is assigned this spool, live or remembered.
+
+        Loading a gate makes its spool Spoolman's active spool, so with the ACE
+        off the active spool is often just the last ACE roll. The remembered
+        assignments survive a restart, which an in-memory note would not. A
+        roll moved from the ACE to the external holder needs its gate
+        assignment cleared before it can show as the bypass.
+        """
+        if spool_id in self._manual_spool_overrides.values():
+            return True
+        return any(entry.get("spool_id") == spool_id
+                   for entry in self._spool_store.entries.values())
+
+    def _refresh_bypass_spool(self, refetch: bool = False):
         """Follow Spoolman's active spool for the bypass, fetching its details."""
         spoolman = self.server.lookup_component("spoolman", None)
         spool_id = getattr(spoolman, "spool_id", None) if spoolman is not None else None
-        if not isinstance(spool_id, int) or spool_id <= 0:
+        if not isinstance(spool_id, int) or spool_id <= 0 or self._spool_in_ace(spool_id):
             spool_id = None
-        # Left active by the last ACE gate load: that roll is in the ACE, not
-        # on the external spool holder.
-        if spool_id is not None and spool_id == self._gate_activated_spool_id:
-            spool_id = None
-        if spool_id == self._bypass_spool_id:
+
+        if spool_id != self._bypass_spool_id:
+            self._bypass_spool_id = spool_id
+            self._bypass_spool_info = {}
+            self._bypass_spool_failed_at = None
+            refetch = True
+        if spool_id is None or self._bypass_spool_fetching == spool_id:
             return
-        self._bypass_spool_id = spool_id
-        self._bypass_spool_info = {}
-        if spool_id is not None:
-            self._spawn(self._fetch_bypass_spool(spool_id))
+        if not refetch:
+            if self._bypass_spool_info:
+                return
+            failed_at = self._bypass_spool_failed_at
+            if failed_at is not None and time.monotonic() - failed_at < self.SPOOL_INFO_RETRY_S:
+                return
+        self._bypass_spool_fetching = spool_id
+        self._spawn(self._fetch_bypass_spool(spool_id))
 
     def on_active_spool_set(self, spool_id: Any):
-        """spoolman:active_spool_set. Anything but our own gate activation is a pick."""
-        if spool_id != self._gate_activated_spool_id:
-            self._gate_activated_spool_id = None
+        """spoolman:active_spool_set: a new pick for the bypass, if the mode is on."""
         if not self.ace.external_spool:
             return
         before = self.bypass_filament
@@ -852,22 +872,31 @@ class MmuAceController:
         except Exception as e:
             # Shown from the printer's own setting until Spoolman answers.
             logging.info(f"[mmu_ace] Bypass spool {spool_id}: details unavailable ({e})")
+            if spool_id == self._bypass_spool_id:
+                self._bypass_spool_failed_at = time.monotonic()
             return
+        finally:
+            if self._bypass_spool_fetching == spool_id:
+                self._bypass_spool_fetching = None
         if spool_id != self._bypass_spool_id:
             return  # Picked something else meanwhile.
         if spool is None:
             logging.info(f"[mmu_ace] Bypass spool {spool_id} not found in Spoolman")
+            self._bypass_spool_failed_at = time.monotonic()
             return
-        self._bypass_spool_info = self._bypass_info_from_spool(spool)
-        if self.ace.external_spool:
-            self._handle_status_update(force=True)
+        info = self._bypass_info_from_spool(spool)
+        if info != self._bypass_spool_info:
+            self._bypass_spool_info = info
+            if self.ace.external_spool:
+                self._handle_status_update(force=True)
 
     @classmethod
     def _bypass_info_from_spool(cls, spool: dict) -> dict:
         """A Spoolman spool as Happy Hare 4.2's bypass_filament."""
         filament = spool.get("filament") or {}
-        vendor = ((filament.get("vendor") or {}).get("name") or "").strip()
-        name = (filament.get("name") or "").strip()
+        naming = cls._read_spoolman_info(spool)
+        vendor = naming["vendor"] or ""
+        name = naming["name"] or ""
         material = (filament.get("material") or "").strip()
         hexes = (filament.get("color_hex") or filament.get("multi_color_hexes") or "")
         hex6 = hexes.split(",")[0].strip().lstrip("#").upper()[:6]
@@ -1424,8 +1453,6 @@ class MmuAceController:
             if not spool_id or spool_id <= 0:
                 spool_id = None
 
-            # Before the call: Spoolman announces the change from inside it.
-            self._gate_activated_spool_id = spool_id
             # Synchronous at the pinned Moonraker commit, but cheap to tolerate both.
             result = spoolman.set_active_spool(spool_id)
             if inspect.isawaitable(result):
