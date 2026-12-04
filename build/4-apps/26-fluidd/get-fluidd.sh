@@ -8,7 +8,7 @@ cd "$WORK"
 
 FILES_DIR="${FILES_DIR:-/files}"
 
-FLUIDD_VERSION="1.35.0"
+FLUIDD_VERSION="1.38.1"
 FLUIDD_DIRECTORY=$FILES_DIR/4-apps/home/rinkhals/apps/26-fluidd
 
 
