@@ -24,6 +24,9 @@ from typing import Any, Awaitable, Callable, Coroutine, Optional, Protocol
 
 from .mmu_ace_gkapi import ExtSpoolInfo, ExtSpoolMaterial, GkapiRpcClient
 
+
+# Settings and answers
+
 # Answer to gate, tool-map and spool edits while the external spool is in use.
 GATE_EDIT_HINT = "Gate and tool-map edits apply to the ACE; set the external spool in Spoolman."
 # Answer to load and unload commands while the external spool is in use.
@@ -35,14 +38,20 @@ EXTRUDER_HINT = "Load and unload it at the extruder."
 EXT_FILAMENT_PATH = "/useremain/dev/ext_filament"
 
 
+# Colour helpers: private copies of mmu_ace's, which this module cannot import
+# (mmu_ace imports it).
+
 def _rgb_to_hex(rgb: list[int]) -> str:
     """RRGGBBFF, as mmu_ace's rgba_to_hex(rgb_to_rgba(rgb))."""
     return "{:02X}{:02X}{:02X}FF".format(*rgb[:3])
 
 
 def _hex_to_rgb(hex6: str) -> tuple[int, int, int]:
+    """(r, g, b) from the first six hex digits, as mmu_ace's hex_to_rgb."""
     return (int(hex6[0:2], 16), int(hex6[2:4], 16), int(hex6[4:6], 16))
 
+
+# Models
 
 @dataclass(frozen=True)
 class FilamentInfo:
@@ -57,6 +66,7 @@ class FilamentInfo:
 
     @property
     def known(self) -> bool:
+        """False for NO_FILAMENT, i.e. nothing is set."""
         return self != NO_FILAMENT
 
     @classmethod
@@ -102,6 +112,7 @@ class FilamentInfo:
         )
 
 
+# Nothing known about the filament. Frozen, so it compares by value.
 NO_FILAMENT = FilamentInfo()
 
 
@@ -113,6 +124,8 @@ class AceState(Protocol):
     # The toolhead filament sensor sees filament (meaningful in external mode).
     external_filament_present: bool
 
+
+# External spool state, owned by MmuAceController
 
 class MmuBypass:
     """External spool mode and what the bypass holds.
@@ -177,12 +190,16 @@ class MmuBypass:
         self._outbox: Optional[ExtSpoolInfo] = None
         self._sending: bool = False
 
+    # Published state
+
     @property
     def filament(self) -> FilamentInfo:
         """What the bypass holds: the Spoolman pick, else the printer's setting."""
         if self._spool_id is not None and self._spool_info.known:
             return self._spool_info
         return self._ext_filament
+
+    # External spool mode (filament_hub)
 
     def update(self, filament_hub: Any) -> bool:
         """Track GoKlipper's external-spool fields from a filament_hub status.
@@ -250,6 +267,8 @@ class MmuBypass:
         self._ext_filament = info
         return changed
 
+    # Spoolman active spool
+
     def _refresh_spool(self, refetch: bool = False) -> None:
         """Follow Spoolman's active spool for the bypass, fetching its details."""
         spoolman = self._get_spoolman()
@@ -288,6 +307,35 @@ class MmuBypass:
             self._sync_ext_spool(self._spool_info)
         if self.filament != before:
             self._push_status()
+
+    async def _fetch_spool(self, spool_id: int) -> None:
+        """Background task: fetch the bypass spool from Spoolman, show it, and
+        send it on to the printer if it was picked (see _sync_ext_spool)."""
+        try:
+            spool = await self._get_spool(spool_id)
+        except Exception as e:
+            # Shown from the printer's own setting until Spoolman answers.
+            logging.info(f"[mmu_ace] Bypass spool {spool_id}: details unavailable ({e})")
+            if spool_id == self._spool_id:
+                self._spool_failed_at = time.monotonic()
+            return
+        finally:
+            if self._spool_fetching == spool_id:
+                self._spool_fetching = None
+        if spool_id != self._spool_id:
+            return  # Picked something else meanwhile.
+        if spool is None:
+            logging.info(f"[mmu_ace] Bypass spool {spool_id} not found in Spoolman")
+            self._spool_failed_at = time.monotonic()
+            return
+        info = FilamentInfo.from_spool(spool, self._read_spoolman_info, self._filament_name)
+        if info != self._spool_info:
+            self._spool_info = info
+            if self._get_ace().external_spool:
+                self._push_status()
+        self._sync_ext_spool(info)
+
+    # Printer setting sync (gkapi)
 
     def _sync_ext_spool(self, bypass: FilamentInfo) -> None:
         """Send a picked bypass spool to the printer's external spool setting."""
@@ -334,32 +382,11 @@ class MmuBypass:
         finally:
             self._sending = False
 
-    async def _fetch_spool(self, spool_id: int) -> None:
-        try:
-            spool = await self._get_spool(spool_id)
-        except Exception as e:
-            # Shown from the printer's own setting until Spoolman answers.
-            logging.info(f"[mmu_ace] Bypass spool {spool_id}: details unavailable ({e})")
-            if spool_id == self._spool_id:
-                self._spool_failed_at = time.monotonic()
-            return
-        finally:
-            if self._spool_fetching == spool_id:
-                self._spool_fetching = None
-        if spool_id != self._spool_id:
-            return  # Picked something else meanwhile.
-        if spool is None:
-            logging.info(f"[mmu_ace] Bypass spool {spool_id} not found in Spoolman")
-            self._spool_failed_at = time.monotonic()
-            return
-        info = FilamentInfo.from_spool(spool, self._read_spoolman_info, self._filament_name)
-        if info != self._spool_info:
-            self._spool_info = info
-            if self._get_ace().external_spool:
-                self._push_status()
-        self._sync_ext_spool(info)
 
+# G-code commands, used by MmuAcePatcher
 
+# A G-code command's KEY=value arguments, and the call that forwards the
+# command to GoKlipper unchanged (kobra.py gcode handlers).
 GcodeArgs = dict[str, Optional[str]]
 Delegate = Callable[[], Awaitable[Any]]
 
@@ -375,12 +402,16 @@ class MmuBypassCommands:
         self._get_ace = get_ace
         self._respond = respond
 
+    # Wiring
+
     def gcode_handlers(self) -> dict[str, Callable[[GcodeArgs, Delegate], Awaitable[Any]]]:
         """Commands that are not ACE commands, registered only to answer in this mode."""
         return {
             "MMU_PRELOAD": self.on_gcode_mmu_preload,
             "MMU_UNLOCK": self.on_gcode_mmu_unlock,
         }
+
+    # Answers
 
     async def refuse(self, command: str, hint: str = EXTRUDER_HINT) -> bool:
         """In external spool mode there is no ACE to drive: answer instead of
@@ -392,6 +423,8 @@ class MmuBypassCommands:
         logging.info(message)
         await self._respond(message)
         return True
+
+    # G-code commands
 
     async def on_gcode_mmu_preload(self, args: GcodeArgs, delegate: Delegate) -> Any:
         """Not an ACE command; registered only to answer in external spool mode."""
