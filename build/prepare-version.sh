@@ -10,6 +10,7 @@ get_printer_model_name() {
         "K2P") echo "Kobra 2 Pro" ;;
         "K3") echo "Kobra 3" ;;
         "K3M") echo "Kobra 3 Max" ;;
+        "K3MV2") echo "Kobra 3 Max V2" ;;
         "K3V2") echo "Kobra 3 V2" ;;
         "KS1") echo "Kobra S1" ;;
         "KS1M") echo "Kobra S1 Max" ;;
@@ -20,6 +21,7 @@ get_printer_swu_password() {
         "K2P") echo "U2FsdGVkX19deTfqpXHZnB5GeyQ/dtlbHjkUnwgCi+w=" ;;
         "K3") echo "U2FsdGVkX19deTfqpXHZnB5GeyQ/dtlbHjkUnwgCi+w=" ;;
         "K3M") echo "4DKXtEGStWHpPgZm8Xna9qluzAI8VJzpOsEIgd8brTLiXs8fLSu3vRx8o7fMf4h6" ;;
+        "K3MV2") echo "4DKXtEGStWHpPgZm8Xna9qluzAI8VJzpOsEIgd8brTLiXs8fLSu3vRx8o7fMf4h6" ;;
         "K3V2") echo "U2FsdGVkX19deTfqpXHZnB5GeyQ/dtlbHjkUnwgCi+w=" ;;
         "KS1") echo "U2FsdGVkX1+lG6cHmshPLI/LaQr9cZCjA8HZt6Y8qmbB7riY" ;;
         "KS1M") echo "U2FsdGVkX1+lG6cHmshPLI/LaQr9cZCjA8HZt6Y8qmbB7riY" ;;

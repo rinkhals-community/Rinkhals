@@ -27,7 +27,7 @@ compress_swu() {
         zip -0 -P U2FsdGVkX19deTfqpXHZnB5GeyQ/dtlbHjkUnwgCi+w= -r $SWU_PATH update_swu
     elif [ "$KOBRA_MODEL_CODE" = "KS1" ] || [ "$KOBRA_MODEL_CODE" = "KS1M" ]; then
         zip -0 -P U2FsdGVkX1+lG6cHmshPLI/LaQr9cZCjA8HZt6Y8qmbB7riY -r $SWU_PATH update_swu
-    elif [ "$KOBRA_MODEL_CODE" = "K3M" ]; then
+    elif [ "$KOBRA_MODEL_CODE" = "K3M" ] || [ "$KOBRA_MODEL_CODE" = "K3MV2" ]; then
         zip -0 -P 4DKXtEGStWHpPgZm8Xna9qluzAI8VJzpOsEIgd8brTLiXs8fLSu3vRx8o7fMf4h6 -r $SWU_PATH update_swu
     else
         echo "Unknown Kobra model code: $KOBRA_MODEL_CODE"

@@ -98,7 +98,7 @@ if [ -f /ac_lib/lib/third_bin/ffmpeg ]; then
     if [ "$KOBRA_MODEL_CODE" = "KS1" ] || [ "$KOBRA_MODEL_CODE" = "KS1M" ]; then
         TRANSPOSE="vflip,hflip"
         SCALE="0.75"
-    elif [ "$KOBRA_MODEL_CODE" = "K3M" ]; then
+    elif [ "$KOBRA_MODEL_CODE" = "K3M" ] || [ "$KOBRA_MODEL_CODE" = "K3MV2" ]; then
         TRANSPOSE="transpose=2"
         SCALE="0.5" 
     else
