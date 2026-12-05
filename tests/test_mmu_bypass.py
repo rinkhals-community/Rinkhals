@@ -247,6 +247,38 @@ class MmuAceExternalSpoolStatusTests(ExternalSpoolControllerCase):
             {"filament_name": "", "spool_id": -1, "temperature": -1, "td": None})
 
 
+    def test_active_filament_from_the_selected_ace_gate(self):
+        # The same FilamentInfo shape as the bypass, filled from the gate.
+        cases = [
+            ("full gate",
+             {"filament_name": "Jayo PLA Red", "vendor": "Jayo", "material": "PLA",
+              "color": [255, 0, 0, 255], "spool_id": 23, "temperature": 210},
+             {"filament_name": "Jayo PLA Red", "vendor": "Jayo", "manufacturer": "Jayo",
+              "material": "PLA", "color": "FF0000FF","spool_id": 23, "temperature": 210}),
+            # No name: the material; no colour: black; 0 means not known.
+            ("unknowns",
+             {"filament_name": "", "vendor": "", "material": "PETG",
+              "color": None, "spool_id": 0, "temperature": 0},
+             {"filament_name": "PETG", "vendor": "", "manufacturer": "",
+              "material": "PETG", "color": "000000FF", "spool_id": -1, "temperature": -1}),
+            ("empty gate", {"status": MODULE.GATE_EMPTY},
+             {"filament_name": "", "vendor": "", "manufacturer": "",
+              "material": "", "color": "", "spool_id": -1, "temperature": -1}),
+        ]
+        for label, gate_fields, expected in cases:
+            with self.subTest(label):
+                self._new_controller()
+                self.controller._set_ace_status(_external_hub())
+                self.controller.ace.gate = 0
+                gate = self.controller.ace.units[0].gates[0]
+                for name, value in gate_fields.items():
+                    setattr(gate, name, value)
+
+                active = asdict(self._active())
+
+                self.assertEqual({key: active[key] for key in expected}, expected)
+
+
 class MmuAceExternalSpoolCommandTests(unittest.IsolatedAsyncioTestCase):
     """In external spool mode no MMU command may heat the nozzle or send ACE
     commands to GoKlipper: Fluidd's Unload Ext sends MMU_UNLOAD without GATE,

@@ -45,8 +45,9 @@ def _hex_to_rgb(hex6: str) -> tuple[int, int, int]:
 
 
 @dataclass(frozen=True)
-class BypassFilament:
-    """What the external spool holds: Happy Hare 4.2's bypass_filament."""
+class FilamentInfo:
+    """A filament as Happy Hare 4.2's active_filament describes it: what the
+    selected ACE gate holds, or the external spool (HH's bypass_filament)."""
     filament_name: str = ""
     material: str = ""
     vendor: str = ""
@@ -56,13 +57,13 @@ class BypassFilament:
 
     @property
     def known(self) -> bool:
-        return self != NO_BYPASS_FILAMENT
+        return self != NO_FILAMENT
 
     @classmethod
-    def from_ext_filament(cls, data: Any) -> "BypassFilament":
+    def from_ext_filament(cls, data: Any) -> "FilamentInfo":
         """The printer's own setting, {"type": "PLA", "color": [r, g, b]}."""
         if not isinstance(data, dict):
-            return NO_BYPASS_FILAMENT
+            return NO_FILAMENT
         material = str(data.get("type") or "").strip()
         rgb = data.get("color")
         color = ""
@@ -74,7 +75,7 @@ class BypassFilament:
     @classmethod
     def from_spool(cls, spool: dict[str, Any],
                    read_spoolman_info: Callable[[dict[str, Any]], dict[str, Any]],
-                   filament_name: Callable[[str, str], str]) -> "BypassFilament":
+                   filament_name: Callable[[str, str], str]) -> "FilamentInfo":
         """A Spoolman spool (its raw JSON) as the bypass filament.
 
         read_spoolman_info and filament_name are mmu_ace's own naming rules,
@@ -101,7 +102,7 @@ class BypassFilament:
         )
 
 
-NO_BYPASS_FILAMENT = BypassFilament()
+NO_FILAMENT = FilamentInfo()
 
 
 class AceState(Protocol):
@@ -160,8 +161,8 @@ class MmuBypass:
         # Spoolman active spool wins; without one, the printer's own external
         # spool setting. See filament.
         self._spool_id: Optional[int] = None
-        self._spool_info: BypassFilament = NO_BYPASS_FILAMENT
-        self._ext_filament: BypassFilament = NO_BYPASS_FILAMENT
+        self._spool_info: FilamentInfo = NO_FILAMENT
+        self._ext_filament: FilamentInfo = NO_FILAMENT
         self._ext_filament_mtime: Optional[float] = None
         # The bypass spool being fetched, and when its last fetch failed.
         self._spool_fetching: Optional[int] = None
@@ -177,7 +178,7 @@ class MmuBypass:
         self._sending: bool = False
 
     @property
-    def filament(self) -> BypassFilament:
+    def filament(self) -> FilamentInfo:
         """What the bypass holds: the Spoolman pick, else the printer's setting."""
         if self._spool_id is not None and self._spool_info.known:
             return self._spool_info
@@ -237,11 +238,11 @@ class MmuBypass:
             return False
         self._ext_filament_mtime = mtime
 
-        info = NO_BYPASS_FILAMENT
+        info = NO_FILAMENT
         if mtime is not None:
             try:
                 with open(EXT_FILAMENT_PATH, "r") as f:
-                    info = BypassFilament.from_ext_filament(json.load(f))
+                    info = FilamentInfo.from_ext_filament(json.load(f))
             except (OSError, ValueError) as e:
                 logging.debug(f"[mmu_ace] {EXT_FILAMENT_PATH} not readable: {e}")
 
@@ -258,7 +259,7 @@ class MmuBypass:
 
         if spool_id != self._spool_id:
             self._spool_id = spool_id
-            self._spool_info = NO_BYPASS_FILAMENT
+            self._spool_info = NO_FILAMENT
             self._spool_failed_at = None
             refetch = True
         if spool_id is None or self._spool_fetching == spool_id:
@@ -288,7 +289,7 @@ class MmuBypass:
         if self.filament != before:
             self._push_status()
 
-    def _sync_ext_spool(self, bypass: BypassFilament) -> None:
+    def _sync_ext_spool(self, bypass: FilamentInfo) -> None:
         """Send a picked bypass spool to the printer's external spool setting."""
         if self._sync_pending != bypass.spool_id:
             return
@@ -351,7 +352,7 @@ class MmuBypass:
             logging.info(f"[mmu_ace] Bypass spool {spool_id} not found in Spoolman")
             self._spool_failed_at = time.monotonic()
             return
-        info = BypassFilament.from_spool(spool, self._read_spoolman_info, self._filament_name)
+        info = FilamentInfo.from_spool(spool, self._read_spoolman_info, self._filament_name)
         if info != self._spool_info:
             self._spool_info = info
             if self._get_ace().external_spool:

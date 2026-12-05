@@ -39,7 +39,7 @@ from typing import (
 
 # Import at runtime for actual use
 from ..common import WebRequest, APITransport, RequestType
-from .mmu_bypass import EXTRUDER_HINT, GATE_EDIT_HINT, MmuBypass, MmuBypassCommands
+from .mmu_bypass import EXTRUDER_HINT, GATE_EDIT_HINT, NO_FILAMENT, FilamentInfo, MmuBypass, MmuBypassCommands
 from .mmu_ace_spool_store import MmuAceSpoolStore
 from .mmu_ace_sku import SkuFormat, parse_sku_id_formats
 from .mmu_ace_spool_matcher import MmuAceSpoolMatcher, SpoolmanUnavailable
@@ -87,6 +87,19 @@ class ActiveFilamentStatus:
     spool_id: int = -1
     temperature: int = -1
     td: Optional[float] = None
+
+    @classmethod
+    def of(cls, filament: FilamentInfo, empty: bool) -> "ActiveFilamentStatus":
+        return cls(
+            empty=empty,
+            vendor=filament.vendor,
+            manufacturer=filament.vendor,  # Same as vendor (alias for Fluidd compatibility)
+            material=filament.material,
+            color=filament.color,
+            filament_name=filament.filament_name,
+            spool_id=filament.spool_id,
+            temperature=filament.temperature,
+        )
 
 @dataclass
 class MmuEncoderStatus:
@@ -1516,12 +1529,7 @@ class MmuAceController:
             filament_pos = FILAMENT_POS_UNLOADED
 
         filament_name = "Unknown"
-        filament_vendor = ""
-        filament_material = ""
-        filament_color = ""
-        active_name = ""
-        active_spool_id = -1
-        active_temperature = -1
+        active = NO_FILAMENT
 
         # Set filament info based on currently selected gate
         if self.ace.gate >= 0 and self.ace.gate < len(gates):
@@ -1529,12 +1537,14 @@ class MmuAceController:
             if current_gate.status == GATE_AVAILABLE or current_gate.status == GATE_AVAILABLE_FROM_BUFFER:
                 # Gate has filament - show its info
                 filament_name = current_gate.filament_name if current_gate.filament_name else current_gate.material
-                filament_vendor = current_gate.vendor if hasattr(current_gate, 'vendor') and current_gate.vendor else ""
-                filament_material = current_gate.material if current_gate.material else ""
-                filament_color = rgba_to_hex(current_gate.color) if current_gate.color else "000000FF"
-                active_name = filament_name or ""
-                active_spool_id = current_gate.spool_id if current_gate.spool_id > 0 else -1
-                active_temperature = current_gate.temperature if current_gate.temperature > 0 else -1
+                active = FilamentInfo(
+                    filament_name=filament_name or "",
+                    vendor=getattr(current_gate, "vendor", "") or "",
+                    material=current_gate.material or "",
+                    color=rgba_to_hex(current_gate.color) if current_gate.color else "000000FF",
+                    spool_id=current_gate.spool_id if current_gate.spool_id > 0 else -1,
+                    temperature=current_gate.temperature if current_gate.temperature > 0 else -1,
+                )
             elif current_gate.status == GATE_EMPTY:
                 # Gate is empty
                 filament_name = "Empty"
@@ -1554,26 +1564,10 @@ class MmuAceController:
             filament_name = "Loaded" if loaded else "Unloaded"
             # Happy Hare 4.2 publishes the bypass filament in active_filament,
             # whether or not it is loaded.
-            bypass = self.bypass.filament
-            filament_vendor = bypass.vendor
-            filament_material = bypass.material
-            filament_color = bypass.color
-            active_name = bypass.filament_name
-            active_spool_id = bypass.spool_id
-            active_temperature = bypass.temperature
+            active = self.bypass.filament
 
-        # Create active_filament status with proper structure
         # empty is True if no filament loaded, False if loaded
-        active_filament_status = ActiveFilamentStatus(
-            empty=(filament_pos != FILAMENT_POS_LOADED),
-            vendor=filament_vendor,
-            manufacturer=filament_vendor,  # Same as vendor (alias for Fluidd compatibility)
-            material=filament_material,
-            color=filament_color,
-            filament_name=active_name,
-            spool_id=active_spool_id,
-            temperature=active_temperature,
-        )
+        active_filament_status = ActiveFilamentStatus.of(active, empty=filament_pos != FILAMENT_POS_LOADED)
 
         # ACE has no encoder - return null to hide encoder UI completely
         # Fluidd expects null when no encoder is present, not a disabled encoder object
