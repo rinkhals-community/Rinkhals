@@ -39,7 +39,6 @@ from typing import (
 
 # Import at runtime for actual use
 from ..common import WebRequest, APITransport, RequestType
-from .mmu_ace_gkapi import GkapiRpcClient
 from .mmu_bypass import EXTRUDER_HINT, GATE_EDIT_HINT, MmuBypass, MmuBypassCommands
 from .mmu_ace_spool_store import MmuAceSpoolStore
 from .mmu_ace_sku import SkuFormat, parse_sku_id_formats
@@ -586,7 +585,8 @@ class MmuAceController:
                  spool_forget_after: float = MmuAceSpoolStore.DEFAULT_FORGET_AFTER_S,
                  auto_match_mode: str = "off",
                  sku_spool_id="off",
-                 vendor_prefixes: Optional[dict] = None):
+                 vendor_prefixes: Optional[dict] = None,
+                 external_spool_sync: bool = False):
         self.server = server
         self.eventloop = self.server.get_event_loop()
         self._last_status_update = 0.0
@@ -688,6 +688,8 @@ class MmuAceController:
             push_status=lambda: self._handle_status_update(force=True),
             reset_status_cache=lambda: self._on_ace_disabled and self._on_ace_disabled(),
             retry_s=self.SPOOL_INFO_RETRY_S,
+            # The printer's own gkapi; a remote host has none we can reach.
+            sync_ext_spool=external_spool_sync and host is None,
         )
 
         # Start periodic cache cleanup task (runs every 60 seconds)
@@ -2504,13 +2506,13 @@ class MmuAcePatcher:
         self.ace_controller = MmuAceController(self.server, host, spool_forget_after=spool_forget_after,
                                                auto_match_mode=auto_match_mode,
                                                sku_spool_id=sku_spool_id,
-                                               vendor_prefixes=vendor_prefixes)
+                                               vendor_prefixes=vendor_prefixes,
+                                               # A Spoolman pick for the external spool also
+                                               # sets the printer's own external spool setting
+                                               # (what the slicer and the print checks see, and
+                                               # the touchscreen after a restart). On by default.
+                                               external_spool_sync=config.getboolean("external_spool_sync", True))
         self.ace_controller._on_ace_disabled = self._reset_mmu_status_cache
-        # A Spoolman pick for the external spool also sets the printer's own
-        # external spool setting (what the slicer and the print checks see, and
-        # the touchscreen after a restart). On by default; this printer only.
-        if host is None and config.getboolean("external_spool_sync", True):
-            self.ace_controller.bypass.gkapi = GkapiRpcClient()
         # The bypass follows Spoolman's active spool while the external spool is in use.
         self.server.register_event_handler(
             "spoolman:active_spool_set",

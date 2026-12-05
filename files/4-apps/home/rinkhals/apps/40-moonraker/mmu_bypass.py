@@ -123,7 +123,7 @@ class MmuBypass:
     read_spoolman_info / filament_name are mmu_ace's spool naming rules.
     spawn(coro) runs a background task; push_status() sends a full status update;
     reset_status_cache() makes the next push a full snapshot.
-    gkapi, when set, receives Spoolman picks for the printer's own setting.
+    sync_ext_spool sends Spoolman picks on to the printer's own setting (gkapi).
     """
 
     def __init__(
@@ -138,6 +138,7 @@ class MmuBypass:
         push_status: Callable[[], None],
         reset_status_cache: Callable[[], None],
         retry_s: float,
+        sync_ext_spool: bool = False,
     ) -> None:
         self._get_ace = get_ace
         self._get_spoolman = get_spoolman
@@ -166,8 +167,8 @@ class MmuBypass:
         self._spool_fetching: Optional[int] = None
         self._spool_failed_at: Optional[float] = None
         # Sends a Spoolman pick for the bypass on to the printer's own external
-        # spool setting (gkapi). None = off. Set by MmuAcePatcher.
-        self.gkapi: Optional[GkapiRpcClient] = None
+        # spool setting (gkapi). None = off ([mmu_ace] external_spool_sync).
+        self.gkapi: Optional[GkapiRpcClient] = GkapiRpcClient() if sync_ext_spool else None
         # The spool picked in Spoolman whose details are still on their way;
         # only a pick is sent on, so a value set on the screen since is kept.
         self._sync_pending: Optional[int] = None

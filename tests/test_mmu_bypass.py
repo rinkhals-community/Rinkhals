@@ -17,10 +17,12 @@ from unittest import mock
 from test_mmu_ace import DummyServer, DummyTask, load_mmu_ace_module
 
 COMPONENTS = "testsupport.moonraker.components"
-load_mmu_ace_module()
+MODULE = load_mmu_ace_module()
 # The sibling modules mmu_ace was loaded with (see SIBLING_MODULES there).
 BYPASS = sys.modules[f"{COMPONENTS}.mmu_bypass"]
 GKAPI = sys.modules[f"{COMPONENTS}.mmu_ace_gkapi"]
+
+TPU_SKY = ("TPU", [135, 206, 235])  # what the printer screen has set, in most tests
 
 
 def _external_hub(current_filament="", **top_level):
@@ -42,36 +44,106 @@ def _external_hub(current_filament="", **top_level):
     return hub
 
 
-class MmuAceExternalSpoolStatusTests(unittest.IsolatedAsyncioTestCase):
-    """With no ACE connected, GoKlipper reports filament_hub.ext_spool=1 and the
-    toolhead sensor as filament_present (decoded from gklib, checked on a KS1).
-    mmu_ace reports that as the bypass gate so both web UIs show an enabled
-    panel with Bypass selected instead of a greyed-out ACE."""
+def _spool(spool_id, vendor="Jayo", name="PLA Red", material="PLA",
+           color_hex="ff0000", temp=210):
+    """A Spoolman spool as its API returns it."""
+    return {"id": spool_id, "filament": {
+        "vendor": {"name": vendor}, "name": name, "material": material,
+        "color_hex": color_hex, "settings_extruder_temp": temp}}
 
-    @classmethod
-    def setUpClass(cls):
-        cls.module = load_mmu_ace_module()
+
+class _RecordingGkapi:
+    """Stands in for GkapiRpcClient: records what would be sent."""
+
+    def __init__(self, fail=False):
+        self.sent = []
+        self.fail = fail
+
+    async def set_ext_spool(self, info):
+        if self.fail:
+            raise GKAPI.GkapiRpcError("refused")
+        self.sent.append(info.to_params())
+
+
+class ExternalSpoolControllerCase(unittest.IsolatedAsyncioTestCase):
+    """Shared setup: a controller with no ACE connected, its status pushes,
+    cache resets and background tasks recorded, Spoolman answered from
+    self.spools, and EXT_FILAMENT_PATH pointed at a temp file. No tests."""
 
     def setUp(self):
-        self.original_create_task = self.module.asyncio.create_task
-        self.module.asyncio.create_task = lambda coro: DummyTask(coro)
-        self.server = DummyServer()
-        self.controller = self.module.MmuAceController(self.server, host=None)
-        self.controller.ace = self.module.MmuAce()
-        self.controller.ace.enabled = False
-        self.status_updates = []
-        self.controller._handle_status_update = lambda *args, **kwargs: self.status_updates.append(kwargs)
-        self.cache_resets = []
-        self.controller._on_ace_disabled = lambda: self.cache_resets.append(True)
+        self.original_create_task = MODULE.asyncio.create_task
+        MODULE.asyncio.create_task = lambda coro: DummyTask(coro)
+        self.tmp = tempfile.TemporaryDirectory()
+        self.ext_path = os.path.join(self.tmp.name, "ext_filament")
+        self.original_ext_path = BYPASS.EXT_FILAMENT_PATH
+        BYPASS.EXT_FILAMENT_PATH = self.ext_path
+        self.spawned = []
+        self._new_controller()
 
     def tearDown(self):
-        self.module.asyncio.create_task = self.original_create_task
+        MODULE.asyncio.create_task = self.original_create_task
+        BYPASS.EXT_FILAMENT_PATH = self.original_ext_path
+        self._close_spawned()
+        self.tmp.cleanup()
+
+    def _new_controller(self):
+        """A fresh controller and Spoolman; also used to reset between subtests."""
+        self._close_spawned()
+        self.server = DummyServer()
+        self.controller = MODULE.MmuAceController(self.server, host=None)
+        self.controller.ace = MODULE.MmuAce()
+        self.controller.ace.enabled = False
+        self.status_updates = []
+        self.controller._handle_status_update = lambda *a, **kw: self.status_updates.append(kw)
+        self.cache_resets = []
+        self.controller._on_ace_disabled = lambda: self.cache_resets.append(True)
+        self.started = []  # names of the background tasks started, in order
+        self.controller._spawn = self._record_spawn
+        self.spools = {}
+
+        async def get_spool(spool_id):
+            return self.spools.get(spool_id)
+        self.controller._matcher.get_spool = get_spool
+
+    def _record_spawn(self, coro):
+        self.started.append(coro.__name__)
+        self.spawned.append(coro)
+
+    def _close_spawned(self):
+        for coro in self.spawned:
+            coro.close()
+        self.spawned.clear()
+
+    def _write_ext(self, material, rgb, mtime=1000):
+        with open(self.ext_path, "w") as f:
+            json.dump({"type": material, "color": rgb}, f)
+        os.utime(self.ext_path, (mtime, mtime))
 
     async def _update(self, **filament_hub):
         await self.controller._handle_mmu_ace_status_update({"filament_hub": filament_hub}, 0.0)
 
+    async def _run_spawned(self):
+        while self.spawned:
+            await self.spawned.pop(0)
+
+    async def _pick(self, spool_id):
+        """Pick a spool in Spoolman (sets its active spool, sends the event)."""
+        self.spoolman.spool_id = spool_id
+        self.controller.bypass.on_active_spool_set(spool_id)
+        await self._run_spawned()
+
     def _mmu(self):
         return self.controller.get_status().mmu
+
+    def _active(self):
+        return self._mmu().active_filament
+
+
+class MmuAceExternalSpoolStatusTests(ExternalSpoolControllerCase):
+    """With no ACE connected, GoKlipper reports filament_hub.ext_spool=1 and the
+    toolhead sensor as filament_present (decoded from gklib, checked on a KS1).
+    mmu_ace reports that as the bypass gate so both web UIs show an enabled
+    panel with Bypass selected instead of a greyed-out ACE."""
 
     async def test_ext_spool_partial_update_reports_the_bypass_gate(self):
         await self._update(ext_spool=1, filament_present=0)
@@ -80,11 +152,11 @@ class MmuAceExternalSpoolStatusTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.status_updates, [{"force": True}])
         mmu = self._mmu()
         self.assertTrue(mmu.enabled)
-        self.assertEqual(mmu.gate, self.module.TOOL_GATE_BYPASS)
-        self.assertEqual(mmu.tool, self.module.TOOL_GATE_BYPASS)
+        self.assertEqual(mmu.gate, MODULE.TOOL_GATE_BYPASS)
+        self.assertEqual(mmu.tool, MODULE.TOOL_GATE_BYPASS)
         self.assertTrue(mmu.has_bypass)
         self.assertTrue(self.controller.get_status().mmu_machine.unit_0.has_bypass)
-        self.assertEqual(mmu.filament_pos, self.module.FILAMENT_POS_UNLOADED)
+        self.assertEqual(mmu.filament_pos, MODULE.FILAMENT_POS_UNLOADED)
         self.assertEqual(mmu.filament, "Unloaded")
         self.assertTrue(mmu.active_filament.empty)
 
@@ -97,26 +169,28 @@ class MmuAceExternalSpoolStatusTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(self.status_updates, [{"force": True}])
         mmu = self._mmu()
-        self.assertEqual(mmu.filament_pos, self.module.FILAMENT_POS_LOADED)
+        self.assertEqual(mmu.filament_pos, MODULE.FILAMENT_POS_LOADED)
         self.assertEqual(mmu.filament, "Loaded")
         self.assertFalse(mmu.active_filament.empty)
 
-    async def test_ext_spool_is_ignored_while_the_ace_is_connected(self):
-        self.controller.ace.enabled = True
+    async def test_no_external_mode(self):
+        cases = [
+            # A connected ACE wins over ext_spool.
+            ("ace connected", True, 1),
+            # ext_spool stays 0 when an ACE print lost its ACE: not an external print.
+            ("ext_spool 0", False, 0),
+        ]
+        for label, ace_enabled, ext_spool in cases:
+            with self.subTest(label):
+                self._new_controller()
+                self.controller.ace.enabled = ace_enabled
 
-        await self._update(ext_spool=1, filament_present=1)
+                await self._update(ext_spool=ext_spool, filament_present=1)
 
-        self.assertFalse(self.controller.ace.external_spool)
-        self.assertEqual(self.status_updates, [])
-        self.assertFalse(self._mmu().has_bypass)
-
-    async def test_ext_spool_zero_leaves_the_panel_disabled(self):
-        # ext_spool stays 0 when an ACE print lost its ACE: not an external print.
-        await self._update(ext_spool=0, filament_present=1)
-
-        self.assertFalse(self.controller.ace.external_spool)
-        self.assertFalse(self._mmu().enabled)
-        self.assertEqual(self.status_updates, [])
+                self.assertFalse(self.controller.ace.external_spool)
+                self.assertEqual(self.status_updates, [])
+                self.assertFalse(self._mmu().has_bypass)
+                self.assertEqual(self._mmu().enabled, ace_enabled)
 
     async def test_cable_pull_reads_ext_spool_from_the_same_update(self):
         self.controller.ace.enabled = True
@@ -126,7 +200,7 @@ class MmuAceExternalSpoolStatusTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.controller.ace.enabled)
         self.assertTrue(self.controller.ace.external_spool)
         self.assertIn({"force": True}, self.status_updates)
-        self.assertEqual(self._mmu().filament_pos, self.module.FILAMENT_POS_LOADED)
+        self.assertEqual(self._mmu().filament_pos, MODULE.FILAMENT_POS_LOADED)
 
     async def test_reconnect_ends_external_mode(self):
         await self._update(ext_spool=1, filament_present=1)
@@ -141,7 +215,7 @@ class MmuAceExternalSpoolStatusTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.cache_resets)
         self.assertIn({"force": True}, self.status_updates)
         mmu = self._mmu()
-        self.assertNotEqual(mmu.gate, self.module.TOOL_GATE_BYPASS)
+        self.assertNotEqual(mmu.gate, MODULE.TOOL_GATE_BYPASS)
         self.assertFalse(mmu.has_bypass)
 
     async def test_entering_and_leaving_external_mode_resets_the_diff_cache(self):
@@ -156,8 +230,21 @@ class MmuAceExternalSpoolStatusTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self._mmu().enabled)
 
     def test_malformed_filament_hub_is_ignored(self):
-        self.assertFalse(self.controller.bypass.update(None))
-        self.assertFalse(self.controller.ace.external_spool)
+        for hub in (None, [], "ext_spool"):
+            with self.subTest(hub=hub):
+                self.assertFalse(self.controller.bypass.update(hub))
+                self.assertFalse(self.controller.ace.external_spool)
+
+    async def test_active_filament_has_happy_hare_42_keys_in_ace_mode(self):
+        # HH 4.2 keys are always present, with "unknown" values, so the field
+        # keeps one shape whichever mode is reported.
+        self.controller.ace.enabled = True
+
+        active = asdict(self._active())
+
+        self.assertEqual(
+            {key: active[key] for key in ("filament_name", "spool_id", "temperature", "td")},
+            {"filament_name": "", "spool_id": -1, "temperature": -1, "td": None})
 
 
 class MmuAceExternalSpoolCommandTests(unittest.IsolatedAsyncioTestCase):
@@ -165,17 +252,12 @@ class MmuAceExternalSpoolCommandTests(unittest.IsolatedAsyncioTestCase):
     commands to GoKlipper: Fluidd's Unload Ext sends MMU_UNLOAD without GATE,
     which would otherwise heat up and send UNWIND_ALL_FILAMENT."""
 
-    @classmethod
-    def setUpClass(cls):
-        cls.module = load_mmu_ace_module()
-
     def setUp(self):
-        m = self.module
-        self.patcher = m.MmuAcePatcher.__new__(m.MmuAcePatcher)
-        self.patcher.ace = m.MmuAce()
+        self.patcher = MODULE.MmuAcePatcher.__new__(MODULE.MmuAcePatcher)
+        self.patcher.ace = MODULE.MmuAce()
         self.patcher.ace.enabled = False
         self.patcher.ace.external_spool = True
-        self.responses, self.gcodes, self.requests, self.heated = [], [], [], []
+        self.responses, self.gcodes, self.requests, self.heated, self.writes = [], [], [], [], []
 
         async def send_response(message):
             self.responses.append(message)
@@ -190,22 +272,34 @@ class MmuAceExternalSpoolCommandTests(unittest.IsolatedAsyncioTestCase):
         async def send_request(method, params):
             self.requests.append(method)
 
+        async def update_gate(**kwargs):
+            self.writes.append(("gate", kwargs))
+
         self.patcher._send_gcode_response = send_response
         self.patcher._ensure_extruder_temp = ensure_temp
         self.patcher.ace_controller = types.SimpleNamespace(
             printer=types.SimpleNamespace(send_gcode=send_gcode, send_request=send_request),
             _handle_status_update=lambda *a, **k: None,
+            set_manual_spool_id=lambda *a: self.writes.append(("set", a)),
+            clear_manual_spool_id=lambda *a: self.writes.append(("clear", a)),
+            update_ttg_map=lambda *a: self.writes.append(("ttg", a)),
+            update_gate=update_gate,
         )
 
-    def _assert_answered_without_touching_hardware(self):
+    async def _forbidden_delegate(self):
+        raise AssertionError("forwarded to GoKlipper")
+
+    def _assert_answered_without_touching_anything(self):
         self.assertEqual(self.gcodes, [])
         self.assertEqual(self.requests, [])
         self.assertEqual(self.heated, [])
+        self.assertEqual(self.writes, [])
         self.assertTrue(any("external spool" in r for r in self.responses), self.responses)
 
-    async def test_commands_are_answered_without_heating_or_ace_calls(self):
+    async def test_commands_are_answered_without_touching_the_ace(self):
         p = self.patcher
         cases = [
+            # Would heat the nozzle or drive the ACE.
             (p._on_gcode_mmu_unload, {}),
             (p._on_gcode_mmu_unload, {"GATE": "0"}),
             (p._on_gcode_mmu_load, {}),
@@ -220,31 +314,9 @@ class MmuAceExternalSpoolCommandTests(unittest.IsolatedAsyncioTestCase):
             (p._on_gcode_mmu_select, {"GATE": "2"}),
             (p.bypass_commands.on_gcode_mmu_preload, {}),
             (p.bypass_commands.on_gcode_mmu_unlock, {}),
-        ]
-        for handler, args in cases:
-            with self.subTest(handler=handler.__name__, args=args):
-                self.responses.clear()
-
-                async def delegate():
-                    raise AssertionError("forwarded to GoKlipper")
-
-                self.assertIsNone(await handler(args, delegate))
-                self._assert_answered_without_touching_hardware()
-
-    async def test_gate_and_tool_map_edits_are_refused(self):
-        # The shown gates are placeholders; a spool assigned to one would be
-        # remembered and could bind to another roll when the ACE returns.
-        p = self.patcher
-        writes = []
-        p.ace_controller.set_manual_spool_id = lambda *a: writes.append(("set", a))
-        p.ace_controller.clear_manual_spool_id = lambda *a: writes.append(("clear", a))
-        p.ace_controller.update_ttg_map = lambda *a: writes.append(("ttg", a))
-
-        async def update_gate(**kwargs):
-            writes.append(("gate", kwargs))
-
-        p.ace_controller.update_gate = update_gate
-        cases = [
+            # Gate and tool-map edits: the shown gates are placeholders; a spool
+            # assigned to one would be remembered and could bind to another
+            # roll when the ACE returns.
             (p._on_gcode_mmu_gate_map, {"GATE": "0", "SPOOLID": "5"}),
             (p._on_gcode_mmu_gate_map, {"MAP": "{0: {'spool_id': 5}}"}),
             (p._on_gcode_mmu_set_spool, {"GATE": "0", "SPOOLID": "5"}),
@@ -255,9 +327,11 @@ class MmuAceExternalSpoolCommandTests(unittest.IsolatedAsyncioTestCase):
         for handler, args in cases:
             with self.subTest(handler=handler.__name__, args=args):
                 self.responses.clear()
-                self.assertIsNone(await handler(args, None))
-                self.assertEqual(writes, [])
-                self.assertTrue(any("external spool" in r for r in self.responses), self.responses)
+
+                self.assertIsNone(await handler(args, self._forbidden_delegate))
+
+                self._assert_answered_without_touching_anything()
+                self.assertEqual(self.patcher.ace.gate, MODULE.TOOL_GATE_UNKNOWN)
 
     async def test_gate_map_reset_is_still_allowed(self):
         cleared = []
@@ -266,10 +340,6 @@ class MmuAceExternalSpoolCommandTests(unittest.IsolatedAsyncioTestCase):
         await self.patcher._on_gcode_mmu_gate_map({"RESET": "1"}, None)
 
         self.assertEqual(cleared, [True])
-
-    async def test_select_gate_keeps_bypass(self):
-        await self.patcher._on_gcode_mmu_select({"GATE": "2"}, None)
-        self.assertEqual(self.patcher.ace.gate, self.module.TOOL_GATE_UNKNOWN)
 
     async def test_select_bypass_is_accepted(self):
         await self.patcher._on_gcode_mmu_select({"BYPASS": "1"}, None)
@@ -280,84 +350,32 @@ class MmuAceExternalSpoolCommandTests(unittest.IsolatedAsyncioTestCase):
         self.patcher.ace.enabled = True
         commands = self.patcher.bypass_commands
         for handler in (commands.on_gcode_mmu_preload, commands.on_gcode_mmu_unlock):
-            forwarded = []
+            with self.subTest(handler=handler.__name__):
+                forwarded = []
 
-            async def delegate():
-                forwarded.append(True)
-                return "ok"
+                async def delegate():
+                    forwarded.append(True)
+                    return "ok"
 
-            self.assertEqual(await handler({}, delegate), "ok")
-            self.assertEqual(forwarded, [True])
+                self.assertEqual(await handler({}, delegate), "ok")
+                self.assertEqual(forwarded, [True])
+                self.assertEqual(self.responses, [])
 
     def test_preload_and_unlock_are_registered(self):
         handlers = self.patcher._gcode_handlers()
-        self.assertIs(handlers["MMU_PRELOAD"].__func__, BYPASS.MmuBypassCommands.on_gcode_mmu_preload)
-        self.assertIs(handlers["MMU_UNLOCK"].__func__, BYPASS.MmuBypassCommands.on_gcode_mmu_unlock)
+        for command, method in (("MMU_PRELOAD", BYPASS.MmuBypassCommands.on_gcode_mmu_preload),
+                                ("MMU_UNLOCK", BYPASS.MmuBypassCommands.on_gcode_mmu_unlock)):
+            with self.subTest(command):
+                self.assertIs(handlers[command].__func__, method)
 
 
-class MmuAceBypassFilamentTests(unittest.IsolatedAsyncioTestCase):
+class MmuAceBypassFilamentTests(ExternalSpoolControllerCase):
     """Happy Hare 4.2 publishes the bypass filament in active_filament (frontends
     read it when gate == -2). With the external spool in use it comes from
     Spoolman's active spool, else from the printer's own ext_filament setting."""
 
-    @classmethod
-    def setUpClass(cls):
-        cls.module = load_mmu_ace_module()
-
-    def setUp(self):
-        self.original_create_task = self.module.asyncio.create_task
-        self.module.asyncio.create_task = lambda coro: DummyTask(coro)
-        self.tmp = tempfile.TemporaryDirectory()
-        self.ext_path = os.path.join(self.tmp.name, "ext_filament")
-        self.original_ext_path = BYPASS.EXT_FILAMENT_PATH
-        BYPASS.EXT_FILAMENT_PATH = self.ext_path
-
-        self.server = DummyServer()
-        self.controller = self.module.MmuAceController(self.server, host=None)
-        self.controller.ace = self.module.MmuAce()
-        self.controller.ace.enabled = False
-        self.status_updates = []
-        self.controller._handle_status_update = lambda *a, **kw: self.status_updates.append(kw)
-        self.controller._on_ace_disabled = lambda: None
-        self.spawned = []
-        self.controller._spawn = lambda coro: self.spawned.append(coro)
-        self.spools = {}
-
-        async def get_spool(spool_id):
-            return self.spools.get(spool_id)
-        self.controller._matcher.get_spool = get_spool
-
-    def tearDown(self):
-        self.module.asyncio.create_task = self.original_create_task
-        BYPASS.EXT_FILAMENT_PATH = self.original_ext_path
-        for coro in self.spawned:
-            coro.close()
-        self.tmp.cleanup()
-
-    def _write_ext(self, material, rgb, mtime):
-        with open(self.ext_path, "w") as f:
-            json.dump({"type": material, "color": rgb}, f)
-        os.utime(self.ext_path, (mtime, mtime))
-
-    async def _update(self, **filament_hub):
-        await self.controller._handle_mmu_ace_status_update({"filament_hub": filament_hub}, 0.0)
-
-    async def _run_spawned(self):
-        while self.spawned:
-            await self.spawned.pop(0)
-
-    def _active(self):
-        return self.controller.get_status().mmu.active_filament
-
-    @staticmethod
-    def _spool(spool_id, vendor="Jayo", name="PLA Red", material="PLA",
-               color_hex="ff0000", temp=210):
-        return {"id": spool_id, "filament": {
-            "vendor": {"name": vendor}, "name": name, "material": material,
-            "color_hex": color_hex, "settings_extruder_temp": temp}}
-
     async def test_printer_setting_fills_the_bypass_without_spoolman(self):
-        self._write_ext("TPU", [135, 206, 235], 1000)
+        self._write_ext(*TPU_SKY)
 
         await self._update(ext_spool=1, filament_present=1)
 
@@ -369,11 +387,11 @@ class MmuAceBypassFilamentTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(active.empty)
 
     async def test_screen_change_is_picked_up_and_pushed(self):
-        self._write_ext("TPU", [135, 206, 235], 1000)
+        self._write_ext(*TPU_SKY)
         await self._update(ext_spool=1, filament_present=0)
         self.status_updates.clear()
 
-        self._write_ext("PLA", [255, 0, 0], 2000)
+        self._write_ext("PLA", [255, 0, 0], mtime=2000)
         await self._update(filament_present=0, tracker_filament_present=1)
 
         self.assertEqual(self.status_updates, [{"force": True}])
@@ -381,30 +399,39 @@ class MmuAceBypassFilamentTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self._active().color, "FF0000FF")
 
     async def test_unchanged_file_is_not_reread(self):
-        self._write_ext("TPU", [135, 206, 235], 1000)
+        self._write_ext(*TPU_SKY)
         await self._update(ext_spool=1, filament_present=0)
         self.status_updates.clear()
 
-        await self._update(tracker_filament_present=1)
+        with mock.patch.object(BYPASS.json, "load", side_effect=AssertionError("re-read")):
+            await self._update(tracker_filament_present=1)
 
         self.assertEqual(self.status_updates, [])
 
-    async def test_garbage_file_leaves_the_bypass_blank(self):
-        with open(self.ext_path, "w") as f:
-            f.write("{not json")
+    async def test_unusable_file_leaves_the_bypass_blank(self):
+        cases = {
+            "not json": "{not json",
+            "not an object": "[1, 2]",
+            "colour out of range": json.dumps({"type": "", "color": [300, 0, 0]}),
+        }
+        for label, content in cases.items():
+            with self.subTest(label):
+                self._new_controller()
+                with open(self.ext_path, "w") as f:
+                    f.write(content)
 
-        await self._update(ext_spool=1, filament_present=0)
+                await self._update(ext_spool=1, filament_present=0)
 
-        active = self._active()
-        self.assertEqual(active.filament_name, "")
-        self.assertEqual(active.color, "")
-        self.assertEqual(active.spool_id, -1)
+                active = self._active()
+                self.assertEqual(active.filament_name, "")
+                self.assertEqual(active.color, "")
+                self.assertEqual(active.spool_id, -1)
 
     async def test_spoolman_active_spool_wins_over_the_printer_setting(self):
-        self._write_ext("TPU", [135, 206, 235], 1000)
+        self._write_ext(*TPU_SKY)
         spoolman = self.server.add_spoolman()
         spoolman.spool_id = 23
-        self.spools[23] = self._spool(23)
+        self.spools[23] = _spool(23)
 
         await self._update(ext_spool=1, filament_present=1)
         # Printer setting until Spoolman answers.
@@ -422,60 +449,56 @@ class MmuAceBypassFilamentTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn({"force": True}, self.status_updates)
 
     async def test_picking_a_spool_updates_the_bypass(self):
-        spoolman = self.server.add_spoolman()
+        self.spoolman = self.server.add_spoolman()
         await self._update(ext_spool=1, filament_present=1)
-        self.spools[7] = self._spool(7, vendor="", name="Galaxy Black", color_hex="111111")
+        self.spools[7] = _spool(7, vendor="", name="Galaxy Black", color_hex="111111")
 
-        spoolman.spool_id = 7
-        self.controller.bypass.on_active_spool_set(7)
-        await self._run_spawned()
+        await self._pick(7)
 
         self.assertEqual(self._active().filament_name, "Galaxy Black")
         self.assertEqual(self._active().spool_id, 7)
 
     async def test_clearing_the_pick_falls_back_to_the_printer_setting(self):
-        self._write_ext("TPU", [135, 206, 235], 1000)
-        spoolman = self.server.add_spoolman()
-        spoolman.spool_id = 23
-        self.spools[23] = self._spool(23)
+        self._write_ext(*TPU_SKY)
+        self.spoolman = self.server.add_spoolman()
+        self.spoolman.spool_id = 23
+        self.spools[23] = _spool(23)
         await self._update(ext_spool=1, filament_present=1)
         await self._run_spawned()
         self.status_updates.clear()
 
-        spoolman.spool_id = None
-        self.controller.bypass.on_active_spool_set(None)
+        await self._pick(None)
 
         self.assertEqual(self._active().material, "TPU")
         self.assertEqual(self.status_updates, [{"force": True}])
 
-    async def test_last_ace_roll_is_not_shown_as_the_bypass(self):
-        self._write_ext("TPU", [135, 206, 235], 1000)
-        spoolman = self.server.add_spoolman()
-        self.controller._manual_spool_overrides[0] = 25
-        self.spools[25] = self._spool(25)
-        await self.controller._activate_spoolman_for_gate(0)
-        spoolman.spool_id = 25
-        self.controller.bypass.on_active_spool_set(25)
+    async def test_an_ace_roll_is_not_shown_as_the_bypass(self):
+        # Loading a gate makes its spool Spoolman's active spool, so with the
+        # ACE off the active spool is often the last ACE roll. Live assignments
+        # and the ones remembered across a Moonraker restart both count.
+        def live(controller):
+            controller._manual_spool_overrides[0] = 25
 
-        await self._update(ext_spool=1, filament_present=1)
+        def remembered(controller):
+            controller._spool_store.entries[0] = {"spool_id": 25, "sku": "OS-25"}
 
-        self.assertEqual(self.spawned, [])
-        self.assertEqual(self._active().material, "TPU")
-        self.assertEqual(self._active().spool_id, -1)
+        for assign in (live, remembered):
+            with self.subTest(assign.__name__):
+                self._new_controller()
+                self._write_ext(*TPU_SKY)
+                spoolman = self.server.add_spoolman()
+                spoolman.spool_id = 25
+                self.spools[25] = _spool(25)
+                assign(self.controller)
 
-    async def test_remembered_ace_roll_is_not_the_bypass_after_a_restart(self):
-        # Only the persisted assignment is left after a Moonraker restart.
-        self._write_ext("TPU", [135, 206, 235], 1000)
-        spoolman = self.server.add_spoolman()
-        spoolman.spool_id = 25
-        self.controller._spool_store.entries[0] = {"spool_id": 25, "sku": "OS-25"}
+                await self._update(ext_spool=1, filament_present=1)
 
-        await self._update(ext_spool=1, filament_present=1)
+                self.assertEqual(self.spawned, [])
+                self.assertEqual(self._active().material, "TPU")
+                self.assertEqual(self._active().spool_id, -1)
 
-        self.assertEqual(self.spawned, [])
-        self.assertEqual(self._active().material, "TPU")
-
-    async def test_failed_fetch_is_retried(self):
+    async def test_failed_fetch_keeps_the_printer_setting_and_is_retried(self):
+        self._write_ext(*TPU_SKY)
         spoolman = self.server.add_spoolman()
         spoolman.spool_id = 23
         calls = []
@@ -483,12 +506,13 @@ class MmuAceBypassFilamentTests(unittest.IsolatedAsyncioTestCase):
         async def flaky(spool_id):
             calls.append(spool_id)
             if len(calls) == 1:
-                raise self.module.SpoolmanUnavailable("down")
-            return self._spool(23)
+                raise MODULE.SpoolmanUnavailable("down")
+            return _spool(23)
         self.controller._matcher.get_spool = flaky
 
         await self._update(ext_spool=1, filament_present=1)
         await self._run_spawned()
+        self.assertEqual(self._active().material, "TPU")
         self.assertEqual(self._active().spool_id, -1)
 
         # Within the retry window nothing is asked; after it, the next update retries.
@@ -504,115 +528,113 @@ class MmuAceBypassFilamentTests(unittest.IsolatedAsyncioTestCase):
     async def test_spoolman_edit_shows_after_the_mode_turns_on_again(self):
         spoolman = self.server.add_spoolman()
         spoolman.spool_id = 23
-        self.spools[23] = self._spool(23)
+        self.spools[23] = _spool(23)
         await self._update(ext_spool=1, filament_present=1)
         await self._run_spawned()
 
-        self.spools[23] = self._spool(23, color_hex="00ff00")
+        self.spools[23] = _spool(23, color_hex="00ff00")
         await self._update(ext_spool=0)
         await self._update(ext_spool=1)
         await self._run_spawned()
 
         self.assertEqual(self._active().color, "00FF00FF")
 
-    async def test_spoolman_outage_keeps_the_printer_setting(self):
-        self._write_ext("TPU", [135, 206, 235], 1000)
-        spoolman = self.server.add_spoolman()
-        spoolman.spool_id = 23
-
-        async def unavailable(spool_id):
-            raise self.module.SpoolmanUnavailable("down")
-        self.controller._matcher.get_spool = unavailable
-
-        await self._update(ext_spool=1, filament_present=1)
-        await self._run_spawned()
-
-        self.assertEqual(self._active().material, "TPU")
-
     async def test_pick_while_the_ace_is_connected_changes_nothing(self):
         self.controller.ace.enabled = True
-        spoolman = self.server.add_spoolman()
-        spoolman.spool_id = 23
+        self.spoolman = self.server.add_spoolman()
+        self.spools[23] = _spool(23)
 
-        self.controller.bypass.on_active_spool_set(23)
+        await self._pick(23)
 
-        self.assertEqual(self.spawned, [])
         self.assertEqual(self.status_updates, [])
-
-    async def test_active_filament_keeps_its_keys_in_ace_mode(self):
-        self.controller.ace.enabled = True
-
-        active = asdict(self._active())
-
-        for key in ("filament_name", "material", "vendor", "color",
-                    "spool_id", "temperature", "td", "empty"):
-            self.assertIn(key, active)
+        self.assertEqual(self._active().spool_id, -1)
 
 
-class _RecordingGkapi:
-    def __init__(self, module, fail=False):
-        self.module = module
-        self.sent = []
-        self.fail = fail
-
-    async def set_ext_spool(self, info):
-        if self.fail:
-            raise self.module.GkapiRpcError("refused")
-        self.sent.append(info.to_params())
-
-
-class MmuAceExternalSpoolSyncTests(MmuAceBypassFilamentTests):
+class MmuAceExternalSpoolSyncTests(ExternalSpoolControllerCase):
     """A Spoolman pick for the bypass is sent on to the printer's own external
     spool setting through gkapi's Filament/SetInfo; nothing else is."""
 
     def setUp(self):
         super().setUp()
-        self.gkapi = _RecordingGkapi(GKAPI)
+        self._write_ext(*TPU_SKY)
+
+    def _new_controller(self):
+        super()._new_controller()
+        self.gkapi = _RecordingGkapi()
         self.controller.bypass.gkapi = self.gkapi
         self.spoolman = self.server.add_spoolman()
-        self._write_ext("TPU", [135, 206, 235], 1000)
 
-    async def _pick(self, spool_id):
-        self.spoolman.spool_id = spool_id
-        self.controller.bypass.on_active_spool_set(spool_id)
-        await self._run_spawned()
+    def test_sync_setting_picks_the_gkapi_client(self):
+        # [mmu_ace] external_spool_sync, and only for this printer's own gkapi.
+        cases = [
+            ("on, local", {"host": None, "external_spool_sync": True}, True),
+            ("off", {"host": None, "external_spool_sync": False}, False),
+            ("not set", {"host": None}, False),
+            ("on, remote host", {"host": "192.0.2.1", "external_spool_sync": True}, False),
+        ]
+        for label, kwargs, expected in cases:
+            with self.subTest(label):
+                server = DummyServer()
+                # A remote host is reached through Moonraker's http_client.
+                server._components["http_client"] = types.SimpleNamespace()
+                controller = MODULE.MmuAceController(server, **kwargs)
+                self.assertEqual(isinstance(controller.bypass.gkapi, GKAPI.GkapiRpcClient), expected)
 
-    async def test_a_pick_sets_the_printer_external_spool(self):
+    async def test_a_pick_is_sent_with_the_material_the_screen_knows(self):
+        cases = [
+            ("as is", "PETG", "ff8800", {"type": "PETG", "color": [255, 136, 0]}),
+            ("case and spacing", "pla  silk", "ffffff", {"type": "PLA Silk", "color": [255, 255, 255]}),
+        ]
+        for label, material, color_hex, sent in cases:
+            with self.subTest(label):
+                self._new_controller()
+                await self._update(ext_spool=1, filament_present=1)
+                self.spools[23] = _spool(23, material=material, color_hex=color_hex)
+
+                await self._pick(23)
+
+                self.assertEqual(self.gkapi.sent, [sent])
+
+    async def test_picks_that_are_not_sent(self):
+        def ace_roll(controller):
+            controller._manual_spool_overrides[0] = 23
+
+        def ace_connected(controller):
+            controller.ace.enabled = True
+
+        cases = [
+            # (label, spool, prepare)
+            ("material the screen lacks", _spool(23, material="Nylon-X"), None),
+            ("same as the screen setting", _spool(23, material="TPU", color_hex="87ceeb"), None),
+            ("non-hex colour", _spool(23, material="PETG", color_hex="GGGGGG"), None),
+            ("an ACE roll", _spool(23, material="PETG"), ace_roll),
+            ("ACE connected", _spool(23, material="PETG"), ace_connected),
+        ]
+        for label, spool, prepare in cases:
+            with self.subTest(label):
+                self._new_controller()
+                if prepare is not None:
+                    prepare(self.controller)
+                await self._update(ext_spool=1, filament_present=1)
+                self.spools[23] = spool
+
+                await self._pick(23)
+
+                self.assertEqual(self.gkapi.sent, [])
+
+    async def test_non_hex_colour_leaves_the_bypass_colour_blank(self):
         await self._update(ext_spool=1, filament_present=1)
-        self.spools[23] = self._spool(23, material="PETG", color_hex="ff8800")
+        self.spools[23] = _spool(23, material="PETG", color_hex="GGGGGG")
 
         await self._pick(23)
 
-        self.assertEqual(self.gkapi.sent, [{"type": "PETG", "color": [255, 136, 0]}])
-
-    async def test_material_is_matched_to_the_screen_list(self):
-        await self._update(ext_spool=1, filament_present=1)
-        self.spools[23] = self._spool(23, material="pla  silk", color_hex="ffffff")
-
-        await self._pick(23)
-
-        self.assertEqual(self.gkapi.sent, [{"type": "PLA Silk", "color": [255, 255, 255]}])
-
-    async def test_a_material_the_screen_lacks_is_not_sent(self):
-        await self._update(ext_spool=1, filament_present=1)
-        self.spools[23] = self._spool(23, material="Nylon-X")
-
-        await self._pick(23)
-
-        self.assertEqual(self.gkapi.sent, [])
-
-    async def test_a_pick_matching_the_setting_is_not_resent(self):
-        await self._update(ext_spool=1, filament_present=1)
-        self.spools[23] = self._spool(23, material="TPU", color_hex="87ceeb")
-
-        await self._pick(23)
-
-        self.assertEqual(self.gkapi.sent, [])
+        self.assertEqual(self._active().spool_id, 23)
+        self.assertEqual(self._active().color, "")
 
     async def test_the_active_spool_at_start_is_not_sent(self):
         # A screen change made since the pick must survive a Moonraker restart.
         self.spoolman.spool_id = 23
-        self.spools[23] = self._spool(23, material="PETG")
+        self.spools[23] = _spool(23, material="PETG")
 
         await self._update(ext_spool=1, filament_present=1)
         await self._run_spawned()
@@ -620,27 +642,10 @@ class MmuAceExternalSpoolSyncTests(MmuAceBypassFilamentTests):
         self.assertEqual(self._active().spool_id, 23)
         self.assertEqual(self.gkapi.sent, [])
 
-    async def test_an_ace_roll_is_not_sent(self):
-        await self._update(ext_spool=1, filament_present=1)
-        self.controller._manual_spool_overrides[0] = 25
-        self.spools[25] = self._spool(25, material="PETG")
-
-        await self._pick(25)
-
-        self.assertEqual(self.gkapi.sent, [])
-
-    async def test_no_sync_while_the_ace_is_connected(self):
-        self.controller.ace.enabled = True
-        self.spools[23] = self._spool(23, material="PETG")
-
-        await self._pick(23)
-
-        self.assertEqual(self.gkapi.sent, [])
-
     async def test_gkapi_failure_is_logged_not_raised(self):
         self.gkapi.fail = True
         await self._update(ext_spool=1, filament_present=1)
-        self.spools[23] = self._spool(23, material="PETG")
+        self.spools[23] = _spool(23, material="PETG")
 
         with self.assertLogs(level="ERROR"):
             await self._pick(23)
@@ -648,28 +653,19 @@ class MmuAceExternalSpoolSyncTests(MmuAceBypassFilamentTests):
         self.assertEqual(self._active().spool_id, 23)
 
     async def test_a_screen_change_since_the_last_update_is_seen(self):
-        self.spools[23] = self._spool(23, material="TPU", color_hex="87ceeb")
+        self.spools[23] = _spool(23, material="TPU", color_hex="87ceeb")
         await self._update(ext_spool=1, filament_present=1)
         # Set on the screen, no hub update since.
-        self._write_ext("PLA", [255, 0, 0], 2000)
+        self._write_ext("PLA", [255, 0, 0], mtime=2000)
 
         await self._pick(23)
 
         self.assertEqual(self.gkapi.sent, [{"type": "TPU", "color": [135, 206, 235]}])
 
-    async def test_a_non_hex_colour_is_not_sent_and_does_not_raise(self):
-        await self._update(ext_spool=1, filament_present=1)
-        self.spools[23] = self._spool(23, material="PETG", color_hex="GGGGGG")
-
-        await self._pick(23)
-
-        self.assertEqual(self.gkapi.sent, [])
-        self.assertEqual(self._active().color, "")
-
     async def test_quick_picks_reach_gkapi_in_order(self):
         await self._update(ext_spool=1, filament_present=1)
-        self.spools[23] = self._spool(23, material="PETG", color_hex="ff0000")
-        self.spools[24] = self._spool(24, material="ABS", color_hex="00ff00")
+        self.spools[23] = _spool(23, material="PETG", color_hex="ff0000")
+        self.spools[24] = _spool(24, material="ABS", color_hex="00ff00")
 
         release = asyncio.Event()
         sent = self.gkapi.sent
@@ -687,19 +683,22 @@ class MmuAceExternalSpoolSyncTests(MmuAceBypassFilamentTests):
         await asyncio.sleep(0)
         self.spoolman.spool_id = 24
         self.controller.bypass.on_active_spool_set(24)
-        await self._run_spawned()            # fetch 24 -> queued, no 2nd sender
+        # Bounded: a second sender would wait on release here for ever.
+        await asyncio.wait_for(self._run_spawned(), 1)  # fetch 24 -> queued, no 2nd sender
         release.set()
-        await sender
+        await asyncio.wait_for(sender, 1)
 
         self.assertEqual([p["type"] for p in sent], ["PETG", "ABS"])
 
     async def test_sync_off_sends_nothing(self):
         self.controller.bypass.gkapi = None
         await self._update(ext_spool=1, filament_present=1)
-        self.spools[23] = self._spool(23, material="PETG")
+        self.spools[23] = _spool(23, material="PETG")
 
         await self._pick(23)
 
+        self.assertEqual(self.gkapi.sent, [])
+        self.assertNotIn("_send_ext_spool", self.started)
         self.assertEqual(self._active().material, "PETG")
 
 
@@ -707,17 +706,9 @@ class MmuAceExternalSpoolPrintDataTests(unittest.TestCase):
     """External spool mode must not undo the issue 433/448 fix: with no ACE the
     print still gets T0 commented out and no ACE gate mapping."""
 
-    @classmethod
-    def setUpClass(cls):
-        cls.module = load_mmu_ace_module()
-
     def test_t0_is_still_disabled_and_no_ace_mapping_is_added(self):
-        import os
-        import tempfile
-
-        m = self.module
-        patcher = m.MmuAcePatcher.__new__(m.MmuAcePatcher)
-        patcher.ace = m.MmuAce()
+        patcher = MODULE.MmuAcePatcher.__new__(MODULE.MmuAcePatcher)
+        patcher.ace = MODULE.MmuAce()
         patcher.ace.enabled = False
         patcher.ace.external_spool = True
 
@@ -734,7 +725,7 @@ class MmuAceExternalSpoolPrintDataTests(unittest.TestCase):
                 return real_join(base, *rest)
 
             with mock.patch("os.path.join", side_effect=join):
-                data = m.MmuAcePatcher.patch_print_data(patcher, {"filename": "job.gcode"})
+                data = MODULE.MmuAcePatcher.patch_print_data(patcher, {"filename": "job.gcode"})
 
             with open(gcode) as f:
                 self.assertEqual(f.read(), "G28\n;T\nG1 X1\n")
