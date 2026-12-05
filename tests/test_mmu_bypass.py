@@ -148,7 +148,7 @@ class MmuAceExternalSpoolStatusTests(ExternalSpoolControllerCase):
     async def test_ext_spool_partial_update_reports_the_bypass_gate(self):
         await self._update(ext_spool=1, filament_present=0)
 
-        self.assertTrue(self.controller.ace.external_spool)
+        self.assertTrue(self.controller.bypass.in_use)
         self.assertEqual(self.status_updates, [{"force": True}])
         mmu = self._mmu()
         self.assertTrue(mmu.enabled)
@@ -187,7 +187,7 @@ class MmuAceExternalSpoolStatusTests(ExternalSpoolControllerCase):
 
                 await self._update(ext_spool=ext_spool, filament_present=1)
 
-                self.assertFalse(self.controller.ace.external_spool)
+                self.assertFalse(self.controller.bypass.in_use)
                 self.assertEqual(self.status_updates, [])
                 self.assertFalse(self._mmu().has_bypass)
                 self.assertEqual(self._mmu().enabled, ace_enabled)
@@ -198,7 +198,7 @@ class MmuAceExternalSpoolStatusTests(ExternalSpoolControllerCase):
         await self._update(filament_hubs=None, ext_spool=1, filament_present=1)
 
         self.assertFalse(self.controller.ace.enabled)
-        self.assertTrue(self.controller.ace.external_spool)
+        self.assertTrue(self.controller.bypass.in_use)
         self.assertIn({"force": True}, self.status_updates)
         self.assertEqual(self._mmu().filament_pos, MODULE.FILAMENT_POS_LOADED)
 
@@ -211,7 +211,7 @@ class MmuAceExternalSpoolStatusTests(ExternalSpoolControllerCase):
         self.controller._set_ace_status(_external_hub(ext_spool=1))
 
         self.assertTrue(self.controller.ace.enabled)
-        self.assertFalse(self.controller.ace.external_spool)
+        self.assertFalse(self.controller.bypass.in_use)
         self.assertTrue(self.cache_resets)
         self.assertIn({"force": True}, self.status_updates)
         mmu = self._mmu()
@@ -232,8 +232,8 @@ class MmuAceExternalSpoolStatusTests(ExternalSpoolControllerCase):
     def test_malformed_filament_hub_is_ignored(self):
         for hub in (None, [], "ext_spool"):
             with self.subTest(hub=hub):
-                self.assertFalse(self.controller.bypass.update(hub))
-                self.assertFalse(self.controller.ace.external_spool)
+                self.assertFalse(self.controller.bypass.update(hub, ace_connected=False))
+                self.assertFalse(self.controller.bypass.in_use)
 
     async def test_active_filament_has_happy_hare_42_keys_in_ace_mode(self):
         # HH 4.2 keys are always present, with "unknown" values, so the field
@@ -288,7 +288,6 @@ class MmuAceExternalSpoolCommandTests(unittest.IsolatedAsyncioTestCase):
         self.patcher = MODULE.MmuAcePatcher.__new__(MODULE.MmuAcePatcher)
         self.patcher.ace = MODULE.MmuAce()
         self.patcher.ace.enabled = False
-        self.patcher.ace.external_spool = True
         self.responses, self.gcodes, self.requests, self.heated, self.writes = [], [], [], [], []
 
         async def send_response(message):
@@ -316,6 +315,7 @@ class MmuAceExternalSpoolCommandTests(unittest.IsolatedAsyncioTestCase):
             clear_manual_spool_id=lambda *a: self.writes.append(("clear", a)),
             update_ttg_map=lambda *a: self.writes.append(("ttg", a)),
             update_gate=update_gate,
+            bypass=types.SimpleNamespace(in_use=True),
         )
 
     async def _forbidden_delegate(self):
@@ -400,7 +400,7 @@ class MmuAceExternalSpoolCommandTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(any("bypass) is selected" in r for r in self.responses))
 
     async def test_preload_and_unlock_still_go_to_goklipper_with_an_ace(self):
-        self.patcher.ace.external_spool = False
+        self.patcher.ace_controller.bypass.in_use = False
         self.patcher.ace.enabled = True
         commands = self.patcher.bypass_commands
         for handler in (commands.on_gcode_mmu_preload, commands.on_gcode_mmu_unlock):
@@ -797,7 +797,7 @@ class MmuAceExternalSpoolPrintDataTests(unittest.TestCase):
         patcher = MODULE.MmuAcePatcher.__new__(MODULE.MmuAcePatcher)
         patcher.ace = MODULE.MmuAce()
         patcher.ace.enabled = False
-        patcher.ace.external_spool = True
+        patcher.ace_controller = types.SimpleNamespace(bypass=types.SimpleNamespace(in_use=True))
 
         with tempfile.TemporaryDirectory() as tmp:
             gcode = os.path.join(tmp, "job.gcode")

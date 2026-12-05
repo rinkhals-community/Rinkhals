@@ -402,13 +402,6 @@ class MmuAce:
     filament: MmuAceFilament = MmuAceFilament()
     endless_spool_groups: List[int] = []
     action: str = ACTION_IDLE
-    # No ACE connected and GoKlipper reports the external spool in use
-    # (filament_hub.ext_spool). Reported to the web UIs as the bypass gate;
-    # `enabled` keeps meaning "ACE hardware present" for everything else.
-    external_spool: bool = False
-    # filament_hub.filament_present: the toolhead filament sensor (an encoder
-    # on KS1) sees filament. Only meaningful while external_spool is set.
-    external_filament_present: bool = False
 
     def __init__(self):
         self.units = [
@@ -691,7 +684,6 @@ class MmuAceController:
         # (mmu_bypass.py). Callables are late-bound: tests and the patcher
         # replace these after construction.
         self.bypass = MmuBypass(
-            get_ace=lambda: self.ace,
             spools=SpoolSource(
                 active_spool_id=lambda: getattr(self.server.lookup_component("spoolman", None), "spool_id", None),
                 in_ace=lambda spool_id: self._spool_in_ace(spool_id),
@@ -985,7 +977,7 @@ class MmuAceController:
                     self._disable_ace("ACE not connected at startup — will re-enable on reconnect")
                     # The same answer says whether the external spool is in use;
                     # later updates only carry changes, so read it now.
-                    if isinstance(result, dict) and self.bypass.update(result.get("filament_hub")):
+                    if isinstance(result, dict) and self.bypass.update(result.get("filament_hub"), self.ace.enabled):
                         self._handle_status_update(force=True)
                     try:
                         await self.printer.subscribe_objects(
@@ -1061,7 +1053,7 @@ class MmuAceController:
 
         if not self._has_filament_hub_data(result):
             self._disable_ace("filament_hub missing from subscription response")
-            if isinstance(result, dict) and self.bypass.update(result.get("filament_hub")):
+            if isinstance(result, dict) and self.bypass.update(result.get("filament_hub"), self.ace.enabled):
                 self._handle_status_update(force=True)
             return
 
@@ -1115,7 +1107,7 @@ class MmuAceController:
             if "filament_hubs" not in filament_hub:
                 # Partial update: filament_hubs unchanged. current_filament or the
                 # external-spool fields (ext_spool, filament_present) may have changed.
-                external_changed = self.bypass.update(filament_hub)
+                external_changed = self.bypass.update(filament_hub, self.ace.enabled)
                 current_filament = filament_hub.get("current_filament")
 
                 if current_filament is not None:
@@ -1138,7 +1130,7 @@ class MmuAceController:
                 # subscription callback handles re-enable automatically.
                 if self.ace.enabled:
                     self._disable_ace("ACE cable disconnected (filament_hubs=null)")
-                if self.bypass.update(filament_hub):
+                if self.bypass.update(filament_hub, self.ace.enabled):
                     self._handle_status_update(force=True)
                 return
 
@@ -1454,7 +1446,7 @@ class MmuAceController:
             ace.enabled = True
 
         # A connected ACE ends external spool mode, whatever ext_spool last said.
-        if self.bypass.update(filament_hub):
+        if self.bypass.update(filament_hub, ace.enabled):
             self._last_gate_fingerprint = ""  # force the push below
 
         # Restore the previous tool-to-gate map if it still matches the
@@ -1562,11 +1554,11 @@ class MmuAceController:
         # colour from Spoolman's active spool, and skip the tool-map step at
         # print start. The ACE's own gate/tool state is left alone, so it is
         # back as it was when the ACE reconnects.
-        external = self.ace.external_spool
+        external = self.bypass.in_use
         gate = TOOL_GATE_BYPASS if external else self.ace.gate
         tool = TOOL_GATE_BYPASS if external else self.ace.tool
         if external:
-            loaded = self.ace.external_filament_present
+            loaded = self.bypass.filament_present
             filament_pos = FILAMENT_POS_LOADED if loaded else FILAMENT_POS_UNLOADED
             # Mainsail reads `filament` as Happy Hare's loaded state.
             filament_name = "Loaded" if loaded else "Unloaded"
@@ -1688,7 +1680,7 @@ class MmuAceController:
             require_bowden_move = False,
             filament_always_gripped = False,
             # Fluidd draws the bypass spool only when the unit and mmu both say so.
-            has_bypass = index == 0 and self.ace.external_spool,
+            has_bypass = index == 0 and self.bypass.in_use,
             multi_gear = False,
         )
 
@@ -2650,7 +2642,7 @@ class MmuAcePatcher:
         gate = self._get_gcode_arg_int("GATE", args, default=-1)
         bypass = self._get_gcode_arg_int("BYPASS", args, default=0)
 
-        if getattr(self.ace, "external_spool", False):
+        if self._external_spool_in_use():
             if bypass == 1:
                 # Already the only choice; nothing to change.
                 await self._send_gcode_response("MMU_SELECT: external spool (bypass) is selected")
@@ -2746,8 +2738,14 @@ class MmuAcePatcher:
     def bypass_commands(self) -> MmuBypassCommands:
         """External spool answers (mmu_bypass.py). Built on each use, so a
         patcher made without __init__ has it too."""
-        return MmuBypassCommands(get_ace=lambda: self.ace,
+        return MmuBypassCommands(in_use=self._external_spool_in_use,
                                  respond=lambda message: self._send_gcode_response(message))
+
+    def _external_spool_in_use(self) -> bool:
+        """External spool mode (MmuBypass.in_use). False for a patcher made
+        without __init__, which has no controller."""
+        bypass = getattr(getattr(self, "ace_controller", None), "bypass", None)
+        return bypass is not None and bypass.in_use
 
     async def _refuse_on_external_spool(self, command: str, hint: str = EXTRUDER_HINT) -> bool:
         """True when the external spool is in use and the command was answered."""

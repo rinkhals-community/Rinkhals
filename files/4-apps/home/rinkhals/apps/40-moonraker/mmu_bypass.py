@@ -20,7 +20,7 @@ import os
 import string
 import time
 from dataclasses import dataclass
-from typing import Any, Awaitable, Callable, Coroutine, Optional, Protocol
+from typing import Any, Awaitable, Callable, Coroutine, Optional
 
 from .mmu_ace_gkapi import ExtSpoolInfo, ExtSpoolMaterial, GkapiRpcClient
 
@@ -130,21 +130,11 @@ class SpoolSource:
     fetch: Callable[[int], Awaitable[Optional[FilamentInfo]]]
 
 
-class AceState(Protocol):
-    """The parts of mmu_ace's MmuAce the bypass reads and sets."""
-    enabled: bool
-    # No ACE connected and GoKlipper reports the external spool in use.
-    external_spool: bool
-    # The toolhead filament sensor sees filament (meaningful in external mode).
-    external_filament_present: bool
-
-
 # External spool state, owned by MmuAceController
 
 class MmuBypass:
     """External spool mode and what the bypass holds.
 
-    get_ace returns the current MmuAce (tests and reinit replace it).
     spools is Spoolman: the active spool, ACE assignments and spool details.
     spawn(coro) runs a background task; push_status() sends a full status update;
     reset_status_cache() makes the next push a full snapshot.
@@ -153,7 +143,6 @@ class MmuBypass:
 
     def __init__(
         self,
-        get_ace: Callable[[], AceState],
         spools: SpoolSource,
         spawn: Callable[[Coroutine[Any, Any, None]], Any],
         push_status: Callable[[], None],
@@ -161,7 +150,6 @@ class MmuBypass:
         retry_s: float,
         sync_ext_spool: bool = False,
     ) -> None:
-        self._get_ace = get_ace
         self._spools = spools
         self._spawn = spawn
         self._push_status = push_status
@@ -169,6 +157,12 @@ class MmuBypass:
         # How long a failed or empty spool lookup is left alone.
         self._retry_s = retry_s
 
+        # External spool mode: no ACE connected and GoKlipper reports the
+        # external spool in use. mmu_ace reports it as the bypass gate.
+        self.in_use: bool = False
+        # filament_hub.filament_present: the toolhead filament sensor (an
+        # encoder on KS1) sees filament. Only meaningful while in_use.
+        self.filament_present: bool = False
         # Last filament_hub.ext_spool seen. Subscription updates only carry the
         # keys that changed, so this outlives the update that set it.
         self._hub_ext_spool: bool = False
@@ -204,7 +198,7 @@ class MmuBypass:
 
     # External spool mode (filament_hub)
 
-    def update(self, filament_hub: Any) -> bool:
+    def update(self, filament_hub: Any, ace_connected: bool) -> bool:
         """Track GoKlipper's external-spool fields from a filament_hub status.
 
         Decoded from gklib (KS1 2.7.3.5, FilamentHub.Get_status):
@@ -212,25 +206,26 @@ class MmuBypass:
         filament_present = toolhead filament sensor. Checked on a KS1 with the
         ACE off: hand-loading filament sets filament_present 1, pulling it out 0.
 
+        A connected ACE ends the mode, whatever ext_spool last said.
+
         Returns True when what get_status() reports changed, so the caller
         pushes an update.
         """
         if not isinstance(filament_hub, dict):
             return False
 
-        ace = self._get_ace()
         if "ext_spool" in filament_hub:
             self._hub_ext_spool = bool(filament_hub["ext_spool"])
-        present = ace.external_filament_present
+        present = self.filament_present
         if "filament_present" in filament_hub:
             present = bool(filament_hub["filament_present"])
 
-        active = self._hub_ext_spool and not ace.enabled
-        mode_changed = active != ace.external_spool
-        present_changed = present != ace.external_filament_present
+        active = self._hub_ext_spool and not ace_connected
+        mode_changed = active != self.in_use
+        present_changed = present != self.filament_present
 
-        ace.external_spool = active
-        ace.external_filament_present = present
+        self.in_use = active
+        self.filament_present = present
 
         if mode_changed:
             logging.info(f"[mmu_ace] External spool mode {'on' if active else 'off'}")
@@ -300,7 +295,7 @@ class MmuBypass:
         Spoolman's own spool_id is read again in _refresh_spool, so the
         argument only says that something changed.
         """
-        if not self._get_ace().external_spool:
+        if not self.in_use:
             return
         before = self.filament
         self._refresh_spool()
@@ -332,7 +327,7 @@ class MmuBypass:
             return
         if info != self._spool_info:
             self._spool_info = info
-            if self._get_ace().external_spool:
+            if self.in_use:
                 self._push_status()
         self._sync_ext_spool(info)
 
@@ -398,12 +393,13 @@ Delegate = Callable[[], Awaitable[Any]]
 class MmuBypassCommands:
     """MMU commands in external spool mode, where there is no ACE to drive.
 
-    get_ace returns the current MmuAce; respond(message) answers on the console.
+    in_use() says whether external spool mode is on (MmuBypass.in_use);
+    respond(message) answers on the console.
     """
 
-    def __init__(self, get_ace: Callable[[], AceState],
+    def __init__(self, in_use: Callable[[], bool],
                  respond: Callable[[str], Awaitable[None]]) -> None:
-        self._get_ace = get_ace
+        self._in_use = in_use
         self._respond = respond
 
     # Wiring
@@ -421,7 +417,7 @@ class MmuBypassCommands:
         """In external spool mode there is no ACE to drive: answer instead of
         heating the nozzle or sending ACE commands to GoKlipper. Returns True
         when the command was answered and must stop here."""
-        if not getattr(self._get_ace(), "external_spool", False):
+        if not self._in_use():
             return False
         message = f"{command}: no ACE connected, the external spool is in use."
         if hint:
