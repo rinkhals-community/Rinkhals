@@ -3,7 +3,7 @@ material list.
 
 mmu_ace_gkapi is pure (stdlib only), so it is loaded here by file path with no
 Moonraker shims. The external spool sync that goes through it is tested in
-test_mmu_ace.py (MmuAceExternalSpoolSyncTests).
+test_mmu_bypass.py (MmuAceExternalSpoolSyncTests).
 """
 
 import asyncio

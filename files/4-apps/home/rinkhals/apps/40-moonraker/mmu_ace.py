@@ -12,7 +12,6 @@ import inspect
 import os
 import asyncio
 import shutil
-import string
 import sys
 import time
 import traceback
@@ -40,10 +39,11 @@ from typing import (
 
 # Import at runtime for actual use
 from ..common import WebRequest, APITransport, RequestType
+from .mmu_ace_gkapi import GkapiRpcClient
+from .mmu_bypass import EXTRUDER_HINT, GATE_EDIT_HINT, MmuBypass, MmuBypassCommands
 from .mmu_ace_spool_store import MmuAceSpoolStore
 from .mmu_ace_sku import SkuFormat, parse_sku_id_formats
 from .mmu_ace_spool_matcher import MmuAceSpoolMatcher, SpoolmanUnavailable
-from .mmu_ace_gkapi import ExtSpoolInfo, ExtSpoolMaterial, GkapiRpcClient, GkapiRpcError
 
 if TYPE_CHECKING:
     FlexCallback = Callable[..., Optional[Coroutine]]
@@ -88,35 +88,6 @@ class ActiveFilamentStatus:
     spool_id: int = -1
     temperature: int = -1
     td: Optional[float] = None
-
-@dataclass(frozen=True)
-class BypassFilament:
-    """What the external spool holds: Happy Hare 4.2's bypass_filament."""
-    filament_name: str = ""
-    material: str = ""
-    vendor: str = ""
-    color: str = ""  # RRGGBBAA, as the gate colours
-    spool_id: int = -1
-    temperature: int = -1
-
-    @property
-    def known(self) -> bool:
-        return self != NO_BYPASS_FILAMENT
-
-    @classmethod
-    def from_ext_filament(cls, data: Any) -> "BypassFilament":
-        """The printer's own setting, {"type": "PLA", "color": [r, g, b]}."""
-        if not isinstance(data, dict):
-            return NO_BYPASS_FILAMENT
-        material = str(data.get("type") or "").strip()
-        rgb = data.get("color")
-        color = ""
-        if (isinstance(rgb, list) and len(rgb) >= 3
-                and all(isinstance(c, int) and 0 <= c <= 255 for c in rgb[:3])):
-            color = rgba_to_hex(rgb_to_rgba(rgb[:3]))
-        return cls(filament_name=material, material=material, color=color)
-
-NO_BYPASS_FILAMENT = BypassFilament()
 
 @dataclass
 class MmuEncoderStatus:
@@ -298,14 +269,6 @@ UNIT_UNKNOWN = -1
 
 TOOL_GATE_UNKNOWN = -1
 TOOL_GATE_BYPASS = -2
-
-# Answer to gate, tool-map and spool edits while the external spool is in use.
-GATE_EDIT_HINT = "Gate and tool-map edits apply to the ACE; set the external spool in Spoolman."
-
-# Where the printer keeps the external spool's material and colour, as set on
-# its screen: {"type": "PLA", "color": [r, g, b]}. Written by gkapi; read here
-# only, since gkapi keeps its own copy in memory and never re-reads it.
-EXT_FILAMENT_PATH = "/useremain/dev/ext_filament"
 
 # Maximum tools for memory management (prevents unbounded list growth)
 MAX_TOOLS = 32  # Reasonable limit for multi-material printing
@@ -711,29 +674,21 @@ class MmuAceController:
         # since that cache lives on the patcher, not the controller.
         self._on_ace_disabled: Optional[Callable[[], None]] = None
 
-        # Last filament_hub.ext_spool seen. Subscription updates only carry the
-        # keys that changed, so this outlives the update that set it.
-        self._hub_ext_spool: bool = False
-
-        # What the bypass shows while the external spool is in use (Happy Hare
-        # 4.2's bypass_filament). The Spoolman active spool wins; without one,
-        # the printer's own external spool setting. See bypass_filament.
-        self._bypass_spool_id: Optional[int] = None
-        self._bypass_spool_info: BypassFilament = NO_BYPASS_FILAMENT
-        self._ext_filament: BypassFilament = NO_BYPASS_FILAMENT
-        self._ext_filament_mtime: Optional[float] = None
-        # The bypass spool being fetched, and when its last fetch failed.
-        self._bypass_spool_fetching: Optional[int] = None
-        self._bypass_spool_failed_at: Optional[float] = None
-        # Sends a Spoolman pick for the bypass on to the printer's own external
-        # spool setting (gkapi). None = off. Set by MmuAcePatcher.
-        self.gkapi: Optional[GkapiRpcClient] = None
-        # The spool picked in Spoolman whose details are still on their way;
-        # only a pick is sent on, so a value set on the screen since is kept.
-        self._ext_spool_sync_pending: Optional[int] = None
-        # The next setting to send, and whether a sender task is running.
-        self._ext_spool_outbox: Optional[ExtSpoolInfo] = None
-        self._ext_spool_sending: bool = False
+        # The external spool, shown as the bypass gate while no ACE is connected
+        # (mmu_bypass.py). Callables are late-bound: tests and the patcher
+        # replace these after construction.
+        self.bypass = MmuBypass(
+            get_ace=lambda: self.ace,
+            get_spoolman=lambda: self.server.lookup_component("spoolman", None),
+            spool_in_ace=lambda spool_id: self._spool_in_ace(spool_id),
+            get_spool=lambda spool_id: self._matcher.get_spool(spool_id),
+            read_spoolman_info=self._read_spoolman_info,
+            filament_name=self._spoolman_filament_name,
+            spawn=lambda coro: self._spawn(coro),
+            push_status=lambda: self._handle_status_update(force=True),
+            reset_status_cache=lambda: self._on_ace_disabled and self._on_ace_disabled(),
+            retry_s=self.SPOOL_INFO_RETRY_S,
+        )
 
         # Start periodic cache cleanup task (runs every 60 seconds)
         # Removes expired temperature cache entries to prevent slow memory leak
@@ -784,72 +739,6 @@ class MmuAceController:
         if self._on_ace_disabled is not None:
             self._on_ace_disabled()
 
-    def _update_external_spool(self, filament_hub: Any) -> bool:
-        """Track GoKlipper's external-spool fields from a filament_hub status.
-
-        Decoded from gklib (KS1 2.7.3.5, FilamentHub.Get_status):
-        ext_spool = no ACE connected and the current print is not an ACE print;
-        filament_present = toolhead filament sensor. Checked on a KS1 with the
-        ACE off: hand-loading filament sets filament_present 1, pulling it out 0.
-
-        Returns True when what get_status() reports changed, so the caller
-        pushes an update.
-        """
-        if not isinstance(filament_hub, dict):
-            return False
-
-        if "ext_spool" in filament_hub:
-            self._hub_ext_spool = bool(filament_hub["ext_spool"])
-        present = self.ace.external_filament_present
-        if "filament_present" in filament_hub:
-            present = bool(filament_hub["filament_present"])
-
-        active = self._hub_ext_spool and not self.ace.enabled
-        mode_changed = active != self.ace.external_spool
-        present_changed = present != self.ace.external_filament_present
-
-        self.ace.external_spool = active
-        self.ace.external_filament_present = present
-
-        if mode_changed:
-            logging.info(f"[mmu_ace] External spool mode {'on' if active else 'off'}")
-            # Same reason as in _disable_ace: the next push must be a full
-            # snapshot, not a diff against the other mode.
-            if self._on_ace_disabled is not None:
-                self._on_ace_disabled()
-        if active:
-            # Refetched each time the mode turns on, so a rename or recolour in
-            # Spoolman shows up; otherwise only retried after a failed fetch.
-            self._refresh_bypass_spool(refetch=mode_changed)
-
-        # A stat per hub update: the screen setting can change at any time and
-        # nothing announces it.
-        ext_changed = active and self._read_ext_filament()
-
-        return mode_changed or (active and (present_changed or ext_changed))
-
-    def _read_ext_filament(self) -> bool:
-        """Re-read EXT_FILAMENT_PATH if it changed. True when what it says changed."""
-        try:
-            mtime = os.stat(EXT_FILAMENT_PATH).st_mtime
-        except OSError:
-            mtime = None
-        if mtime == self._ext_filament_mtime:
-            return False
-        self._ext_filament_mtime = mtime
-
-        info = NO_BYPASS_FILAMENT
-        if mtime is not None:
-            try:
-                with open(EXT_FILAMENT_PATH, "r") as f:
-                    info = BypassFilament.from_ext_filament(json.load(f))
-            except (OSError, ValueError) as e:
-                logging.debug(f"[mmu_ace] {EXT_FILAMENT_PATH} not readable: {e}")
-
-        changed = info != self._ext_filament
-        self._ext_filament = info
-        return changed
-
     def _spool_in_ace(self, spool_id: int) -> bool:
         """True when an ACE gate is assigned this spool, live or remembered.
 
@@ -863,145 +752,6 @@ class MmuAceController:
             return True
         return any(entry.get("spool_id") == spool_id
                    for entry in self._spool_store.entries.values())
-
-    def _refresh_bypass_spool(self, refetch: bool = False):
-        """Follow Spoolman's active spool for the bypass, fetching its details."""
-        spoolman = self.server.lookup_component("spoolman", None)
-        spool_id = getattr(spoolman, "spool_id", None) if spoolman is not None else None
-        if not isinstance(spool_id, int) or spool_id <= 0 or self._spool_in_ace(spool_id):
-            spool_id = None
-
-        if spool_id != self._bypass_spool_id:
-            self._bypass_spool_id = spool_id
-            self._bypass_spool_info = NO_BYPASS_FILAMENT
-            self._bypass_spool_failed_at = None
-            refetch = True
-        if spool_id is None or self._bypass_spool_fetching == spool_id:
-            return
-        if not refetch:
-            if self._bypass_spool_info.known:
-                return
-            failed_at = self._bypass_spool_failed_at
-            if failed_at is not None and time.monotonic() - failed_at < self.SPOOL_INFO_RETRY_S:
-                return
-        self._bypass_spool_fetching = spool_id
-        self._spawn(self._fetch_bypass_spool(spool_id))
-
-    def on_active_spool_set(self, spool_id: Optional[int]):
-        """spoolman:active_spool_set: a new pick for the bypass, if the mode is on.
-
-        Spoolman's own spool_id is read again in _refresh_bypass_spool, so the
-        argument only says that something changed.
-        """
-        if not self.ace.external_spool:
-            return
-        before = self.bypass_filament
-        self._refresh_bypass_spool()
-        self._ext_spool_sync_pending = self._bypass_spool_id
-        if self._bypass_spool_id is not None and self._bypass_spool_info.known:
-            self._sync_ext_spool(self._bypass_spool_info)
-        if self.bypass_filament != before:
-            self._handle_status_update(force=True)
-
-    def _sync_ext_spool(self, bypass: BypassFilament):
-        """Send a picked bypass spool to the printer's external spool setting."""
-        if self._ext_spool_sync_pending != bypass.spool_id:
-            return
-        self._ext_spool_sync_pending = None
-        if self.gkapi is None:
-            return
-        material = ExtSpoolMaterial.parse(bypass.material)
-        if material is None or len(bypass.color) < 6:
-            logging.info(f"[mmu_ace] Spool {bypass.spool_id}: material {bypass.material!r} "
-                         "or its colour has no match on the printer screen; "
-                         "external spool setting left as it is")
-            return
-        info = ExtSpoolInfo(material=material, rgb=tuple(hex_to_rgb(bypass.color[:6])))
-        # The screen may have changed it since the last hub update re-read it.
-        self._read_ext_filament()
-        current = self._ext_filament
-        if current.material == material.value and current.color[:6] == info.hex:
-            return
-        self._ext_spool_outbox = info
-        if not self._ext_spool_sending:
-            self._ext_spool_sending = True
-            self._spawn(self._send_ext_spool())
-
-    async def _send_ext_spool(self):
-        """Background task (see _spawn): nothing waits on it, a failure is only logged.
-
-        One sender at a time, always sending the latest pick, so two quick
-        picks cannot reach gkapi in the wrong order.
-        """
-        try:
-            while self._ext_spool_outbox is not None:
-                info, self._ext_spool_outbox = self._ext_spool_outbox, None
-                gkapi = self.gkapi
-                if gkapi is None:
-                    return
-                try:
-                    await gkapi.set_ext_spool(info)
-                    logging.info(f"[mmu_ace] Printer external spool set to {info.material.value} "
-                                 f"#{info.hex} (screen shows it after a restart)")
-                except Exception as e:
-                    logging.error(f"[mmu_ace] Could not set the printer's external spool: {e}")
-        finally:
-            self._ext_spool_sending = False
-
-    async def _fetch_bypass_spool(self, spool_id: int):
-        try:
-            spool = await self._matcher.get_spool(spool_id)
-        except Exception as e:
-            # Shown from the printer's own setting until Spoolman answers.
-            logging.info(f"[mmu_ace] Bypass spool {spool_id}: details unavailable ({e})")
-            if spool_id == self._bypass_spool_id:
-                self._bypass_spool_failed_at = time.monotonic()
-            return
-        finally:
-            if self._bypass_spool_fetching == spool_id:
-                self._bypass_spool_fetching = None
-        if spool_id != self._bypass_spool_id:
-            return  # Picked something else meanwhile.
-        if spool is None:
-            logging.info(f"[mmu_ace] Bypass spool {spool_id} not found in Spoolman")
-            self._bypass_spool_failed_at = time.monotonic()
-            return
-        info = self._bypass_info_from_spool(spool)
-        if info != self._bypass_spool_info:
-            self._bypass_spool_info = info
-            if self.ace.external_spool:
-                self._handle_status_update(force=True)
-        self._sync_ext_spool(info)
-
-    @classmethod
-    def _bypass_info_from_spool(cls, spool: dict) -> BypassFilament:
-        """A Spoolman spool (its raw JSON) as the bypass filament."""
-        filament = spool.get("filament") or {}
-        naming = cls._read_spoolman_info(spool)
-        vendor: str = naming["vendor"] or ""
-        name: str = naming["name"] or ""
-        material = str(filament.get("material") or "").strip()
-        hexes = str(filament.get("color_hex") or filament.get("multi_color_hexes") or "")
-        hex6 = hexes.split(",")[0].strip().lstrip("#").upper()[:6]
-        if len(hex6) != 6 or any(c not in string.hexdigits for c in hex6):
-            hex6 = ""
-        spool_id = spool.get("id")
-        temperature = filament.get("settings_extruder_temp")
-        return BypassFilament(
-            filament_name=cls._spoolman_filament_name(vendor, name) or material,
-            material=material,
-            vendor=vendor,
-            color=f"{hex6}FF" if len(hex6) == 6 else "",
-            spool_id=spool_id if isinstance(spool_id, int) else -1,
-            temperature=temperature if isinstance(temperature, int) else -1,
-        )
-
-    @property
-    def bypass_filament(self) -> BypassFilament:
-        """What the bypass holds: the Spoolman pick, else the printer's setting."""
-        if self._bypass_spool_id is not None and self._bypass_spool_info.known:
-            return self._bypass_spool_info
-        return self._ext_filament
 
     def _handle_status_update(self, force: bool = False, throttle: bool = False):
         """Send status update notification with debouncing or throttling.
@@ -1212,7 +962,7 @@ class MmuAceController:
                     self._disable_ace("ACE not connected at startup — will re-enable on reconnect")
                     # The same answer says whether the external spool is in use;
                     # later updates only carry changes, so read it now.
-                    if isinstance(result, dict) and self._update_external_spool(result.get("filament_hub")):
+                    if isinstance(result, dict) and self.bypass.update(result.get("filament_hub")):
                         self._handle_status_update(force=True)
                     try:
                         await self.printer.subscribe_objects(
@@ -1288,7 +1038,7 @@ class MmuAceController:
 
         if not self._has_filament_hub_data(result):
             self._disable_ace("filament_hub missing from subscription response")
-            if isinstance(result, dict) and self._update_external_spool(result.get("filament_hub")):
+            if isinstance(result, dict) and self.bypass.update(result.get("filament_hub")):
                 self._handle_status_update(force=True)
             return
 
@@ -1342,7 +1092,7 @@ class MmuAceController:
             if "filament_hubs" not in filament_hub:
                 # Partial update: filament_hubs unchanged. current_filament or the
                 # external-spool fields (ext_spool, filament_present) may have changed.
-                external_changed = self._update_external_spool(filament_hub)
+                external_changed = self.bypass.update(filament_hub)
                 current_filament = filament_hub.get("current_filament")
 
                 if current_filament is not None:
@@ -1365,7 +1115,7 @@ class MmuAceController:
                 # subscription callback handles re-enable automatically.
                 if self.ace.enabled:
                     self._disable_ace("ACE cable disconnected (filament_hubs=null)")
-                if self._update_external_spool(filament_hub):
+                if self.bypass.update(filament_hub):
                     self._handle_status_update(force=True)
                 return
 
@@ -1681,7 +1431,7 @@ class MmuAceController:
             ace.enabled = True
 
         # A connected ACE ends external spool mode, whatever ext_spool last said.
-        if self._update_external_spool(filament_hub):
+        if self.bypass.update(filament_hub):
             self._last_gate_fingerprint = ""  # force the push below
 
         # Restore the previous tool-to-gate map if it still matches the
@@ -1802,7 +1552,7 @@ class MmuAceController:
             filament_name = "Loaded" if loaded else "Unloaded"
             # Happy Hare 4.2 publishes the bypass filament in active_filament,
             # whether or not it is loaded.
-            bypass = self.bypass_filament
+            bypass = self.bypass.filament
             filament_vendor = bypass.vendor
             filament_material = bypass.material
             filament_color = bypass.color
@@ -2760,11 +2510,11 @@ class MmuAcePatcher:
         # external spool setting (what the slicer and the print checks see, and
         # the touchscreen after a restart). On by default; this printer only.
         if host is None and config.getboolean("external_spool_sync", True):
-            self.ace_controller.gkapi = GkapiRpcClient()
+            self.ace_controller.bypass.gkapi = GkapiRpcClient()
         # The bypass follows Spoolman's active spool while the external spool is in use.
         self.server.register_event_handler(
             "spoolman:active_spool_set",
-            lambda data: self.ace_controller.on_active_spool_set((data or {}).get("spool_id")))
+            lambda data: self.ace_controller.bypass.on_active_spool_set((data or {}).get("spool_id")))
 
         # Tracks the single in-flight auto-feed poller (issue #464). patch_print_data
         # runs inside kobra.py's network retry loop, so without tracking, a retried
@@ -2824,6 +2574,7 @@ class MmuAcePatcher:
     def _gcode_handlers(self) -> Dict[str, FlexCallback]:
         """Commands handled here instead of being forwarded to GoKlipper."""
         return {
+            **self.bypass_commands.gcode_handlers(),
             "MMU_GATE_MAP": self._on_gcode_mmu_gate_map,
             "MMU_SET_SPOOL": self._on_gcode_mmu_set_spool,
             "MMU_TTG_MAP": self._on_gcode_mmu_ttg_map,
@@ -2835,8 +2586,6 @@ class MmuAcePatcher:
             "MMU_UNLOAD": self._on_gcode_mmu_unload,
             "MMU_EJECT": self._on_gcode_mmu_eject,
             "MMU_CHANGE_TOOL": self._on_gcode_mmu_change_tool,
-            "MMU_PRELOAD": self._on_gcode_mmu_preload,
-            "MMU_UNLOCK": self._on_gcode_mmu_unlock,
             "MMU_HOME": self._on_gcode_mmu_home,
             "MMU_CHECK_GATE": self._on_gcode_mmu_check_gate,
             "MMU_CHECK_GATES": self._on_gcode_mmu_check_gates,
@@ -2989,29 +2738,16 @@ class MmuAcePatcher:
         except Exception as e:
             logging.error(f"Failed to send gcode response: {e}")
 
-    async def _refuse_on_external_spool(self, command: str,
-                                        hint: str = "Load and unload it at the extruder.") -> bool:
-        """In external spool mode there is no ACE to drive: answer instead of
-        heating the nozzle or sending ACE commands to GoKlipper. Returns True
-        when the command was answered and must stop here."""
-        if not getattr(self.ace, "external_spool", False):
-            return False
-        message = f"{command}: no ACE connected, the external spool is in use. {hint}"
-        logging.info(message)
-        await self._send_gcode_response(message)
-        return True
+    @property
+    def bypass_commands(self) -> MmuBypassCommands:
+        """External spool answers (mmu_bypass.py). Built on each use, so a
+        patcher made without __init__ has it too."""
+        return MmuBypassCommands(get_ace=lambda: self.ace,
+                                 respond=lambda message: self._send_gcode_response(message))
 
-    async def _on_gcode_mmu_preload(self, args: dict[str, str | None], delegate):
-        """Not an ACE command; registered only to answer in external spool mode."""
-        if await self._refuse_on_external_spool("MMU_PRELOAD"):
-            return None
-        return await delegate()
-
-    async def _on_gcode_mmu_unlock(self, args: dict[str, str | None], delegate):
-        """Not an ACE command; registered only to answer in external spool mode."""
-        if await self._refuse_on_external_spool("MMU_UNLOCK"):
-            return None
-        return await delegate()
+    async def _refuse_on_external_spool(self, command: str, hint: str = EXTRUDER_HINT) -> bool:
+        """True when the external spool is in use and the command was answered."""
+        return await self.bypass_commands.refuse(command, hint)
 
     async def _ensure_extruder_temp(self, gate: int, min_temp: int = 170) -> bool:
         """Ensure extruder is heated to proper temperature for filament operations.
