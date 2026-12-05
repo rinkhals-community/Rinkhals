@@ -78,7 +78,7 @@ class FilamentInfo:
         rgb = data.get("color")
         color = ""
         if (isinstance(rgb, list) and len(rgb) >= 3
-                and all(isinstance(c, int) and 0 <= c <= 255 for c in rgb[:3])):
+                and all(type(c) is int and 0 <= c <= 255 for c in rgb[:3])):
             color = _rgb_to_hex(rgb)
         return cls(filament_name=material, material=material, color=color)
 
@@ -354,7 +354,10 @@ class MmuBypass:
         # The screen may have changed it since the last hub update re-read it.
         self._read_ext_filament()
         current = self._ext_filament
-        if current.material == material.value and current.color[:6] == info.hex:
+        # Skipped only when nothing is queued or in flight: an earlier pick
+        # still to land would otherwise end up as the printer's setting.
+        if (not self._sending and current.material == material.value
+                and current.color[:6] == info.hex):
             return
         self._outbox = info
         if not self._sending:
@@ -419,7 +422,9 @@ class MmuBypassCommands:
         when the command was answered and must stop here."""
         if not getattr(self._get_ace(), "external_spool", False):
             return False
-        message = f"{command}: no ACE connected, the external spool is in use. {hint}"
+        message = f"{command}: no ACE connected, the external spool is in use."
+        if hint:
+            message = f"{message} {hint}"
         logging.info(message)
         await self._respond(message)
         return True

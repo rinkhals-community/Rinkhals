@@ -3992,8 +3992,17 @@ class MmuAcePackagingTests(unittest.TestCase):
         source = MODULE_PATH.read_text(encoding="utf-8-sig")
         script = (app_dir / "moonraker.sh").read_text()
 
-        siblings = re.findall(r"^from \.(\w+) import", source, re.MULTILINE)
+        def sibling_imports(text):
+            return re.findall(r"^from \.(\w+) import", text, re.MULTILINE)
+
+        siblings = sibling_imports(source)
         self.assertTrue(siblings, "expected mmu_ace.py to import sibling modules")
+        # Followed down: a sibling's own sibling imports must be copied too.
+        for name in siblings:
+            path = app_dir / f"{name}.py"
+            if path.is_file():
+                siblings += [n for n in sibling_imports(path.read_text(encoding="utf-8-sig"))
+                             if n not in siblings]
 
         for name in siblings:
             with self.subTest(module=name):
@@ -4002,7 +4011,7 @@ class MmuAcePackagingTests(unittest.TestCase):
                     f"{name}.py is imported but does not exist")
                 self.assertIn(
                     f"components/{name}.py", script,
-                    f"{name}.py is imported by mmu_ace.py but moonraker.sh "
+                    f"{name}.py is imported (by mmu_ace.py or a sibling) but moonraker.sh "
                     f"never copies it into Moonraker's components directory")
 
 

@@ -365,6 +365,28 @@ class MmuAceExternalSpoolCommandTests(unittest.IsolatedAsyncioTestCase):
                 self._assert_answered_without_touching_anything()
                 self.assertEqual(self.patcher.ace.gate, MODULE.TOOL_GATE_UNKNOWN)
 
+    async def test_only_load_and_edit_answers_carry_a_hint(self):
+        p = self.patcher
+        cases = [
+            (p._on_gcode_mmu_load, {}, BYPASS.EXTRUDER_HINT),
+            (p._on_gcode_mmu_set_spool, {"GATE": "0", "SPOOLID": "5"}, BYPASS.GATE_EDIT_HINT),
+            (p._on_gcode_dryer_start, {"DURATION": "60"}, None),
+            (p._on_gcode_mmu_check_gates, {}, None),
+            (p._on_gcode_mmu_recover, {}, None),
+            (p._on_gcode_mmu_select, {"GATE": "2"}, None),
+        ]
+        for handler, args, hint in cases:
+            with self.subTest(handler=handler.__name__):
+                self.responses.clear()
+
+                await handler(args, self._forbidden_delegate)
+
+                [response] = self.responses
+                if hint is None:
+                    self.assertTrue(response.endswith("the external spool is in use."), response)
+                else:
+                    self.assertTrue(response.endswith(hint), response)
+
     async def test_gate_map_reset_is_still_allowed(self):
         cleared = []
         self.patcher.ace_controller.clear_all_manual_spool_ids = lambda: cleared.append(True)
@@ -445,6 +467,7 @@ class MmuAceBypassFilamentTests(ExternalSpoolControllerCase):
             "not json": "{not json",
             "not an object": "[1, 2]",
             "colour out of range": json.dumps({"type": "", "color": [300, 0, 0]}),
+            "colour not numbers": json.dumps({"type": "", "color": [True, False, False]}),
         }
         for label, content in cases.items():
             with self.subTest(label):
@@ -721,6 +744,38 @@ class MmuAceExternalSpoolSyncTests(ExternalSpoolControllerCase):
         await asyncio.wait_for(sender, 1)
 
         self.assertEqual([p["type"] for p in sent], ["PETG", "ABS"])
+
+    async def test_a_pick_back_to_the_screen_value_still_lands_last(self):
+        # Screen says TPU sky blue. Two picks go out while the first send is
+        # still in flight; the third matches what the screen still says, but
+        # must not be skipped, or the queued second pick would land last.
+        await self._update(ext_spool=1, filament_present=1)
+        self.spools[23] = _spool(23, material="PETG", color_hex="ff0000")
+        self.spools[24] = _spool(24, material="ABS", color_hex="00ff00")
+        self.spools[25] = _spool(25, material="TPU", color_hex="87ceeb")
+
+        release = asyncio.Event()
+        sent = self.gkapi.sent
+
+        async def slow_first(info):
+            if not sent:
+                await release.wait()
+            sent.append(info.to_params())
+        self.gkapi.set_ext_spool = slow_first
+
+        self.spoolman.spool_id = 23
+        self.controller.bypass.on_active_spool_set(23)
+        await self.spawned.pop(0)            # fetch 23 -> starts the sender
+        sender = asyncio.ensure_future(self.spawned.pop(0))
+        await asyncio.sleep(0)
+        for spool_id in (24, 25):
+            self.spoolman.spool_id = spool_id
+            self.controller.bypass.on_active_spool_set(spool_id)
+            await asyncio.wait_for(self._run_spawned(), 1)
+        release.set()
+        await asyncio.wait_for(sender, 1)
+
+        self.assertEqual([p["type"] for p in sent], ["PETG", "TPU"])
 
     async def test_sync_off_sends_nothing(self):
         self.controller.bypass.gkapi = None

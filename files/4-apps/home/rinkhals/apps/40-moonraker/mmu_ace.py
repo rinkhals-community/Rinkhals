@@ -2647,7 +2647,7 @@ class MmuAcePatcher:
                 # Already the only choice; nothing to change.
                 await self._send_gcode_response("MMU_SELECT: external spool (bypass) is selected")
                 return None
-            await self._refuse_on_external_spool("MMU_SELECT")
+            await self._refuse_on_external_spool("MMU_SELECT", hint="")
             return None
 
         if bypass == 1:
@@ -3167,7 +3167,7 @@ class MmuAcePatcher:
 
     async def _on_gcode_mmu_check_gate(self, args: dict[str, str | None], delegate):
         """Check a specific gate for filament - ACE detects via RFID automatically"""
-        if await self._refuse_on_external_spool("MMU_CHECK_GATE"):
+        if await self._refuse_on_external_spool("MMU_CHECK_GATE", hint=""):
             return None
         gate = self._get_gcode_arg_int("GATE", args, -1)
 
@@ -3192,7 +3192,7 @@ class MmuAcePatcher:
 
     async def _on_gcode_mmu_check_gates(self, args: dict[str, str | None], delegate):
         """Check all gates for filament - ACE detects via RFID automatically"""
-        if await self._refuse_on_external_spool("MMU_CHECK_GATES"):
+        if await self._refuse_on_external_spool("MMU_CHECK_GATES", hint=""):
             return None
 
         # Trigger status update to refresh RFID data
@@ -3241,7 +3241,7 @@ class MmuAcePatcher:
 
     async def _on_gcode_mmu_recover(self, args: dict[str, str | None], delegate):
         """Recover MMU state by refreshing ACE status and RFID data."""
-        if await self._refuse_on_external_spool("MMU_RECOVER"):
+        if await self._refuse_on_external_spool("MMU_RECOVER", hint=""):
             return None
 
         if args:
@@ -3650,7 +3650,7 @@ class MmuAcePatcher:
         TEMP is optional and defaults to 45°C (suitable for PLA).
         Use 55°C for PETG, 65°C for ABS.
         """
-        if await self._refuse_on_external_spool("MMU_DRYER_START"):
+        if await self._refuse_on_external_spool("MMU_DRYER_START", hint=""):
             return None
         unit = self._get_gcode_arg_int("UNIT", args, default=0)
         duration = self._get_gcode_arg_int("DURATION", args)  # minutes
@@ -3675,7 +3675,7 @@ class MmuAcePatcher:
 
     async def _on_gcode_dryer_stop(self, args: dict[str, str | None], delegate):
         """Stop dryer: MMU_DRYER_STOP UNIT=0"""
-        if await self._refuse_on_external_spool("MMU_DRYER_STOP"):
+        if await self._refuse_on_external_spool("MMU_DRYER_STOP", hint=""):
             return None
         unit = self._get_gcode_arg_int("UNIT", args, default=0)
 
@@ -3690,7 +3690,7 @@ class MmuAcePatcher:
 
     async def _on_gcode_dryer_fan_speed(self, args: dict[str, str | None], delegate):
         """Adjust fan: MMU_DRYER_FAN_SPEED UNIT=0 SPEED=4000"""
-        if await self._refuse_on_external_spool("MMU_DRYER_FAN_SPEED"):
+        if await self._refuse_on_external_spool("MMU_DRYER_FAN_SPEED", hint=""):
             return None
         unit = self._get_gcode_arg_int("UNIT", args, default=0)
         speed = self._get_gcode_arg_int("SPEED", args)
