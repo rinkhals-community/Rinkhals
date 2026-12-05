@@ -39,7 +39,7 @@ from typing import (
 
 # Import at runtime for actual use
 from ..common import WebRequest, APITransport, RequestType
-from .mmu_bypass import EXTRUDER_HINT, GATE_EDIT_HINT, NO_FILAMENT, FilamentInfo, MmuBypass, MmuBypassCommands
+from .mmu_bypass import EXTRUDER_HINT, GATE_EDIT_HINT, NO_FILAMENT, FilamentInfo, MmuBypass, MmuBypassCommands, SpoolSource
 from .mmu_ace_spool_store import MmuAceSpoolStore
 from .mmu_ace_sku import SkuFormat, parse_sku_id_formats
 from .mmu_ace_spool_matcher import MmuAceSpoolMatcher, SpoolmanUnavailable
@@ -692,11 +692,11 @@ class MmuAceController:
         # replace these after construction.
         self.bypass = MmuBypass(
             get_ace=lambda: self.ace,
-            get_spoolman=lambda: self.server.lookup_component("spoolman", None),
-            spool_in_ace=lambda spool_id: self._spool_in_ace(spool_id),
-            get_spool=lambda spool_id: self._matcher.get_spool(spool_id),
-            read_spoolman_info=self._read_spoolman_info,
-            filament_name=self._spoolman_filament_name,
+            spools=SpoolSource(
+                active_spool_id=lambda: getattr(self.server.lookup_component("spoolman", None), "spool_id", None),
+                in_ace=lambda spool_id: self._spool_in_ace(spool_id),
+                fetch=lambda spool_id: self._fetch_filament(spool_id),
+            ),
             spawn=lambda coro: self._spawn(coro),
             push_status=lambda: self._handle_status_update(force=True),
             reset_status_cache=lambda: self._on_ace_disabled and self._on_ace_disabled(),
@@ -767,6 +767,14 @@ class MmuAceController:
             return True
         return any(entry.get("spool_id") == spool_id
                    for entry in self._spool_store.entries.values())
+
+    async def _fetch_filament(self, spool_id: int) -> Optional[FilamentInfo]:
+        """A Spoolman spool as a FilamentInfo, named the way the ACE gates are;
+        None when Spoolman has no such spool."""
+        spool = await self._matcher.get_spool(spool_id)
+        if spool is None:
+            return None
+        return FilamentInfo.from_spool(spool, self._read_spoolman_info, self._spoolman_filament_name)
 
     def _handle_status_update(self, force: bool = False, throttle: bool = False):
         """Send status update notification with debouncing or throttling.

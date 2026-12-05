@@ -116,6 +116,20 @@ class FilamentInfo:
 NO_FILAMENT = FilamentInfo()
 
 
+@dataclass(frozen=True)
+class SpoolSource:
+    """Spoolman as the bypass sees it; provided by mmu_ace's controller.
+
+    active_spool_id() is Spoolman's active spool (None: none, or no Spoolman).
+    in_ace(spool_id) says whether an ACE gate is assigned that spool.
+    fetch(spool_id) returns the spool as a FilamentInfo, named like an ACE
+    gate; None when Spoolman has no such spool; raises when it cannot answer.
+    """
+    active_spool_id: Callable[[], Optional[int]]
+    in_ace: Callable[[int], bool]
+    fetch: Callable[[int], Awaitable[Optional[FilamentInfo]]]
+
+
 class AceState(Protocol):
     """The parts of mmu_ace's MmuAce the bypass reads and sets."""
     enabled: bool
@@ -131,10 +145,7 @@ class MmuBypass:
     """External spool mode and what the bypass holds.
 
     get_ace returns the current MmuAce (tests and reinit replace it).
-    get_spoolman returns Moonraker's spoolman component, or None.
-    spool_in_ace(spool_id) says whether an ACE gate is assigned that spool.
-    get_spool(spool_id) fetches a spool's raw JSON from Spoolman (None: no such spool).
-    read_spoolman_info / filament_name are mmu_ace's spool naming rules.
+    spools is Spoolman: the active spool, ACE assignments and spool details.
     spawn(coro) runs a background task; push_status() sends a full status update;
     reset_status_cache() makes the next push a full snapshot.
     sync_ext_spool sends Spoolman picks on to the printer's own setting (gkapi).
@@ -143,11 +154,7 @@ class MmuBypass:
     def __init__(
         self,
         get_ace: Callable[[], AceState],
-        get_spoolman: Callable[[], Any],
-        spool_in_ace: Callable[[int], bool],
-        get_spool: Callable[[int], Awaitable[Optional[dict[str, Any]]]],
-        read_spoolman_info: Callable[[dict[str, Any]], dict[str, Any]],
-        filament_name: Callable[[str, str], str],
+        spools: SpoolSource,
         spawn: Callable[[Coroutine[Any, Any, None]], Any],
         push_status: Callable[[], None],
         reset_status_cache: Callable[[], None],
@@ -155,11 +162,7 @@ class MmuBypass:
         sync_ext_spool: bool = False,
     ) -> None:
         self._get_ace = get_ace
-        self._get_spoolman = get_spoolman
-        self._spool_in_ace = spool_in_ace
-        self._get_spool = get_spool
-        self._read_spoolman_info = read_spoolman_info
-        self._filament_name = filament_name
+        self._spools = spools
         self._spawn = spawn
         self._push_status = push_status
         self._reset_status_cache = reset_status_cache
@@ -271,9 +274,8 @@ class MmuBypass:
 
     def _refresh_spool(self, refetch: bool = False) -> None:
         """Follow Spoolman's active spool for the bypass, fetching its details."""
-        spoolman = self._get_spoolman()
-        spool_id = getattr(spoolman, "spool_id", None) if spoolman is not None else None
-        if not isinstance(spool_id, int) or spool_id <= 0 or self._spool_in_ace(spool_id):
+        spool_id = self._spools.active_spool_id()
+        if not isinstance(spool_id, int) or spool_id <= 0 or self._spools.in_ace(spool_id):
             spool_id = None
 
         if spool_id != self._spool_id:
@@ -312,7 +314,7 @@ class MmuBypass:
         """Background task: fetch the bypass spool from Spoolman, show it, and
         send it on to the printer if it was picked (see _sync_ext_spool)."""
         try:
-            spool = await self._get_spool(spool_id)
+            info = await self._spools.fetch(spool_id)
         except Exception as e:
             # Shown from the printer's own setting until Spoolman answers.
             logging.info(f"[mmu_ace] Bypass spool {spool_id}: details unavailable ({e})")
@@ -324,11 +326,10 @@ class MmuBypass:
                 self._spool_fetching = None
         if spool_id != self._spool_id:
             return  # Picked something else meanwhile.
-        if spool is None:
+        if info is None:
             logging.info(f"[mmu_ace] Bypass spool {spool_id} not found in Spoolman")
             self._spool_failed_at = time.monotonic()
             return
-        info = FilamentInfo.from_spool(spool, self._read_spoolman_info, self._filament_name)
         if info != self._spool_info:
             self._spool_info = info
             if self._get_ace().external_spool:
