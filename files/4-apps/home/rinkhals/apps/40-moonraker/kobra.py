@@ -315,7 +315,7 @@ class Kobra:
     async def component_init(self):
         led_gpio = read_led_gpio()
 
-        if self.KOBRA_MODEL_CODE in ('K3', 'K3M', 'K3V2'):
+        if self.KOBRA_MODEL_CODE in ('K3', 'K3M', 'K3V2', 'K3MV2'):
             # Add camera and head lights power devices for K3, K3 Max and K3 V2
             config = self.server.config.read_supplemental_dict({
                 'power camera_light': {

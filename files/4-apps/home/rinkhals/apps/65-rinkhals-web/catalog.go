@@ -119,7 +119,7 @@ func modelToAssetGroup(model string) (string, string) {
 		return "k2p-k3", ""
 	case "K3V2":
 		return "k2p-k3", "no dedicated K3V2 SWU group; using K2P/K3 build"
-	case "K3M":
+	case "K3M", "K3MV2":
 		return "k3m", ""
 	case "KS1":
 		return "ks1", ""
