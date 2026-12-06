@@ -395,14 +395,14 @@ class MmuAce:
     endless_spool_groups: List[int] = []
     action: str = ACTION_IDLE
 
-    @staticmethod
-    def default_units() -> List[MmuAceUnit]:
-        """The single placeholder unit kept while no ACE is connected, so the
-        MMU panel still has a unit to draw (shown as disabled)."""
-        return [MmuAceUnit(0, "ACE 1")]
+    def all_gates(self) -> List[MmuAceGate]:
+        """Every gate across all units, in global gate order (unit 0 gates first)."""
+        return [gate for unit in self.units for gate in unit.gates]
 
     def __init__(self):
-        self.units = MmuAce.default_units()
+        # Empty until GoKlipper reports an ACE: with none connected the web UIs
+        # show only the bypass, not a made-up unit with empty gates.
+        self.units = []
 
         self.tools = []
 
@@ -716,7 +716,7 @@ class MmuAceController:
 
         self.ace.enabled = False
         self._ace_sensors_announced = False
-        self.ace.units = MmuAce.default_units()
+        self.ace.units = []
         self.ace.tools = []
         self.ace.ttg_map = []
         self._invalidate_gate_cache()
@@ -1430,7 +1430,7 @@ class MmuAceController:
         # Every gate is in place now, so claims that ended this rebuild can be seen.
         self._release_unblocked_gates()
 
-        gates = [g for u in self.ace.units for g in u.gates]
+        gates = self.ace.all_gates()
         fingerprint = str([
             (g.index, g.spool_id, g.status, g.material, g.color)
             for g in gates
@@ -1467,7 +1467,7 @@ class MmuAceController:
 
     def get_status(self) -> MmuAceStatus:
 
-        gates = [gate for gates in [unit.gates for unit in self.ace.units] for gate in gates]
+        gates = self.ace.all_gates()
         num_gates = len(gates)
         gate_status = [gate.status for gate in gates]
         gate_filament_name = [gate.filament_name if gate.filament_name else "" for gate in gates]
@@ -1582,8 +1582,8 @@ class MmuAceController:
 
     def get_machine_status(self) -> MmuMachineStatus:
         # One unit per ACE, no placeholders for unused slots: Fluidd and Mainsail
-        # loop to num_units. units is never empty: a disabled or missing ACE
-        # leaves MmuAce.default_units() in place.
+        # loop to num_units. With no ACE connected units is empty and both show
+        # only the bypass.
         return MmuMachineStatus(units=[
             self.get_unit_status(unit, index) for index, unit in enumerate(self.ace.units)
         ])
@@ -3064,8 +3064,11 @@ class MmuAcePatcher:
         self.ace_controller._handle_status_update(force=True)
 
         # Build status message for the specific gate
-        if gate >= 0 and gate < len(self.ace.units[0].gates):
-            gate_obj = self.ace.units[0].gates[gate]
+        gates = self.ace.all_gates()
+        if not gates:
+            message = "MMU_CHECK_GATE: no ACE connected"
+        elif 0 <= gate < len(gates):
+            gate_obj = gates[gate]
             if gate_obj.status == GATE_AVAILABLE or gate_obj.status == GATE_AVAILABLE_FROM_BUFFER:
                 message = f"MMU_CHECK_GATE: Gate #{gate} - AVAILABLE ({gate_obj.filament_name})"
             elif gate_obj.status == GATE_EMPTY:
@@ -3087,7 +3090,7 @@ class MmuAcePatcher:
 
         # Build status summary for all gates
         gates_status = []
-        for i, gate in enumerate(self.ace.units[0].gates):
+        for i, gate in enumerate(self.ace.all_gates()):
             if gate.status == GATE_AVAILABLE or gate.status == GATE_AVAILABLE_FROM_BUFFER:
                 gates_status.append(f"Gate #{i}: AVAILABLE ({gate.filament_name})")
             elif gate.status == GATE_EMPTY:
@@ -3095,7 +3098,10 @@ class MmuAcePatcher:
             else:
                 gates_status.append(f"Gate #{i}: UNKNOWN")
 
-        message = f"MMU_CHECK_GATES: ACE RFID Detection - {' | '.join(gates_status)}"
+        if gates_status:
+            message = f"MMU_CHECK_GATES: ACE RFID Detection - {' | '.join(gates_status)}"
+        else:
+            message = "MMU_CHECK_GATES: no ACE connected"
         logging.info(message)
         await self._send_gcode_response(message)
         return None  # Don't execute original command
@@ -3146,10 +3152,14 @@ class MmuAcePatcher:
         self.ace_controller._handle_status_update(force=True)
 
         # Build recovery status message
-        num_available = sum(1 for gate in self.ace.units[0].gates if gate.status in [GATE_AVAILABLE, GATE_AVAILABLE_FROM_BUFFER])
-        num_empty = sum(1 for gate in self.ace.units[0].gates if gate.status == GATE_EMPTY)
+        gates = self.ace.all_gates()
+        num_available = sum(1 for gate in gates if gate.status in [GATE_AVAILABLE, GATE_AVAILABLE_FROM_BUFFER])
+        num_empty = sum(1 for gate in gates if gate.status == GATE_EMPTY)
 
-        message = f"MMU_RECOVER: ACE status refreshed - {num_available} gates available, {num_empty} gates empty"
+        if gates:
+            message = f"MMU_RECOVER: ACE status refreshed - {num_available} gates available, {num_empty} gates empty"
+        else:
+            message = "MMU_RECOVER: ACE status refreshed - no ACE connected"
         logging.info(message)
         await self._send_gcode_response(message)
         return None  # Don't execute original command
@@ -4027,8 +4037,9 @@ class MmuAcePatcher:
 
     async def _handle_get_spool_id(self):
         """Return active spool ID (currently selected gate's spool_id)"""
-        if self.ace.gate >= 0 and self.ace.gate < len(self.ace.units[0].gates):
-            return {"spool_id": self.ace.units[0].gates[self.ace.gate].spool_id}
+        gates = self.ace.all_gates()
+        if 0 <= self.ace.gate < len(gates):
+            return {"spool_id": gates[self.ace.gate].spool_id}
         return {"spool_id": None}
 
     async def _handle_spoolman_proxy_ws(self, request_method: str, path: str, query: str = "", body=None, use_v2_response: bool = False):

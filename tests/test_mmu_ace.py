@@ -728,7 +728,10 @@ class MmuRecoverTests(unittest.IsolatedAsyncioTestCase):
         patcher.ace_controller = types.SimpleNamespace(
             _handle_status_update=lambda **kwargs: refresh_calls.append(kwargs)
         )
-        patcher.ace = types.SimpleNamespace(units=[types.SimpleNamespace(gates=[gate_ready, gate_empty])])
+        unit = self.module.MmuAceUnit(0, "ACE 1")
+        unit.gates = [gate_ready, gate_empty]
+        patcher.ace = self.module.MmuAce()
+        patcher.ace.units = [unit]
 
         async def send_response(message):
             responses.append(message)
@@ -4887,6 +4890,7 @@ class MmuAceChangeToolTests(unittest.IsolatedAsyncioTestCase):
         m = self.module
         patcher = m.MmuAcePatcher.__new__(m.MmuAcePatcher)
         patcher.ace = m.MmuAce()
+        patcher.ace.units = [m.MmuAceUnit(0, "ACE 1")]
         patcher.ace.ttg_map = list(ttg_map)
         loads, responses = [], []
 
@@ -4954,6 +4958,7 @@ class MmuAceCanCrossloadTests(unittest.TestCase):
         finally:
             self.module.asyncio.create_task = original
         controller.ace = self.module.MmuAce()
+        controller.ace.units = [self.module.MmuAceUnit(0, "ACE 1")]
 
         unit = controller.get_status().mmu_machine.units[0]
 
@@ -5045,13 +5050,14 @@ class MmuMachineUnitsTests(ControllerTestBase):
         self.assertEqual(machine["num_units"], 1)
         self.assertEqual(machine["unit_0"]["name"], "ACE 1")
 
-    def test_a_disabled_ace_reports_the_default_unit_only(self):
-        self._patcher(2)
+    def test_a_disabled_ace_reports_no_units(self):
+        # No placeholder: with no ACE the web UIs show only the bypass.
+        patcher = self._patcher(2)
         self.controller._disable_ace("test")
 
-        units = self.controller.get_machine_status().units
-
-        self.assertEqual([unit.name for unit in units], ["ACE 1"])
+        self.assertEqual(self.controller.get_machine_status().units, [])
+        self.assertEqual(self.controller.get_status().mmu.num_gates, 0)
+        self.assertEqual(patcher.get_status()["mmu_machine"], {"num_units": 0})
 
     def test_two_units_report_exactly_unit_0_and_unit_1(self):
         machine = self._machine(2)
@@ -5395,6 +5401,7 @@ class MmuDryerDurationTests(ControllerTestBase):
         patcher = self.module.MmuAcePatcher.__new__(self.module.MmuAcePatcher)
         patcher.ace_controller = self.controller
         patcher.ace = self.controller.ace
+        patcher.ace.units = [self.module.MmuAceUnit(0, "ACE 1")]
         self.sent = []
 
         class _Printer:
@@ -5677,3 +5684,105 @@ class MmuDryerUnitIdTests(ControllerTestBase):
 
         self.assertEqual(self.sent, [])
         self.assertEqual(sum("UNIT=2" in line for line in logs.output), len(calls))
+
+
+class MmuAceNoUnitTests(unittest.IsolatedAsyncioTestCase):
+    """With no ACE connected MmuAce has no units at all. Gate commands answer
+    instead of indexing a unit that is not there, and gates on a second ACE are
+    found by their global number."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.module = load_mmu_ace_module()
+
+    def _patcher(self, unit_count):
+        m = self.module
+        patcher = m.MmuAcePatcher.__new__(m.MmuAcePatcher)
+        patcher.ace = m.MmuAce()
+        for index in range(unit_count):
+            unit = m.MmuAceUnit(index, f"ACE {index + 1}")
+            unit.gates = [m.MmuAceGate() for _ in range(4)]
+            for local, gate in enumerate(unit.gates):
+                gate.index = index * 4 + local
+                gate.status = m.GATE_EMPTY
+            patcher.ace.units.append(unit)
+        patcher.ace_controller = types.SimpleNamespace(_handle_status_update=lambda **kwargs: None)
+        patcher._refuse_on_external_spool = self._never_refuse
+        responses = []
+
+        async def respond(message):
+            responses.append(message)
+
+        patcher._send_gcode_response = respond
+        return patcher, responses
+
+    async def _never_refuse(self, command):
+        return False
+
+    def test_a_new_mmu_ace_has_no_units(self):
+        ace = self.module.MmuAce()
+
+        self.assertEqual(ace.units, [])
+        self.assertEqual(ace.all_gates(), [])
+
+    async def test_gate_commands_answer_with_no_ace(self):
+        patcher, responses = self._patcher(0)
+        P = self.module.MmuAcePatcher
+
+        await P._on_gcode_mmu_check_gate(patcher, {"GATE": "0"}, None)
+        await P._on_gcode_mmu_check_gates(patcher, {}, None)
+        await P._on_gcode_mmu_recover(patcher, {}, None)
+
+        self.assertEqual(responses, [
+            "MMU_CHECK_GATE: no ACE connected",
+            "MMU_CHECK_GATES: no ACE connected",
+            "MMU_RECOVER: ACE status refreshed - no ACE connected",
+        ])
+
+    async def test_check_gate_finds_a_gate_on_the_second_ace(self):
+        patcher, responses = self._patcher(2)
+        gate = patcher.ace.units[1].gates[1]
+        gate.status = self.module.GATE_AVAILABLE
+        gate.filament_name = "PETG"
+
+        await self.module.MmuAcePatcher._on_gcode_mmu_check_gate(patcher, {"GATE": "5"}, None)
+
+        self.assertEqual(responses, ["MMU_CHECK_GATE: Gate #5 - AVAILABLE (PETG)"])
+
+    async def test_check_gates_and_recover_cover_every_ace(self):
+        patcher, responses = self._patcher(2)
+        patcher.ace.units[1].gates[3].status = self.module.GATE_AVAILABLE
+
+        await self.module.MmuAcePatcher._on_gcode_mmu_check_gates(patcher, {}, None)
+        await self.module.MmuAcePatcher._on_gcode_mmu_recover(patcher, {}, None)
+
+        self.assertIn("Gate #7: AVAILABLE", responses[0])
+        self.assertIn("1 gates available, 7 gates empty", responses[1])
+
+
+class MmuAceActiveSpoolIdTests(unittest.IsolatedAsyncioTestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.module = load_mmu_ace_module()
+
+    def _patcher(self, unit_count, gate):
+        m = self.module
+        patcher = m.MmuAcePatcher.__new__(m.MmuAcePatcher)
+        patcher.ace = m.MmuAce()
+        for index in range(unit_count):
+            unit = m.MmuAceUnit(index, f"ACE {index + 1}")
+            unit.gates = [m.MmuAceGate() for _ in range(4)]
+            patcher.ace.units.append(unit)
+        patcher.ace.gate = gate
+        return patcher
+
+    async def test_no_ace_has_no_active_spool(self):
+        patcher = self._patcher(0, gate=0)
+
+        self.assertEqual(await patcher._handle_get_spool_id(), {"spool_id": None})
+
+    async def test_a_gate_on_the_second_ace_reports_its_spool(self):
+        patcher = self._patcher(2, gate=6)
+        patcher.ace.units[1].gates[2].spool_id = 42
+
+        self.assertEqual(await patcher._handle_get_spool_id(), {"spool_id": 42})
