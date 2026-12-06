@@ -651,9 +651,6 @@ class MmuAceExternalSpoolSyncTests(ExternalSpoolControllerCase):
                 self.assertEqual(self.gkapi.sent, [sent])
 
     async def test_picks_that_are_not_sent(self):
-        def ace_roll(controller):
-            controller._manual_spool_overrides[0] = 23
-
         def ace_connected(controller):
             controller.ace.enabled = True
 
@@ -662,7 +659,6 @@ class MmuAceExternalSpoolSyncTests(ExternalSpoolControllerCase):
             ("material the screen lacks", _spool(23, material="Nylon-X"), None),
             ("same as the screen setting", _spool(23, material="TPU", color_hex="87ceeb"), None),
             ("non-hex colour", _spool(23, material="PETG", color_hex="GGGGGG"), None),
-            ("an ACE roll", _spool(23, material="PETG"), ace_roll),
             ("ACE connected", _spool(23, material="PETG"), ace_connected),
         ]
         for label, spool, prepare in cases:
@@ -676,6 +672,86 @@ class MmuAceExternalSpoolSyncTests(ExternalSpoolControllerCase):
                 await self._pick(23)
 
                 self.assertEqual(self.gkapi.sent, [])
+
+    async def test_an_ace_roll_picked_is_the_bypass_with_a_warning(self):
+        # Picked in Spoolman with no ACE connected: the roll moved to the
+        # external holder. Live and remembered assignments alike; both kept.
+        def live(controller):
+            controller._manual_spool_overrides[0] = 23
+
+        def remembered(controller):
+            controller._spool_store.entries[0] = {"spool_id": 23, "sku": "OS-23"}
+
+        for assign in (live, remembered):
+            with self.subTest(assign.__name__):
+                self._new_controller()
+                assign(self.controller)
+                await self._update(ext_spool=1, filament_present=1)
+                self.spools[23] = _spool(23, material="PETG")
+
+                with self.assertLogs(level="WARNING") as logs:
+                    await self._pick(23)
+                # A later hub update keeps it.
+                await self._update(filament_present=0)
+
+                self.assertIn("Spool 23 is assigned to an ACE gate", "\n".join(logs.output))
+                self.assertEqual(self.gkapi.sent, [{"type": "PETG", "color": [255, 0, 0]}])
+                self.assertEqual(self._active().spool_id, 23)
+                self.assertTrue(self.controller._spool_in_ace(23))
+
+    async def test_an_ace_roll_pick_ends_with_the_mode(self):
+        self.controller._manual_spool_overrides[0] = 23
+        await self._update(ext_spool=1, filament_present=1)
+        self.spools[23] = _spool(23, material="PETG")
+        await self._pick(23)
+
+        # ACE back and off again: the active spool is the ACE roll again.
+        await self._update(ext_spool=0)
+        await self._update(ext_spool=1)
+        await self._run_spawned()
+
+        self.assertEqual(self._active().spool_id, -1)
+
+    async def test_an_ace_roll_pick_ends_when_another_spool_is_picked(self):
+        self.controller._manual_spool_overrides[0] = 23
+        await self._update(ext_spool=1, filament_present=1)
+        self.spools[23] = _spool(23, material="PETG")
+        self.spools[24] = _spool(24, material="ABS")
+        await self._pick(23)
+        await self._pick(24)
+
+        # Set back to the ACE roll without a pick (say, an ACE load elsewhere
+        # in Spoolman): not taken as the bypass.
+        self.spoolman.spool_id = 23
+        await self._update(filament_present=0)
+
+        self.assertEqual(self._active().spool_id, -1)
+
+    async def test_a_sent_setting_is_shown_without_a_hub_update(self):
+        # An idle printer sends no hub update, and gkapi may not have written
+        # the file yet: clearing the pick shows what was sent, not the old file.
+        await self._update(ext_spool=1, filament_present=1)
+        self.spools[23] = _spool(23, material="PETG", color_hex="bc2726")
+        await self._pick(23)
+        self.status_updates.clear()
+
+        await self._pick(None)
+
+        self.assertEqual(self._active().material, "PETG")
+        self.assertEqual(self._active().color, "BC2726FF")
+        self.assertEqual(self._active().spool_id, -1)
+        self.assertEqual(self.status_updates, [{"force": True}])
+
+    async def test_a_failed_send_keeps_the_old_setting(self):
+        self.gkapi.fail = True
+        await self._update(ext_spool=1, filament_present=1)
+        self.spools[23] = _spool(23, material="PETG")
+        with self.assertLogs(level="ERROR"):
+            await self._pick(23)
+
+        await self._pick(None)
+
+        self.assertEqual(self._active().material, "TPU")
 
     async def test_non_hex_colour_leaves_the_bypass_colour_blank(self):
         await self._update(ext_spool=1, filament_present=1)

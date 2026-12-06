@@ -752,8 +752,8 @@ class MmuAceController:
         Loading a gate makes its spool Spoolman's active spool, so with the ACE
         off the active spool is often just the last ACE roll. The remembered
         assignments survive a restart, which an in-memory note would not. A
-        roll moved from the ACE to the external holder needs its gate
-        assignment cleared before it can show as the bypass.
+        roll moved from the ACE to the external holder shows as the bypass
+        once picked in Spoolman with no ACE connected (MmuBypass._refresh_spool).
         """
         if spool_id in self._manual_spool_overrides.values():
             return True

@@ -171,6 +171,9 @@ class MmuBypass:
         # Spoolman active spool wins; without one, the printer's own external
         # spool setting. See filament.
         self._spool_id: Optional[int] = None
+        # An ACE gate's spool picked in Spoolman while in this mode: taken as
+        # the roll having moved to the external holder, so it is the bypass.
+        self._picked_ace_spool: Optional[int] = None
         self._spool_info: FilamentInfo = NO_FILAMENT
         self._ext_filament: FilamentInfo = NO_FILAMENT
         self._ext_filament_mtime: Optional[float] = None
@@ -227,6 +230,10 @@ class MmuBypass:
         self.in_use = active
         self.filament_present = present
 
+        if not active:
+            # The ACE has its gates back; the next mode starts from Spoolman's
+            # active spool again, which is usually just the last ACE roll.
+            self._picked_ace_spool = None
         if mode_changed:
             logging.info(f"[mmu_ace] External spool mode {'on' if active else 'off'}")
             # Same reason as in _disable_ace: the next push must be a full
@@ -267,11 +274,26 @@ class MmuBypass:
 
     # Spoolman active spool
 
-    def _refresh_spool(self, refetch: bool = False) -> None:
-        """Follow Spoolman's active spool for the bypass, fetching its details."""
+    def _refresh_spool(self, refetch: bool = False, picked: bool = False) -> None:
+        """Follow Spoolman's active spool for the bypass, fetching its details.
+
+        An ACE gate's spool is left out (loading a gate makes it the active
+        spool, so with the ACE off it is usually the last ACE roll) unless it
+        was picked while in this mode (picked=True, see on_active_spool_set).
+        """
         spool_id = self._spools.active_spool_id()
-        if not isinstance(spool_id, int) or spool_id <= 0 or self._spools.in_ace(spool_id):
+        if not isinstance(spool_id, int) or spool_id <= 0:
             spool_id = None
+        elif self._spools.in_ace(spool_id):
+            if picked and spool_id != self._picked_ace_spool:
+                logging.warning(f"[mmu_ace] Spool {spool_id} is assigned to an ACE gate but was "
+                                "picked in Spoolman with no ACE connected: using it as the "
+                                "external spool (the gate assignment is kept)")
+                self._picked_ace_spool = spool_id
+            if spool_id != self._picked_ace_spool:
+                spool_id = None
+        if spool_id != self._picked_ace_spool:
+            self._picked_ace_spool = None
 
         if spool_id != self._spool_id:
             self._spool_id = spool_id
@@ -298,7 +320,7 @@ class MmuBypass:
         if not self.in_use:
             return
         before = self.filament
-        self._refresh_spool()
+        self._refresh_spool(picked=True)
         self._sync_pending = self._spool_id
         if self._spool_id is not None and self._spool_info.known:
             self._sync_ext_spool(self._spool_info)
@@ -376,6 +398,13 @@ class MmuBypass:
                     await gkapi.set_ext_spool(info)
                     logging.info(f"[mmu_ace] Printer external spool set to {info.material.value} "
                                  f"#{info.hex} (screen shows it after a restart)")
+                    # Now the printer's setting. gkapi may write the file
+                    # later or not at all, and an idle printer sends no hub
+                    # update to re-read it, so it is kept from here.
+                    before = self.filament
+                    self._ext_filament = FilamentInfo.from_ext_filament(info.to_params())
+                    if self.in_use and self.filament != before:
+                        self._push_status()
                 except Exception as e:
                     logging.error(f"[mmu_ace] Could not set the printer's external spool: {e}")
         finally:
