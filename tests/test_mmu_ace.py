@@ -4795,3 +4795,89 @@ class MmuAceEndlessSpoolCommandTests(unittest.IsolatedAsyncioTestCase):
         await self._endless(patcher, {})
         self.assertEqual(patcher.ace.endless_spool_groups, [0, 1, 0, 1])
         self.assertTrue(any("GROUPS" in r for r in responses))
+
+
+class MmuAceChangeToolTests(unittest.IsolatedAsyncioTestCase):
+    """Fluidd 1.38's gate menu sends MMU_CHANGE_TOOL GATE=n ("Change tool").
+    gklib registers no MMU_* commands, so without a handler it is an unknown
+    command. It is MMU_LOAD of that gate, which unloads the loaded one first."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.module = load_mmu_ace_module()
+
+    def _patcher(self, ttg_map=(0, 1, 2, 3)):
+        m = self.module
+        patcher = m.MmuAcePatcher.__new__(m.MmuAcePatcher)
+        patcher.ace = m.MmuAce()
+        patcher.ace.ttg_map = list(ttg_map)
+        loads, responses = [], []
+
+        async def load(args, delegate):
+            loads.append(dict(args))
+
+        async def respond(message):
+            responses.append(message)
+
+        patcher._on_gcode_mmu_load = load
+        patcher._send_gcode_response = respond
+        return patcher, loads, responses
+
+    async def test_gate_loads_that_gate(self):
+        patcher, loads, _ = self._patcher()
+
+        await self.module.MmuAcePatcher._on_gcode_mmu_change_tool(patcher, {"GATE": "2"}, None)
+
+        self.assertEqual(loads, [{"GATE": "2"}])
+
+    async def test_tool_goes_through_the_tool_map(self):
+        patcher, loads, _ = self._patcher(ttg_map=(3, 2, 1, 0))
+
+        await self.module.MmuAcePatcher._on_gcode_mmu_change_tool(patcher, {"TOOL": "1"}, None)
+
+        self.assertEqual(loads, [{"GATE": "2"}])
+
+    async def test_a_gate_that_does_not_exist_is_refused(self):
+        patcher, loads, responses = self._patcher()
+
+        await self.module.MmuAcePatcher._on_gcode_mmu_change_tool(patcher, {"GATE": "7"}, None)
+
+        self.assertEqual(loads, [])
+        self.assertTrue(any("MMU_CHANGE_TOOL" in r for r in responses))
+
+    async def test_neither_gate_nor_tool_is_refused(self):
+        patcher, loads, responses = self._patcher()
+
+        await self.module.MmuAcePatcher._on_gcode_mmu_change_tool(patcher, {}, None)
+
+        self.assertEqual(loads, [])
+        self.assertTrue(any("GATE" in r and "TOOL" in r for r in responses))
+
+    def test_is_registered(self):
+        patcher = self.module.MmuAcePatcher.__new__(self.module.MmuAcePatcher)
+
+        self.assertEqual(patcher._gcode_handlers()["MMU_CHANGE_TOOL"],
+                         patcher._on_gcode_mmu_change_tool)
+
+
+class MmuAceCanCrossloadTests(unittest.TestCase):
+    """Fluidd 1.38 greys out Eject on a non-selected gate and Preload on the
+    selected one unless the unit reports can_crossload. The ACE unwinds any slot."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.module = load_mmu_ace_module()
+
+    def test_units_report_can_crossload(self):
+        server = DummyServer()
+        original = self.module.asyncio.create_task
+        self.module.asyncio.create_task = lambda coro: DummyTask(coro)
+        try:
+            controller = self.module.MmuAceController(server, host=None)
+        finally:
+            self.module.asyncio.create_task = original
+        controller.ace = self.module.MmuAce()
+
+        unit = controller.get_status().mmu_machine.unit_0
+
+        self.assertTrue(unit.can_crossload)
