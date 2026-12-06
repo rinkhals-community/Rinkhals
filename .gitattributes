@@ -1,4 +1,6 @@
-# Python and shell scripts run on the printer: keep them LF for everyone,
-# whatever core.autocrlf is set to. A CRLF shell script fails there.
+# Keep these LF for everyone, whatever core.autocrlf is set to. Python and
+# shell scripts run on the printer, where a CRLF shell script fails; docs
+# stay LF so an edit does not turn into a whole-file diff.
 *.py text eol=lf
 *.sh text eol=lf
+*.md text eol=lf
