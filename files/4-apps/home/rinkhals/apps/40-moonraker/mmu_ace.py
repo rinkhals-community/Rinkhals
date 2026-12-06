@@ -176,10 +176,28 @@ class MmuStatus:
     grip: str
 
 @dataclass
+class MmuMachineStatus:
+    """One MmuUnitStatus per ACE, in unit order."""
+    units: List[MmuUnitStatus]
+
+    def to_json(self) -> Dict[str, Any]:
+        """Happy Hare's flat mmu_machine object: num_units plus unit_0..unit_{n-1}.
+        Fluidd and Mainsail loop to num_units and read each unit_<n> key, so the
+        count and the units share one object only here, on the way out."""
+        payload: Dict[str, Any] = {"num_units": len(self.units)}
+        for index, unit in enumerate(self.units):
+            payload[f"unit_{index}"] = asdict(unit)
+        return payload
+
+@dataclass
 class MmuAceStatus:
     mmu: MmuStatus
-    # num_units plus unit_0 .. unit_<n-1> (MmuUnitStatus); see get_machine_status.
-    mmu_machine: dict
+    mmu_machine: MmuMachineStatus
+
+    def to_json(self) -> Dict[str, Any]:
+        """The mmu and mmu_machine objects as Moonraker sends them to the web UIs.
+        Use this, not asdict(): asdict would send mmu_machine as {"units": [...]}."""
+        return {"mmu": asdict(self.mmu), "mmu_machine": self.mmu_machine.to_json()}
 
 # Happy Hare's settings macro. Mainsail's Tool Mapping dialog reads
 # automap_strategy from it with no fallback, so without it the dialog throws
@@ -784,7 +802,7 @@ class MmuAceController:
         """Send full status update"""
         try:
             status = self.get_status()
-            self.server.send_event("mmu_ace:status_update", asdict(status))
+            self.server.send_event("mmu_ace:status_update", status.to_json())
             self._last_status_update = time.time()
         except Exception as e:
             logging.error(f"Error sending status update: {e}")
@@ -878,7 +896,7 @@ class MmuAceController:
         try:
             # Send complete status for Fluidd compatibility, but immediately
             status = self.get_status()
-            self.server.send_event("mmu_ace:status_update", asdict(status))
+            self.server.send_event("mmu_ace:status_update", status.to_json())
             self._last_fast_update = time.time()
             logging.info(f"Fast update sent: gate={self.ace.gate}, tool={self.ace.tool}")
         except Exception as e:
@@ -1562,18 +1580,15 @@ class MmuAceController:
             mmu_machine = self.get_machine_status()
         )
 
-    def get_machine_status(self):
-        # Happy Hare's mmu_machine shape: num_units plus unit_0..unit_{n-1}, one
-        # per ACE. Fluidd and Mainsail loop to num_units and check each key, so
-        # no placeholder units are needed. units is never empty: a disabled or
-        # missing ACE leaves MmuAce.default_units() in place.
-        units = self.ace.units
-        machine = {"num_units": len(units)}
-        for index, unit in enumerate(units):
-            machine[f"unit_{index}"] = self.get_unit_status(unit, index)
-        return machine
+    def get_machine_status(self) -> MmuMachineStatus:
+        # One unit per ACE, no placeholders for unused slots: Fluidd and Mainsail
+        # loop to num_units. units is never empty: a disabled or missing ACE
+        # leaves MmuAce.default_units() in place.
+        return MmuMachineStatus(units=[
+            self.get_unit_status(unit, index) for index, unit in enumerate(self.ace.units)
+        ])
 
-    def get_unit_status(self, unit: MmuAceUnit, index: int):
+    def get_unit_status(self, unit: MmuAceUnit, index: int) -> MmuUnitStatus:
         status = MmuUnitStatus(
             name = unit.name,
             vendor = "Anycubic",
@@ -3556,7 +3571,7 @@ class MmuAcePatcher:
         # self.selector.reinit()
 
     def get_status(self) -> dict:
-        return asdict(self.ace_controller.get_status())
+        return self.ace_controller.get_status().to_json()
 
     def _reset_mmu_status_cache(self):
         """Clear the subscription diff cache (see patch_status()).

@@ -450,9 +450,8 @@ class MmuAceControllerSyncTests(unittest.TestCase):
 
         self.controller._set_ace_status(hub)
 
-        machine = self.controller.get_machine_status()
-        self.assertEqual(machine["num_units"], 4)
-        units = [machine[f"unit_{i}"] for i in range(4)]
+        units = self.controller.get_machine_status().units
+        self.assertEqual(len(units), 4)
         self.assertEqual([u.name for u in units], ["ACE 1", "ACE 2", "ACE 3", "ACE 4"])
         self.assertEqual([u.num_gates for u in units], [4, 4, 4, 4])
         self.assertEqual([u.first_gate for u in units], [0, 4, 8, 12])
@@ -460,10 +459,9 @@ class MmuAceControllerSyncTests(unittest.TestCase):
     def test_machine_status_describes_only_connected_units(self):
         self.controller._set_ace_status(self._build_filament_hub(""))
 
-        machine = self.controller.get_machine_status()
-        self.assertEqual(machine["num_units"], 1)
-        self.assertEqual(machine["unit_0"].num_gates, 4)
-        self.assertNotIn("unit_1", machine)
+        units = self.controller.get_machine_status().units
+        self.assertEqual(len(units), 1)
+        self.assertEqual(units[0].num_gates, 4)
 
     def test_refresh_clears_loaded_gate_when_hardware_reports_empty(self):
         self.controller.ace.loaded_gate = 1
@@ -4957,7 +4955,7 @@ class MmuAceCanCrossloadTests(unittest.TestCase):
             self.module.asyncio.create_task = original
         controller.ace = self.module.MmuAce()
 
-        unit = controller.get_status().mmu_machine["unit_0"]
+        unit = controller.get_status().mmu_machine.units[0]
 
         self.assertTrue(unit.can_crossload)
 
@@ -5011,8 +5009,8 @@ class MmuAceMultiUnitSensorTests(unittest.TestCase):
 
 
 class MmuMachineUnitsTests(ControllerTestBase):
-    """Seam: MmuAceController.get_machine_status() -> the mmu_machine dict
-    clients read (as serialised by asdict in MmuAcePatcher.get_status)."""
+    """Seam: MmuAceController.get_machine_status() -> the flat mmu_machine
+    object clients read (as serialised by MmuAcePatcher.get_status)."""
 
     def _patcher(self, unit_count):
         self.controller.ace.units = [
@@ -5024,11 +5022,8 @@ class MmuMachineUnitsTests(ControllerTestBase):
         return patcher
 
     def _machine(self, unit_count):
-        import dataclasses
-        self._patcher(unit_count)
-        status = self.module.MmuAceStatus(
-            mmu=None, mmu_machine=self.controller.get_machine_status())
-        return dataclasses.asdict(status)["mmu_machine"]
+        # Through the patcher, so this is what Moonraker actually sends.
+        return self._patcher(unit_count).get_status()["mmu_machine"]
 
     def test_four_units_are_all_reported(self):
         machine = self._machine(4)
@@ -5054,10 +5049,9 @@ class MmuMachineUnitsTests(ControllerTestBase):
         self._patcher(2)
         self.controller._disable_ace("test")
 
-        machine = self.controller.get_machine_status()
+        units = self.controller.get_machine_status().units
 
-        self.assertEqual(set(machine), {"num_units", "unit_0"})
-        self.assertEqual(machine["unit_0"].name, "ACE 1")
+        self.assertEqual([unit.name for unit in units], ["ACE 1"])
 
     def test_two_units_report_exactly_unit_0_and_unit_1(self):
         machine = self._machine(2)
@@ -5073,7 +5067,7 @@ class MmuMachineUnitsTests(ControllerTestBase):
         }
         self.controller.ace.units[2].temp = 41
 
-        unit = self.controller.get_machine_status()["unit_2"]
+        unit = self.controller.get_machine_status().units[2]
 
         self.assertEqual(unit.dryer_status, "drying")
         self.assertEqual(unit.dryer_target_temp, 50)
