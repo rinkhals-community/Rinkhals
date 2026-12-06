@@ -1,0 +1,4 @@
+# Python and shell scripts run on the printer: keep them LF for everyone,
+# whatever core.autocrlf is set to. A CRLF shell script fails there.
+*.py text eol=lf
+*.sh text eol=lf
