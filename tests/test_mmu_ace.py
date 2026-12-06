@@ -451,21 +451,19 @@ class MmuAceControllerSyncTests(unittest.TestCase):
         self.controller._set_ace_status(hub)
 
         machine = self.controller.get_machine_status()
-        self.assertEqual(machine.num_units, 4)
-        units = [machine.unit_0, machine.unit_1, machine.unit_2, machine.unit_3]
+        self.assertEqual(machine["num_units"], 4)
+        units = [machine[f"unit_{i}"] for i in range(4)]
         self.assertEqual([u.name for u in units], ["ACE 1", "ACE 2", "ACE 3", "ACE 4"])
         self.assertEqual([u.num_gates for u in units], [4, 4, 4, 4])
         self.assertEqual([u.first_gate for u in units], [0, 4, 8, 12])
 
-    def test_machine_status_fills_missing_units_with_dummies(self):
+    def test_machine_status_describes_only_connected_units(self):
         self.controller._set_ace_status(self._build_filament_hub(""))
 
         machine = self.controller.get_machine_status()
-        self.assertEqual(machine.num_units, 1)
-        self.assertEqual(machine.unit_0.num_gates, 4)
-        for unit in (machine.unit_1, machine.unit_2, machine.unit_3):
-            self.assertEqual(unit.name, "")
-            self.assertEqual(unit.num_gates, 0)
+        self.assertEqual(machine["num_units"], 1)
+        self.assertEqual(machine["unit_0"].num_gates, 4)
+        self.assertNotIn("unit_1", machine)
 
     def test_refresh_clears_loaded_gate_when_hardware_reports_empty(self):
         self.controller.ace.loaded_gate = 1
@@ -4959,7 +4957,7 @@ class MmuAceCanCrossloadTests(unittest.TestCase):
             self.module.asyncio.create_task = original
         controller.ace = self.module.MmuAce()
 
-        unit = controller.get_status().mmu_machine.unit_0
+        unit = controller.get_status().mmu_machine["unit_0"]
 
         self.assertTrue(unit.can_crossload)
 
