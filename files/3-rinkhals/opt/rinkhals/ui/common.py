@@ -41,6 +41,24 @@ def system(command):
 
     logging.info(f'System "{command}"')
     return result
+def find_touch_device():
+    # The touchscreen isn't always event0: on some Kobra S1 Max the FocalTech driver registers
+    # input0 first, finds no FocalTech chip and goes away, and the Hynitron touch controller those
+    # printers have shows up as input1 (#291). Use the first input device that reports absolute
+    # positions, which is the touchscreen (the webcam's input device only has keys)
+    try:
+        with open('/proc/bus/input/devices') as f:
+            blocks = f.read().split('\n\n')
+        for block in blocks:
+            if '\nB: ABS=' not in '\n' + block:
+                continue
+            match = re.search(r'Handlers=.*?\b(event\d+)\b', block)
+            if match:
+                return '/dev/input/' + match.group(1)
+    except Exception as e:
+        logging.warning(f'Failed to look up the touchscreen input device: {e}')
+    return '/dev/input/event0'
+
 def shell(command):
     command = command.replace('\\', '\\\\')
     os.environ['LD_LIBRARY_PATH'] = LD_LIBRARY_PATH
@@ -720,7 +738,9 @@ class BaseApp:
 
             #display.set_color_format(lv.COLOR_FORMAT.RAW)
 
-            touch = lv.evdev_create(lv.INDEV_TYPE.POINTER, '/dev/input/event0')
+            touch_device = find_touch_device()
+            logging.info(f'Touchscreen input device: {touch_device}')
+            touch = lv.evdev_create(lv.INDEV_TYPE.POINTER, touch_device)
             touch.set_display(display)
             
             lv.evdev_grab_device(touch)
