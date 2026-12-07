@@ -1394,16 +1394,16 @@ class BaseApp:
             self.screen_ota.label_rinkhals_latest_value.set_text('-')
             lv.unlock()
 
-            rinkhals_current = Rinkhals.get_current_version()
-
-            lv.lock()
-            if rinkhals_current:
-                self.screen_ota.label_rinkhals_current_value.set_text(rinkhals_current.version)
-            else:
-                self.screen_ota.label_rinkhals_current_value.set_text('Not found')
-            lv.unlock()
-
             try:
+                rinkhals_current = Rinkhals.get_current_version()
+
+                lv.lock()
+                if rinkhals_current:
+                    self.screen_ota.label_rinkhals_current_value.set_text(rinkhals_current.version)
+                else:
+                    self.screen_ota.label_rinkhals_current_value.set_text('Not found')
+                lv.unlock()
+
                 if force or not self.cache_rinkhals_latest:
                     self.cache_rinkhals_latest = Rinkhals.get_latest_version()
 
@@ -1424,16 +1424,16 @@ class BaseApp:
             self.screen_ota.label_firmware_latest_value.set_text('-')
             lv.unlock()
 
-            firmware_current_version = Firmware.get_current_version()
-
-            lv.lock()
-            if firmware_current_version:
-                self.screen_ota.label_firmware_current_value.set_text(firmware_current_version)
-            else:
-                self.screen_ota.label_firmware_current_value.set_text('Unknown')
-            lv.unlock()
-
             try:
+                firmware_current_version = Firmware.get_current_version()
+
+                lv.lock()
+                if firmware_current_version:
+                    self.screen_ota.label_firmware_current_value.set_text(firmware_current_version)
+                else:
+                    self.screen_ota.label_firmware_current_value.set_text('Unknown')
+                lv.unlock()
+
                 if force or not self.cache_firmware_latest:
                     self.cache_firmware_latest = Firmware.get_latest_version()
 
@@ -1492,86 +1492,100 @@ class BaseApp:
             # was fetching has already cleared the panel, so without this both
             # would append their rows and every version would show twice
             lv.lock()
-            if refresh_id != self.ota_rinkhals_refresh_id:
-                lv.unlock()
-                return
-            self.screen_ota_rinkhals.panel_versions.clean()
+            try:
+                if refresh_id != self.ota_rinkhals_refresh_id:
+                    return
+                self.screen_ota_rinkhals.panel_versions.clean()
 
-            for v in rinkhals_versions:
-                panel_version = lvr.panel(self.screen_ota_rinkhals.panel_versions)
-                panel_version.set_size(lv.pct(100), lv.dpx(70))
-                panel_version.set_style_border_side(lv.BORDER_SIDE.BOTTOM, lv.STATE.DEFAULT)
-                panel_version.add_event_cb(lambda e, v=v: self.show_ota_rinkhals_modal(v), lv.EVENT_CODE.CLICKED, None)
-                panel_version.set_state(lv.STATE.DISABLED, False)
+                for v in rinkhals_versions:
+                    panel_version = lvr.panel(self.screen_ota_rinkhals.panel_versions)
+                    panel_version.set_size(lv.pct(100), lv.dpx(70))
+                    panel_version.set_style_border_side(lv.BORDER_SIDE.BOTTOM, lv.STATE.DEFAULT)
+                    panel_version.add_event_cb(lambda e, v=v: self.show_ota_rinkhals_modal(v), lv.EVENT_CODE.CLICKED, None)
+                    panel_version.set_state(lv.STATE.DISABLED, False)
 
-                label_version = lvr.label(panel_version)
-                label_version.set_align(lv.ALIGN.LEFT_MID)
-                label_version.set_text(v.version)
+                    label_version = lvr.label(panel_version)
+                    label_version.set_align(lv.ALIGN.LEFT_MID)
+                    label_version.set_text(v.version)
 
-                if rinkhals_current and v.version == rinkhals_current.version:
-                    if v.version != 'dev':
+                    if rinkhals_current and v.version == rinkhals_current.version:
+                        if v.version != 'dev':
+                            test_done = True
+                            latest_done = True
+
+                        tag_version = lvr.tag(panel_version)
+                        tag_version.set_align(lv.ALIGN.RIGHT_MID)
+                        tag_version.remove_flag(lv.OBJ_FLAG.CLICKABLE)
+                        tag_version.set_color(lvr.COLOR_PRIMARY)
+                        tag_version.set_icon('')
+                        tag_version.set_text('Current')
+                    elif any([ i for i in rinkhals_installed if v.version == i.version ]):
+                        if not v.test:
+                            latest_done = True
+
+                        tag_version = lvr.tag(panel_version)
+                        tag_version.set_align(lv.ALIGN.RIGHT_MID)
+                        tag_version.remove_flag(lv.OBJ_FLAG.CLICKABLE)
+                        tag_version.set_color(lvr.COLOR_PRIMARY)
+                        tag_version.set_icon('')
+                        tag_version.set_text('Installed')
+                    elif v.test and not test_done:
                         test_done = True
+
+                        tag_version = lvr.tag(panel_version)
+                        tag_version.set_align(lv.ALIGN.RIGHT_MID)
+                        tag_version.remove_flag(lv.OBJ_FLAG.CLICKABLE)
+                        tag_version.set_color(lv.color_make(200, 130, 0))
+                        tag_version.set_icon('')
+                        tag_version.set_text('Test')
+                    elif not v.test and not latest_done:
                         latest_done = True
 
-                    tag_version = lvr.tag(panel_version)
-                    tag_version.set_align(lv.ALIGN.RIGHT_MID)
-                    tag_version.remove_flag(lv.OBJ_FLAG.CLICKABLE)
-                    tag_version.set_color(lvr.COLOR_PRIMARY)
-                    tag_version.set_icon('')
-                    tag_version.set_text('Current')
-                elif any([ i for i in rinkhals_installed if v.version == i.version ]):
-                    if not v.test:
-                        latest_done = True
+                        tag_version = lvr.tag(panel_version)
+                        tag_version.set_align(lv.ALIGN.RIGHT_MID)
+                        tag_version.remove_flag(lv.OBJ_FLAG.CLICKABLE)
+                        tag_version.set_color(lv.color_make(0, 180, 0))
+                        tag_version.set_icon('')
+                        tag_version.set_text('Latest')
 
-                    tag_version = lvr.tag(panel_version)
-                    tag_version.set_align(lv.ALIGN.RIGHT_MID)
-                    tag_version.remove_flag(lv.OBJ_FLAG.CLICKABLE)
-                    tag_version.set_color(lvr.COLOR_PRIMARY)
-                    tag_version.set_icon('')
-                    tag_version.set_text('Installed')
-                elif v.test and not test_done:
-                    test_done = True
-
-                    tag_version = lvr.tag(panel_version)
-                    tag_version.set_align(lv.ALIGN.RIGHT_MID)
-                    tag_version.remove_flag(lv.OBJ_FLAG.CLICKABLE)
-                    tag_version.set_color(lv.color_make(200, 130, 0))
-                    tag_version.set_icon('')
-                    tag_version.set_text('Test')
-                elif not v.test and not latest_done:
-                    latest_done = True
-
-                    tag_version = lvr.tag(panel_version)
-                    tag_version.set_align(lv.ALIGN.RIGHT_MID)
-                    tag_version.remove_flag(lv.OBJ_FLAG.CLICKABLE)
-                    tag_version.set_color(lv.color_make(0, 180, 0))
-                    tag_version.set_icon('')
-                    tag_version.set_text('Latest')
-
-            lv.unlock()
+            finally:
+                lv.unlock()
         def refresh_available(force):
             # The refresh icon is busy while any refresh runs (BusyIcon). The id
             # only decides whose result lands: an older refresh drops its own.
             # A load that hangs past the timeout is made stale, so its result
             # is dropped if it ever returns, and the icon is freed
-            self.ota_rinkhals_refresh_id += 1
-            refresh_id = self.ota_rinkhals_refresh_id
+            with lvr.lock():
+                self.ota_rinkhals_refresh_id += 1
+                refresh_id = self.ota_rinkhals_refresh_id
 
-            if self.screen_ota_rinkhals.busy_refresh.run(lambda: load_available(refresh_id, force), self.OTA_REFRESH_TIMEOUT):
-                return
+            failed = []
+            def load():
+                try:
+                    load_available(refresh_id, force)
+                except Exception as e:
+                    logging.exception(f'Rinkhals version list refresh failed: {e}')
+                    failed.append(e)
+
+            if self.screen_ota_rinkhals.busy_refresh.run(load, self.OTA_REFRESH_TIMEOUT):
+                if not failed:
+                    return
+                message = 'Failed to load, tap refresh to try again'
+            else:
+                logging.warning(f'Rinkhals version list refresh timed out after {self.OTA_REFRESH_TIMEOUT}s')
+                message = 'Timed out, tap refresh to try again'
 
             with lvr.lock():
                 if refresh_id != self.ota_rinkhals_refresh_id:
                     return  # A newer refresh fills the list
-                logging.warning(f'Rinkhals version list refresh timed out after {self.OTA_REFRESH_TIMEOUT}s')
-                self.ota_rinkhals_refresh_id += 1
+                self.ota_rinkhals_refresh_id += 1  # Drop the result if a hung load ever returns
                 self.screen_ota_rinkhals.panel_versions.clean()
-                label_timeout = lvr.label(self.screen_ota_rinkhals.panel_versions)
-                label_timeout.set_width(lv.pct(100))
-                label_timeout.set_style_pad_top(lvr.get_global_margin(), lv.STATE.DEFAULT)
-                label_timeout.set_style_text_align(lv.TEXT_ALIGN.CENTER, lv.STATE.DEFAULT)
-                label_timeout.set_style_text_color(lvr.COLOR_DISABLED, lv.STATE.DEFAULT)
-                label_timeout.set_text('Timed out, tap refresh to try again')
+                label_message = lvr.label(self.screen_ota_rinkhals.panel_versions)
+                label_message.set_width(lv.pct(100))
+                label_message.set_style_pad_top(lvr.get_global_margin(), lv.STATE.DEFAULT)
+                label_message.set_style_text_align(lv.TEXT_ALIGN.CENTER, lv.STATE.DEFAULT)
+                label_message.set_style_text_color(lvr.COLOR_DISABLED, lv.STATE.DEFAULT)
+                label_message.set_text(message)
         def checkbox_include_test_cb(e):
             include_test_versions = self.screen_ota_rinkhals.checkbox_include_test.get_checked()
             self.screen_ota_rinkhals.checkbox_include_test.set_checked(not include_test_versions)
@@ -1628,75 +1642,89 @@ class BaseApp:
 
             # Clear and fill under one lock, see show_ota_rinkhals
             lv.lock()
-            if refresh_id != self.ota_firmware_refresh_id:
+            try:
+                if refresh_id != self.ota_firmware_refresh_id:
+                    return
+                self.screen_ota_firmware.panel_versions.clean()
+
+                for v in firmware_versions:
+                    panel_version = lvr.panel(self.screen_ota_firmware.panel_versions)
+                    panel_version.set_size(lv.pct(100), lv.dpx(70))
+                    panel_version.set_style_border_side(lv.BORDER_SIDE.BOTTOM, lv.STATE.DEFAULT)
+
+                    if v.url:
+                        panel_version.set_state(lv.STATE.DISABLED, False)
+                        panel_version.add_event_cb(lambda e, v=v: self.show_ota_firmware_modal(v), lv.EVENT_CODE.CLICKED, None)
+
+                    label_version = lvr.label(panel_version)
+                    label_version.set_align(lv.ALIGN.TOP_LEFT if v.date else lv.ALIGN.LEFT_MID)
+                    label_version.set_text(v.version)
+
+                    if v.date:
+                        label_date = lvr.subtitle(panel_version)
+                        label_date.set_align(lv.ALIGN.BOTTOM_LEFT)
+                        label_date.set_style_text_color(lvr.COLOR_DISABLED, lv.STATE.DEFAULT)
+                        from datetime import datetime
+                        label_date.set_text(f'Date: {datetime.fromtimestamp(v.date).strftime("%Y-%m-%d")}')
+
+                    if firmware_current and v.version == firmware_current:
+                        latest_done = True
+
+                        tag_version = lvr.tag(panel_version)
+                        tag_version.set_align(lv.ALIGN.RIGHT_MID)
+                        tag_version.remove_flag(lv.OBJ_FLAG.CLICKABLE)
+                        tag_version.set_color(lvr.COLOR_PRIMARY)
+                        tag_version.set_icon('')
+                        tag_version.set_text('Current')
+                    elif not latest_done:
+                        latest_done = True
+
+                        tag_version = lvr.tag(panel_version)
+                        tag_version.set_align(lv.ALIGN.RIGHT_MID)
+                        tag_version.remove_flag(lv.OBJ_FLAG.CLICKABLE)
+                        tag_version.set_color(lv.color_make(0, 180, 0))
+                        tag_version.set_icon('')
+                        tag_version.set_text('Latest')
+
+            finally:
                 lv.unlock()
-                return
-            self.screen_ota_firmware.panel_versions.clean()
-
-            for v in firmware_versions:
-                panel_version = lvr.panel(self.screen_ota_firmware.panel_versions)
-                panel_version.set_size(lv.pct(100), lv.dpx(70))
-                panel_version.set_style_border_side(lv.BORDER_SIDE.BOTTOM, lv.STATE.DEFAULT)
-
-                if v.url:
-                    panel_version.set_state(lv.STATE.DISABLED, False)
-                    panel_version.add_event_cb(lambda e, v=v: self.show_ota_firmware_modal(v), lv.EVENT_CODE.CLICKED, None)
-
-                label_version = lvr.label(panel_version)
-                label_version.set_align(lv.ALIGN.TOP_LEFT if v.date else lv.ALIGN.LEFT_MID)
-                label_version.set_text(v.version)
-
-                if v.date:
-                    label_date = lvr.subtitle(panel_version)
-                    label_date.set_align(lv.ALIGN.BOTTOM_LEFT)
-                    label_date.set_style_text_color(lvr.COLOR_DISABLED, lv.STATE.DEFAULT)
-                    from datetime import datetime
-                    label_date.set_text(f'Date: {datetime.fromtimestamp(v.date).strftime("%Y-%m-%d")}')
-
-                if firmware_current and v.version == firmware_current:
-                    latest_done = True
-
-                    tag_version = lvr.tag(panel_version)
-                    tag_version.set_align(lv.ALIGN.RIGHT_MID)
-                    tag_version.remove_flag(lv.OBJ_FLAG.CLICKABLE)
-                    tag_version.set_color(lvr.COLOR_PRIMARY)
-                    tag_version.set_icon('')
-                    tag_version.set_text('Current')
-                elif not latest_done:
-                    latest_done = True
-
-                    tag_version = lvr.tag(panel_version)
-                    tag_version.set_align(lv.ALIGN.RIGHT_MID)
-                    tag_version.remove_flag(lv.OBJ_FLAG.CLICKABLE)
-                    tag_version.set_color(lv.color_make(0, 180, 0))
-                    tag_version.set_icon('')
-                    tag_version.set_text('Latest')
-
-            lv.unlock()
 
         def refresh_available(force):
             # The refresh icon is busy while any refresh runs (BusyIcon). The id
             # only decides whose result lands: an older refresh drops its own.
             # A load that hangs past the timeout is made stale, so its result
             # is dropped if it ever returns, and the icon is freed
-            self.ota_firmware_refresh_id += 1
-            refresh_id = self.ota_firmware_refresh_id
+            with lvr.lock():
+                self.ota_firmware_refresh_id += 1
+                refresh_id = self.ota_firmware_refresh_id
 
-            if self.screen_ota_firmware.busy_refresh.run(lambda: load_available(refresh_id, force), self.OTA_REFRESH_TIMEOUT):
-                return
+            failed = []
+            def load():
+                try:
+                    load_available(refresh_id, force)
+                except Exception as e:
+                    logging.exception(f'Firmware version list refresh failed: {e}')
+                    failed.append(e)
+
+            if self.screen_ota_firmware.busy_refresh.run(load, self.OTA_REFRESH_TIMEOUT):
+                if not failed:
+                    return
+                message = 'Failed to load, tap refresh to try again'
+            else:
+                logging.warning(f'Firmware version list refresh timed out after {self.OTA_REFRESH_TIMEOUT}s')
+                message = 'Timed out, tap refresh to try again'
 
             with lvr.lock():
                 if refresh_id != self.ota_firmware_refresh_id:
                     return  # A newer refresh fills the list
-                logging.warning(f'Firmware version list refresh timed out after {self.OTA_REFRESH_TIMEOUT}s')
-                self.ota_firmware_refresh_id += 1
+                self.ota_firmware_refresh_id += 1  # Drop the result if a hung load ever returns
                 self.screen_ota_firmware.panel_versions.clean()
-                label_timeout = lvr.label(self.screen_ota_firmware.panel_versions)
-                label_timeout.set_width(lv.pct(100))
-                label_timeout.set_style_pad_top(lvr.get_global_margin(), lv.STATE.DEFAULT)
-                label_timeout.set_style_text_align(lv.TEXT_ALIGN.CENTER, lv.STATE.DEFAULT)
-                label_timeout.set_style_text_color(lvr.COLOR_DISABLED, lv.STATE.DEFAULT)
-                label_timeout.set_text('Timed out, tap refresh to try again')
+                label_message = lvr.label(self.screen_ota_firmware.panel_versions)
+                label_message.set_width(lv.pct(100))
+                label_message.set_style_pad_top(lvr.get_global_margin(), lv.STATE.DEFAULT)
+                label_message.set_style_text_align(lv.TEXT_ALIGN.CENTER, lv.STATE.DEFAULT)
+                label_message.set_style_text_color(lvr.COLOR_DISABLED, lv.STATE.DEFAULT)
+                label_message.set_text(message)
 
         self.screen_ota_firmware.icon_refresh.clear_event_cb()
         self.screen_ota_firmware.icon_refresh.add_event_cb(lambda e: run_async(lambda: refresh_available(True)), lv.EVENT_CODE.CLICKED, None)

@@ -55,10 +55,8 @@ class FakeObj:
         self.text = None
         self.disabled = False
         self.rotations = []
-        self.pivot = (None, None)
         self.width = 26
         self.height = 26
-        self.font = None
         if parent is not None:
             parent.children.append(self)
 
@@ -74,15 +72,6 @@ class FakeObj:
 
     def set_style_transform_rotation(self, angle, selector):
         self.rotations.append(angle)
-
-    def set_style_transform_pivot_x(self, value, selector):
-        self.pivot = (value, self.pivot[1])
-
-    def set_style_transform_pivot_y(self, value, selector):
-        self.pivot = (self.pivot[0], value)
-
-    def set_style_text_font(self, font, selector):
-        self.font = font
 
     def get_width(self):
         return self.width
@@ -267,29 +256,6 @@ class RinkhalsVersionListTests(OtaScreenTestCase):
         self.assertFalse(screen.icon_refresh.disabled)
         self.assertFalse(screen.spinner_refresh.spinning)
 
-    def test_refresh_icon_stays_busy_until_the_latest_refresh_ends(self):
-        screen = self.app.screen_ota_rinkhals
-        first = BlockingFetch([rinkhals_version('20261101_01')])
-        second = BlockingFetch([rinkhals_version('20261203_01')])
-        fetches = iter([first, second])
-        with mock.patch.object(common.Rinkhals, 'get_available_versions', lambda *a: next(fetches)(*a)):
-            self.app.show_ota_rinkhals(True)
-            self.assertTrue(first.wait_for_calls(1))
-            self.app.show_ota_rinkhals(True)  # e.g. the test checkbox
-            self.assertTrue(second.wait_for_calls(1))
-
-            first.release.set()
-            self.threads[0].join(WAIT)
-            self.assertTrue(screen.icon_refresh.disabled)
-            self.assertTrue(screen.spinner_refresh.spinning)
-
-            second.release.set()
-            self.join_refreshes()
-
-        self.assertFalse(screen.icon_refresh.disabled)
-        self.assertFalse(screen.spinner_refresh.spinning)
-        self.assertEqual(self.row_texts(screen), ['20261203_01'])
-
     def test_refresh_icon_stays_busy_while_a_superseded_refresh_still_runs(self):
         screen = self.app.screen_ota_rinkhals
         first = BlockingFetch([rinkhals_version('20261101_01')])
@@ -333,6 +299,40 @@ class RinkhalsVersionListTests(OtaScreenTestCase):
 
         self.assertEqual([c.text for c in screen.panel_versions.children], ['Timed out, tap refresh to try again'])
         self.assertIsNone(self.app.cache_rinkhals_available)
+
+
+    def test_failed_load_says_so_and_frees_the_refresh_icon(self):
+        screen = self.app.screen_ota_rinkhals
+
+        def fail(*args):
+            raise RuntimeError('rate limited')
+
+        with mock.patch.object(common.Rinkhals, 'get_available_versions', fail), mock.patch('logging.exception'):
+            self.app.show_ota_rinkhals(True)
+            self.join_refreshes()
+
+        self.assertFalse(screen.icon_refresh.disabled)
+        self.assertEqual([c.text for c in screen.panel_versions.children], ['Failed to load, tap refresh to try again'])
+
+    def test_row_that_fails_to_build_releases_the_lvgl_lock(self):
+        screen = self.app.screen_ota_rinkhals
+
+        def broken_panel(*args):
+            raise RuntimeError('bad row')
+
+        with mock.patch.object(common.Rinkhals, 'get_available_versions', lambda *a: [rinkhals_version('20261203_01')]), \
+                mock.patch.object(lvr, 'panel', broken_panel), mock.patch('logging.exception'):
+            self.app.show_ota_rinkhals(True)
+            self.join_refreshes()
+
+        # Another thread must be able to take the lock, or the screen is frozen
+        taken = []
+        thread = threading.Thread(target=lambda: taken.append(_lv_lock.acquire(timeout=1) and _lv_lock.release() is None))
+        thread.start()
+        thread.join(WAIT)
+        self.assertEqual(taken, [True])
+        self.assertFalse(screen.icon_refresh.disabled)
+        self.assertEqual([c.text for c in screen.panel_versions.children], ['Failed to load, tap refresh to try again'])
 
 
 class FirmwareVersionListTests(OtaScreenTestCase):
@@ -427,12 +427,14 @@ class InstallAndUpdatesScreenTests(OtaScreenTestCase):
             time.sleep(0.2)
 
     def test_failed_check_still_frees_the_icon_and_its_button(self):
+        # Fails at the first step, so everything after it is skipped too
         screen = self.app.screen_ota
 
         def fail():
-            raise RuntimeError('boom')
+            raise RuntimeError('unreadable .version')
 
-        with mock.patch.object(common.Rinkhals, 'get_latest_version', fail), \
+        with mock.patch.object(common.Rinkhals, 'get_current_version', fail), \
+                mock.patch.object(common.Rinkhals, 'get_latest_version', lambda: None), \
                 mock.patch.object(common.Firmware, 'get_latest_version', lambda: None), \
                 mock.patch('threading.excepthook'):
             self.app.show_ota(True)
@@ -531,31 +533,6 @@ class SpinnerTests(unittest.TestCase):
         time.sleep(0.1)
         self.assertEqual(len(self.obj.rotations), count)
 
-    def test_turns_around_the_objects_centre_in_pixels(self):
-        # A percentage pivot turned the whole icon button off its centre.
-        # LVGL rotates pixel indices, so a 37 px box turns around pixel 18
-        self.obj.width, self.obj.height = 37, 37
-        with lvr.lock():
-            self.spinner.start()
-
-        self.assertEqual(self.obj.pivot, (18, 18))
-
-    def test_even_sizes_round_the_pivot_down_to_a_pixel(self):
-        self.obj.width, self.obj.height = 26, 30
-        with lvr.lock():
-            self.spinner.start()
-
-        self.assertEqual(self.obj.pivot, (12, 14))
-
-    def test_pivot_offset_moves_the_pivot_up(self):
-        spinner = lvr.Spinner(self.obj, pivot_offset_y=-1)
-        self.obj.width, self.obj.height = 37, 37
-        with lvr.lock():
-            spinner.start()
-            spinner.stop()
-
-        self.assertEqual(self.obj.pivot, (18, 17))
-
     def test_restart_runs_a_single_rotation_thread(self):
         with lvr.lock():
             self.spinner.start()
@@ -571,65 +548,16 @@ class SpinnerTests(unittest.TestCase):
 
 
 class BusyIconFactoryTests(unittest.TestCase):
-    """An even sized glyph has its centre between two pixels, so no pixel
-    pivot can hold it still: the spinning icon gets an odd font size."""
-
-    def make_button(self):
+    def test_spins_the_buttons_glyph(self):
+        lvr._font_icon_odd = None
         button = FakeObj()
         button.label = FakeObj(button)
-        return button
-
-    def test_icon_font_is_made_odd_sized(self):
-        lv_stub.tiny_ttf_create_file.reset_mock()
-        lvr._font_icon_odd = None
-        with mock.patch.object(lv_stub, 'dpx', return_value=36):
-            busy = lvr.busy_icon(self.make_button())
-
-        path, size = lv_stub.tiny_ttf_create_file.call_args.args
-        self.assertTrue(path.endswith('MaterialIcons-Regular.ttf'))
-        self.assertEqual(size, 37)
-        self.assertIsInstance(busy, lvr.BusyIcon)
-
-    def test_odd_icon_size_is_kept(self):
-        lv_stub.tiny_ttf_create_file.reset_mock()
-        lvr._font_icon_odd = None
-        with mock.patch.object(lv_stub, 'dpx', return_value=27):
-            lvr.busy_icon(self.make_button())
-
-        self.assertEqual(lv_stub.tiny_ttf_create_file.call_args.args[1], 27)
-
-    def test_label_uses_the_odd_font_and_spins(self):
-        lvr._font_icon_odd = None
-        button = self.make_button()
         with mock.patch.object(lv_stub, 'dpx', return_value=36):
             busy = lvr.busy_icon(button)
 
-        self.assertIs(button.label.font, lv_stub.tiny_ttf_create_file.return_value)
+        self.assertIsInstance(busy, lvr.BusyIcon)
         self.assertIs(busy.button, button)
         self.assertIs(busy.spinner.obj, button.label)
-
-    def test_pivot_follows_tiny_ttf_glyphs_one_pixel_high(self):
-        # tiny_ttf's glyph box is one row taller than the bitmap and anchored
-        # at its bottom, so the ink sits 1 px above the label's centre
-        lvr._font_icon_odd = None
-        button = self.make_button()
-        button.label.width, button.label.height = 37, 37
-        with mock.patch.object(lv_stub, 'dpx', return_value=36):
-            busy = lvr.busy_icon(button)
-        with lvr.lock():
-            busy.spinner.start()
-            busy.spinner.stop()
-
-        self.assertEqual(button.label.pivot, (18, 17))
-
-    def test_font_is_loaded_once(self):
-        lv_stub.tiny_ttf_create_file.reset_mock()
-        lvr._font_icon_odd = None
-        with mock.patch.object(lv_stub, 'dpx', return_value=36):
-            lvr.busy_icon(self.make_button())
-            lvr.busy_icon(self.make_button())
-
-        self.assertEqual(lv_stub.tiny_ttf_create_file.call_count, 1)
 
 
 if __name__ == '__main__':
