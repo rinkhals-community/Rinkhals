@@ -3005,11 +3005,15 @@ class MmuAcePatcher:
             return None
 
         # Only the loaded gate has filament in the hotend that needs melting.
-        # Fluidd 1.38 offers Eject on every gate.
+        # Fluidd 1.38 offers Eject on every gate. Until the hub has reported
+        # what is loaded (filament.pos still unknown, e.g. just after a restart)
+        # any gate may be in the hotend, so heat then too.
         is_loaded = gate == self.ace.loaded_gate
+        hub_unknown = (self.ace.loaded_gate == TOOL_GATE_UNKNOWN
+                       and self.ace.filament.pos == FILAMENT_POS_UNKNOWN)
 
         # Ensure extruder is heated to minimum temperature for retraction
-        if is_loaded and not await self._ensure_extruder_temp(gate):
+        if (is_loaded or hub_unknown) and not await self._ensure_extruder_temp(gate):
             message = "MMU_EJECT: Extruder temperature check failed - aborting"
             logging.error(message)
             await self._send_gcode_response(message)

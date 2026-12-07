@@ -1768,6 +1768,23 @@ class MmuEjectUnloadGateTests(AsyncControllerTestBase):
 
         self.assertEqual(self.events, ["UNWIND_FILAMENT ID=0 INDEX=2 LENGTH=30 SPEED=20"])
 
+    async def test_ejecting_before_the_hub_reports_heats_but_keeps_state(self):
+        # Just after a restart the hub has not said what is loaded: any gate may
+        # be in the hotend, so heat as before, but do not reset a state we never had.
+        ace = self.controller.ace
+        ace.gate = 2
+        ace.loaded_gate = self.module.TOOL_GATE_UNKNOWN
+        ace.filament.pos = self.module.FILAMENT_POS_UNKNOWN
+
+        await self._eject(2)
+
+        self.assertEqual(self.events, [
+            ("heat", 2),
+            "UNWIND_FILAMENT ID=0 INDEX=2 LENGTH=30 SPEED=20",
+        ])
+        self.assertEqual(ace.gate, 2)
+        self.assertEqual(ace.filament.pos, self.module.FILAMENT_POS_UNKNOWN)
+
     async def test_unload_without_gate_unloads_the_loaded_gate(self):
         self._load(1)
 
