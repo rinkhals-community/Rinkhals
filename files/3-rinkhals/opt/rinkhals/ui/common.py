@@ -1294,6 +1294,7 @@ class BaseApp:
 
         self.modal_ota_firmware = lvr.modal(self.root_modal, tag='modal_ota_firmware')
         if self.modal_ota_firmware:
+            self.modal_ota_firmware.set_width(lv.dpx(320))
             self.modal_ota_firmware.set_flex_flow(lv.FLEX_FLOW.COLUMN)
             self.modal_ota_firmware.set_flex_align(lv.FLEX_ALIGN.CENTER, lv.FLEX_ALIGN.CENTER, lv.FLEX_ALIGN.CENTER)
 
@@ -1343,21 +1344,24 @@ class BaseApp:
             panel_actions.set_width(lv.pct(100))
             panel_actions.set_flex_flow(lv.FLEX_FLOW.ROW)
             panel_actions.set_flex_align(lv.FLEX_ALIGN.CENTER, lv.FLEX_ALIGN.CENTER, lv.FLEX_ALIGN.CENTER)
-            panel_actions.set_style_pad_column(lv.dpx(10), lv.STATE.DEFAULT)
+            panel_actions.set_style_pad_column(lv.dpx(8), lv.STATE.DEFAULT)
             panel_actions.set_style_pad_all(0, lv.STATE.DEFAULT)
             panel_actions.set_style_pad_top(lvr.get_global_margin(), lv.STATE.DEFAULT)
 
+            # Three buttons at a fixed 30% each left ~47px for text on the
+            # 272px wide screens, so 'Download', 'Cancel' and 'To USB' wrapped.
+            # Size each button to its text with a slimmer side padding instead.
             self.modal_ota_firmware.button_cancel = lvr.button(panel_actions)
-            self.modal_ota_firmware.button_cancel.set_width(lv.pct(30))
+            self.modal_ota_firmware.button_cancel.set_style_pad_hor(lv.dpx(6), lv.STATE.DEFAULT)
             self.modal_ota_firmware.button_cancel.set_text('Cancel')
             self.modal_ota_firmware.button_cancel.add_event_cb(lambda e: self.hide_modal(), lv.EVENT_CODE.CLICKED, None)
-            
+
             self.modal_ota_firmware.button_usb = lvr.button(panel_actions)
-            self.modal_ota_firmware.button_usb.set_width(lv.pct(30))
+            self.modal_ota_firmware.button_usb.set_style_pad_hor(lv.dpx(6), lv.STATE.DEFAULT)
             self.modal_ota_firmware.button_usb.set_text('To USB')
 
             self.modal_ota_firmware.button_action = lvr.button(panel_actions)
-            self.modal_ota_firmware.button_action.set_width(lv.pct(30))
+            self.modal_ota_firmware.button_action.set_style_pad_hor(lv.dpx(6), lv.STATE.DEFAULT)
             self.modal_ota_firmware.button_action.set_text('Download')
 
     def show_ota(self, force=False):
