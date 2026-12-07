@@ -716,6 +716,11 @@ class BaseApp:
     cache_firmware_latest = None
     cache_firmware_available = None
 
+    # Bumped on every version list refresh, so a slower overlapping refresh
+    # can tell it is stale and leave the list to the newer one
+    ota_rinkhals_refresh_id = 0
+    ota_firmware_refresh_id = 0
+
     def __init__(self):
         lv.init()
 
@@ -1424,18 +1429,28 @@ class BaseApp:
         run_async(lambda: refresh_firmware(force))
     def show_ota_rinkhals(self, force=False):
         def refresh_available(force):
-            lv.lock()
-            self.screen_ota_rinkhals.panel_versions.clean()
-            lv.unlock()
+            self.ota_rinkhals_refresh_id += 1
+            refresh_id = self.ota_rinkhals_refresh_id
+
+            # Empty the list while loading, unless a newer refresh has started
+            # (and maybe already filled it)
+            with lvr.lock():
+                if refresh_id != self.ota_rinkhals_refresh_id:
+                    return
+                self.screen_ota_rinkhals.panel_versions.clean()
 
             rinkhals_current = Rinkhals.get_current_version()
             rinkhals_installed = Rinkhals.get_installed_versions()
 
             if force or not self.cache_rinkhals_available:
                 include_test_versions = self.screen_ota_rinkhals.checkbox_include_test.get_checked()
-                self.cache_rinkhals_available = Rinkhals.get_available_versions(include_test_versions)
+                available = Rinkhals.get_available_versions(include_test_versions)
+                if refresh_id != self.ota_rinkhals_refresh_id:
+                    return
+                self.cache_rinkhals_available = available
 
-            rinkhals_versions = self.cache_rinkhals_available
+            # Copy, so overlapping refreshes don't insert into the shared cache
+            rinkhals_versions = list(self.cache_rinkhals_available or [])
             if rinkhals_current:
                 rinkhals_versions_current = ([ v for v in rinkhals_versions if v.version == rinkhals_current.version ] or [None])[0]
                 if not rinkhals_versions_current:
@@ -1448,9 +1463,16 @@ class BaseApp:
             test_done = False
             latest_done = False
 
-            for v in rinkhals_versions:
-                lv.lock()
+            # Clear and fill under one lock: a refresh started while this one
+            # was fetching has already cleared the panel, so without this both
+            # would append their rows and every version would show twice
+            lv.lock()
+            if refresh_id != self.ota_rinkhals_refresh_id:
+                lv.unlock()
+                return
+            self.screen_ota_rinkhals.panel_versions.clean()
 
+            for v in rinkhals_versions:
                 panel_version = lvr.panel(self.screen_ota_rinkhals.panel_versions)
                 panel_version.set_size(lv.pct(100), lv.dpx(70))
                 panel_version.set_style_border_side(lv.BORDER_SIDE.BOTTOM, lv.STATE.DEFAULT)
@@ -1501,7 +1523,7 @@ class BaseApp:
                     tag_version.set_icon('')
                     tag_version.set_text('Latest')
 
-                lv.unlock()
+            lv.unlock()
         def checkbox_include_test_cb(e):
             include_test_versions = self.screen_ota_rinkhals.checkbox_include_test.get_checked()
             self.screen_ota_rinkhals.checkbox_include_test.set_checked(not include_test_versions)
@@ -1516,17 +1538,28 @@ class BaseApp:
         run_async(lambda: refresh_available(force))
     def show_ota_firmware(self):
         def refresh_available(force):
-            lv.lock()
-            self.screen_ota_firmware.panel_versions.clean()
-            lv.unlock()
+            self.ota_firmware_refresh_id += 1
+            refresh_id = self.ota_firmware_refresh_id
+
+            # Empty the list while loading, unless a newer refresh has started
+            # (and maybe already filled it)
+            with lvr.lock():
+                if refresh_id != self.ota_firmware_refresh_id:
+                    return
+                self.screen_ota_firmware.panel_versions.clean()
 
             firmware_current = Firmware.get_current_version()
 
             if force or not self.cache_firmware_available:
-                self.cache_firmware_latest = Firmware.get_latest_version()
-                self.cache_firmware_available = Firmware.get_available_versions()
+                latest = Firmware.get_latest_version()
+                available = Firmware.get_available_versions()
+                if refresh_id != self.ota_firmware_refresh_id:
+                    return
+                self.cache_firmware_latest = latest
+                self.cache_firmware_available = available
 
-            firmware_versions = self.cache_firmware_available
+            # Copy, so overlapping refreshes don't insert into the shared cache
+            firmware_versions = list(self.cache_firmware_available or [])
             if self.cache_firmware_latest:
                 firmware_versions_latest = ([ v for v in firmware_versions if v.version == self.cache_firmware_latest.version ] or [None])[0]
                 if not firmware_versions_latest:
@@ -1548,9 +1581,14 @@ class BaseApp:
 
             latest_done = False
 
-            for v in firmware_versions:
-                lv.lock()
+            # Clear and fill under one lock, see show_ota_rinkhals
+            lv.lock()
+            if refresh_id != self.ota_firmware_refresh_id:
+                lv.unlock()
+                return
+            self.screen_ota_firmware.panel_versions.clean()
 
+            for v in firmware_versions:
                 panel_version = lvr.panel(self.screen_ota_firmware.panel_versions)
                 panel_version.set_size(lv.pct(100), lv.dpx(70))
                 panel_version.set_style_border_side(lv.BORDER_SIDE.BOTTOM, lv.STATE.DEFAULT)
@@ -1589,7 +1627,7 @@ class BaseApp:
                     tag_version.set_icon('')
                     tag_version.set_text('Latest')
 
-                lv.unlock()
+            lv.unlock()
 
         self.screen_ota_firmware.icon_refresh.clear_event_cb()
         self.screen_ota_firmware.icon_refresh.add_event_cb(lambda e: run_async(lambda: refresh_available(True)), lv.EVENT_CODE.CLICKED, None)
