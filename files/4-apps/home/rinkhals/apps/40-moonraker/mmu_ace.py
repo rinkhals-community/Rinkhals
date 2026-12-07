@@ -2801,13 +2801,20 @@ class MmuAcePatcher:
 
         Uses GoKlipper's UNWIND_FILAMENT or UNWIND_ALL_FILAMENT G-code command internally.
         Automatically heats extruder to min_extrude_temp if needed.
-        If GATE not specified, uses UNWIND_ALL_FILAMENT to unload all gates.
+        If GATE not specified, unloads the loaded gate; only when no gate is known
+        to be loaded does it fall back to UNWIND_ALL_FILAMENT (all gates).
         """
         gate = self._get_gcode_arg_int("GATE", args, -1)
         length = self._get_gcode_arg_float("LENGTH", args, default=100.0)
         speed = self._get_gcode_arg_float("SPEED", args, default=20.0)
 
-        # If no gate specified, use UNWIND_ALL_FILAMENT
+        # The panel's Unload sends no GATE=: unload what is in the extruder,
+        # as Happy Hare does, rather than unwinding every gate.
+        if gate < 0 and self.ace.loaded_gate >= 0:
+            logging.info(f"MMU_UNLOAD: No GATE parameter, unloading loaded gate {self.ace.loaded_gate}")
+            return await self._on_gcode_mmu_unload({**args, "GATE": str(self.ace.loaded_gate)}, delegate)
+
+        # If no gate specified and none is known to be loaded, use UNWIND_ALL_FILAMENT
         if gate < 0:
             logging.info("MMU_UNLOAD: No GATE parameter, using UNWIND_ALL_FILAMENT")
 
@@ -2984,7 +2991,8 @@ class MmuAcePatcher:
         """Manual eject filament: MMU_EJECT GATE=0 [LENGTH=500] [SPEED=20]
 
         Uses GoKlipper's UNWIND_FILAMENT G-code command internally with longer distance.
-        Automatically heats extruder to min_extrude_temp if needed.
+        Heats the extruder and resets the MMU state only when the ejected gate is
+        the one loaded in the extruder; any other gate is just unwound.
         """
         gate = self._get_gcode_arg_int("GATE", args, -1)
         length = self._get_gcode_arg_float("LENGTH", args, default=500.0)  # Eject more for full removal
@@ -2996,8 +3004,12 @@ class MmuAcePatcher:
             await self._send_gcode_response(message)
             return None
 
+        # Only the loaded gate has filament in the hotend that needs melting.
+        # Fluidd 1.38 offers Eject on every gate.
+        is_loaded = gate == self.ace.loaded_gate
+
         # Ensure extruder is heated to minimum temperature for retraction
-        if not await self._ensure_extruder_temp(gate):
+        if is_loaded and not await self._ensure_extruder_temp(gate):
             message = "MMU_EJECT: Extruder temperature check failed - aborting"
             logging.error(message)
             await self._send_gcode_response(message)
@@ -3014,13 +3026,19 @@ class MmuAcePatcher:
             # Send directly to GoKlipper via G-code
             await self.ace_controller.printer.send_gcode(gcode)
 
-            # Reset MMU status after eject
-            self.ace.gate = -1
-            self.ace.tool = -1
-            self.ace.filament.pos = FILAMENT_POS_UNLOADED
-            self.ace_controller._handle_status_update(force=True)
+            message = f"MMU_EJECT: Ejecting {length}mm from gate {gate} (index {local_index}) at {speed}mm/s completed"
+            if is_loaded:
+                # Reset MMU status after ejecting the loaded gate
+                self.ace.gate = -1
+                self.ace.tool = -1
+                self.ace.loaded_gate = TOOL_GATE_UNKNOWN  # No gate loaded anymore
+                self.ace.filament.pos = FILAMENT_POS_UNLOADED
+                self.ace_controller._handle_status_update(force=True)
 
-            message = f"MMU_EJECT: Ejecting {length}mm from gate {gate} (index {local_index}) at {speed}mm/s completed, MMU status reset"
+                # loaded_gate was just cleared here, so the loaded-gate sync will
+                # see no change on the next poll and will not deactivate the spool.
+                await self.ace_controller._activate_spoolman_for_gate(TOOL_GATE_UNKNOWN)
+                message += ", MMU status reset"
             logging.info(message)
             await self._send_gcode_response(message)
         except Exception as e:
