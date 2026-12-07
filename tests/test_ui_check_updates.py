@@ -9,7 +9,7 @@ import json
 import sys
 import threading
 import unittest
-import urllib.parse  # The real paho imports it; check_updates.py relies on that
+import urllib.parse
 from pathlib import Path
 from unittest import mock
 
@@ -18,10 +18,21 @@ MODULE_PATH = Path(__file__).resolve().parents[1] / 'files/3-rinkhals/opt/rinkha
 WAIT = 5  # Upper bound for anything a test waits on, so a regression fails instead of hanging
 
 
+class FakeReasonCode:
+    def __init__(self, failure):
+        self.is_failure = failure
+
+    def __str__(self):
+        return 'Not authorized' if self.is_failure else 'Success'
+
+
 class FakeMqttClient:
-    """Fake paho client. With a `reply`, the broker answers once the loop runs."""
+    """Fake paho client. With a `reply`, the broker answers once the loop runs.
+    `raw_reply` sends those bytes as is; `refuse` rejects the login."""
 
     reply = None
+    raw_reply = None
+    refuse = False
     instances = []
 
     def __init__(self, *args, **kwargs):
@@ -36,8 +47,8 @@ class FakeMqttClient:
     def username_pw_set(self, username, password):
         pass
 
-    def connect(self, host, port):
-        pass
+    def connect_async(self, host, port):
+        self.connected_async = True
 
     def subscribe(self, topic):
         pass
@@ -50,15 +61,14 @@ class FakeMqttClient:
         self.stop_forever.set()
 
     def _run_broker(self):
-        self.on_connect(self, None, None, 0, None)
-        if self.reply is not None:
-            message = mock.Mock(payload=json.dumps(self.reply).encode('utf-8'))
-            self.on_message(self, None, message)
-
-    def loop_forever(self):
-        self._run_broker()
-        # Like paho: only returns once disconnected
-        self.stop_forever.wait(WAIT)
+        self.on_connect(self, None, None, FakeReasonCode(self.refuse), None)
+        if self.refuse:
+            return
+        payload = self.raw_reply
+        if payload is None and self.reply is not None:
+            payload = json.dumps(self.reply).encode('utf-8')
+        if payload is not None:
+            self.on_message(self, None, mock.Mock(payload=payload))
 
     def loop_start(self):
         self.loop_running = True
@@ -87,6 +97,8 @@ check_updates = _load_check_updates()
 class LatestUpdateTests(unittest.TestCase):
     def setUp(self):
         FakeMqttClient.reply = None
+        FakeMqttClient.raw_reply = None
+        FakeMqttClient.refuse = False
         FakeMqttClient.instances = []
 
         # No config files off the printer: skip __init__ and give it what it reads
@@ -121,19 +133,36 @@ class LatestUpdateTests(unittest.TestCase):
         self.assertIsNone(error)
         self.assertEqual(json.loads(result), {'firmware_version': '2.5.4.0'})
 
-    def test_silent_broker_times_out_with_an_error(self):
+    def test_silent_broker_times_out_and_closes_the_client(self):
         result, error = self.get_latest_update()
 
         self.assertIsNone(result)
         self.assertEqual(error, 'Timed out waiting for Anycubic OTA response')
-
-    def test_stops_the_mqtt_loop_and_disconnects_on_timeout(self):
-        self.get_latest_update()
-
         client = FakeMqttClient.instances[-1]
         self.assertFalse(client.loop_running)
         self.assertTrue(client.disconnected)
 
+    def test_refused_login_reports_the_refusal(self):
+        FakeMqttClient.refuse = True
+
+        result, error = self.get_latest_update()
+
+        self.assertIsNone(result)
+        self.assertEqual(error, 'Anycubic MQTT server refused the connection: Not authorized')
+
+    def test_invalid_answer_reports_an_error(self):
+        FakeMqttClient.raw_reply = b'not json'
+
+        result, error = self.get_latest_update()
+
+        self.assertIsNone(result)
+        self.assertTrue(error.startswith('Invalid Anycubic OTA response'), error)
+
+    def test_connects_on_the_loop_thread(self):
+        # A blocking connect() would hang before the timeout starts
+        self.get_latest_update()
+
+        self.assertTrue(FakeMqttClient.instances[-1].connected_async)
 
 if __name__ == '__main__':
     unittest.main()
