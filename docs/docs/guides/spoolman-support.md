@@ -447,18 +447,6 @@ What the bypass holds is published the way Happy Hare 4.2 does it, in `mmu.activ
 Mainsail and Fluidd do not draw `active_filament` yet. Fluidd shows the Spoolman active spool
 on the bypass; Mainsail colours the filament path from it but names the bypass spool "Unknown".
 
-Picking a spool in Spoolman while the external spool is in use also sets the printer's own
-external spool setting to the spool's material and colour: what the slicer and the print checks
-see. The touchscreen only reads that setting at boot, so it shows the change after the next
-power cycle. Only materials the screen offers are sent (PLA, PLA+, PLA Silk/Matte/Metal/Marble/
-Glow/Galaxy, PLA-CF, PETG, PETG-CF, ABS, ASA, TPU, TPU 95A, PVA, PA, PC). A setting changed on
-the screen afterwards is kept until the next Spoolman pick. To turn the sync off:
-
-```
-[mmu_ace]
-external_spool_sync: False
-```
-
 ## Troubleshooting
 
 | Symptom | Cause |

@@ -19,8 +19,7 @@ MODULE_NAME = "testsupport.moonraker.components.mmu_ace"
 # names before mmu_ace itself is executed.
 SIBLING_MODULES = ("mmu_ace_spool_store", "mmu_ace_sku", "mmu_ace_spool_matcher")
 COMMON_NAME = "testsupport.moonraker.common"
-# mmu_bypass imports mmu_ace_gkapi, so gkapi comes first.
-SIBLING_MODULES += ("mmu_ace_gkapi", "mmu_bypass")
+SIBLING_MODULES += ("mmu_bypass",)
 
 
 class DummyTask:

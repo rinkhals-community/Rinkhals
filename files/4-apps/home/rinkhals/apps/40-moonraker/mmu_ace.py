@@ -591,8 +591,7 @@ class MmuAceController:
                  spool_forget_after: float = MmuAceSpoolStore.DEFAULT_FORGET_AFTER_S,
                  auto_match_mode: str = "off",
                  sku_spool_id="off",
-                 vendor_prefixes: Optional[dict] = None,
-                 external_spool_sync: bool = False):
+                 vendor_prefixes: Optional[dict] = None):
         self.server = server
         self.eventloop = self.server.get_event_loop()
         self._last_status_update = 0.0
@@ -693,8 +692,6 @@ class MmuAceController:
             push_status=lambda: self._handle_status_update(force=True),
             reset_status_cache=lambda: self._on_ace_disabled and self._on_ace_disabled(),
             retry_s=self.SPOOL_INFO_RETRY_S,
-            # The printer's own gkapi; a remote host has none we can reach.
-            sync_ext_spool=external_spool_sync and host is None,
         )
 
         # Start periodic cache cleanup task (runs every 60 seconds)
@@ -2500,12 +2497,7 @@ class MmuAcePatcher:
         self.ace_controller = MmuAceController(self.server, host, spool_forget_after=spool_forget_after,
                                                auto_match_mode=auto_match_mode,
                                                sku_spool_id=sku_spool_id,
-                                               vendor_prefixes=vendor_prefixes,
-                                               # A Spoolman pick for the external spool also
-                                               # sets the printer's own external spool setting
-                                               # (what the slicer and the print checks see, and
-                                               # the touchscreen after a restart). On by default.
-                                               external_spool_sync=config.getboolean("external_spool_sync", True))
+                                               vendor_prefixes=vendor_prefixes)
         self.ace_controller._on_ace_disabled = self._reset_mmu_status_cache
         # The bypass follows Spoolman's active spool while the external spool is in use.
         self.server.register_event_handler(

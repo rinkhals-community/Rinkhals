@@ -4,8 +4,7 @@ With no ACE connected, GoKlipper reports the external spool in use
 (filament_hub.ext_spool) and mmu_ace reports it as the bypass gate (-2). What
 the bypass holds (Happy Hare 4.2's bypass_filament, published in
 active_filament) comes from Spoolman's active spool, else from the printer's
-own external spool setting. A Spoolman pick is also sent on to that setting
-through gkapi (mmu_ace_gkapi.py).
+own external spool setting.
 
 Split out of mmu_ace.py: MmuAceController owns one MmuBypass and feeds it the
 filament_hub updates; MmuAcePatcher answers the MMU commands that have nothing
@@ -22,8 +21,6 @@ import time
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable, Coroutine, Optional
 
-from .mmu_ace_gkapi import ExtSpoolInfo, ExtSpoolMaterial, GkapiRpcClient
-
 
 # Settings and answers
 
@@ -38,17 +35,12 @@ EXTRUDER_HINT = "Load and unload it at the extruder."
 EXT_FILAMENT_PATH = "/useremain/dev/ext_filament"
 
 
-# Colour helpers: private copies of mmu_ace's, which this module cannot import
+# Colour helper: a private copy of mmu_ace's, which this module cannot import
 # (mmu_ace imports it).
 
 def _rgb_to_hex(rgb: list[int]) -> str:
     """RRGGBBFF, as mmu_ace's rgba_to_hex(rgb_to_rgba(rgb))."""
     return "{:02X}{:02X}{:02X}FF".format(*rgb[:3])
-
-
-def _hex_to_rgb(hex6: str) -> tuple[int, int, int]:
-    """(r, g, b) from the first six hex digits, as mmu_ace's hex_to_rgb."""
-    return (int(hex6[0:2], 16), int(hex6[2:4], 16), int(hex6[4:6], 16))
 
 
 # Models
@@ -138,7 +130,6 @@ class MmuBypass:
     spools is Spoolman: the active spool, ACE assignments and spool details.
     spawn(coro) runs a background task; push_status() sends a full status update;
     reset_status_cache() makes the next push a full snapshot.
-    sync_ext_spool sends Spoolman picks on to the printer's own setting (gkapi).
     """
 
     def __init__(
@@ -148,7 +139,6 @@ class MmuBypass:
         push_status: Callable[[], None],
         reset_status_cache: Callable[[], None],
         retry_s: float,
-        sync_ext_spool: bool = False,
     ) -> None:
         self._spools = spools
         self._spawn = spawn
@@ -180,15 +170,6 @@ class MmuBypass:
         # The bypass spool being fetched, and when its last fetch failed.
         self._spool_fetching: Optional[int] = None
         self._spool_failed_at: Optional[float] = None
-        # Sends a Spoolman pick for the bypass on to the printer's own external
-        # spool setting (gkapi). None = off ([mmu_ace] external_spool_sync).
-        self.gkapi: Optional[GkapiRpcClient] = GkapiRpcClient() if sync_ext_spool else None
-        # The spool picked in Spoolman whose details are still on their way;
-        # only a pick is sent on, so a value set on the screen since is kept.
-        self._sync_pending: Optional[int] = None
-        # The next setting to send, and whether a sender task is running.
-        self._outbox: Optional[ExtSpoolInfo] = None
-        self._sending: bool = False
 
     # Published state
 
@@ -321,15 +302,11 @@ class MmuBypass:
             return
         before = self.filament
         self._refresh_spool(picked=True)
-        self._sync_pending = self._spool_id
-        if self._spool_id is not None and self._spool_info.known:
-            self._sync_ext_spool(self._spool_info)
         if self.filament != before:
             self._push_status()
 
     async def _fetch_spool(self, spool_id: int) -> None:
-        """Background task: fetch the bypass spool from Spoolman, show it, and
-        send it on to the printer if it was picked (see _sync_ext_spool)."""
+        """Background task: fetch the bypass spool from Spoolman and show it."""
         try:
             info = await self._spools.fetch(spool_id)
         except Exception as e:
@@ -351,64 +328,6 @@ class MmuBypass:
             self._spool_info = info
             if self.in_use:
                 self._push_status()
-        self._sync_ext_spool(info)
-
-    # Printer setting sync (gkapi)
-
-    def _sync_ext_spool(self, bypass: FilamentInfo) -> None:
-        """Send a picked bypass spool to the printer's external spool setting."""
-        if self._sync_pending != bypass.spool_id:
-            return
-        self._sync_pending = None
-        if self.gkapi is None:
-            return
-        material = ExtSpoolMaterial.parse(bypass.material)
-        if material is None or len(bypass.color) < 6:
-            logging.info(f"[mmu_ace] Spool {bypass.spool_id}: material {bypass.material!r} "
-                         "or its colour has no match on the printer screen; "
-                         "external spool setting left as it is")
-            return
-        info = ExtSpoolInfo(material=material, rgb=_hex_to_rgb(bypass.color[:6]))
-        # The screen may have changed it since the last hub update re-read it.
-        self._read_ext_filament()
-        current = self._ext_filament
-        # Skipped only when nothing is queued or in flight: an earlier pick
-        # still to land would otherwise end up as the printer's setting.
-        if (not self._sending and current.material == material.value
-                and current.color[:6] == info.hex):
-            return
-        self._outbox = info
-        if not self._sending:
-            self._sending = True
-            self._spawn(self._send_ext_spool())
-
-    async def _send_ext_spool(self) -> None:
-        """Background task (see spawn): nothing waits on it, a failure is only logged.
-
-        One sender at a time, always sending the latest pick, so two quick
-        picks cannot reach gkapi in the wrong order.
-        """
-        try:
-            while self._outbox is not None:
-                info, self._outbox = self._outbox, None
-                gkapi = self.gkapi
-                if gkapi is None:
-                    return
-                try:
-                    await gkapi.set_ext_spool(info)
-                    logging.info(f"[mmu_ace] Printer external spool set to {info.material.value} "
-                                 f"#{info.hex} (screen shows it after a restart)")
-                    # Now the printer's setting. gkapi may write the file
-                    # later or not at all, and an idle printer sends no hub
-                    # update to re-read it, so it is kept from here.
-                    before = self.filament
-                    self._ext_filament = FilamentInfo.from_ext_filament(info.to_params())
-                    if self.in_use and self.filament != before:
-                        self._push_status()
-                except Exception as e:
-                    logging.error(f"[mmu_ace] Could not set the printer's external spool: {e}")
-        finally:
-            self._sending = False
 
 
 # G-code commands, used by MmuAcePatcher

@@ -4,7 +4,6 @@ mmu_bypass is driven through mmu_ace's controller and patcher, the way it runs
 in Moonraker, so these tests load mmu_ace with the helpers in test_mmu_ace.py.
 """
 
-import asyncio
 import json
 import os
 import sys
@@ -20,7 +19,6 @@ COMPONENTS = "testsupport.moonraker.components"
 MODULE = load_mmu_ace_module()
 # The sibling modules mmu_ace was loaded with (see SIBLING_MODULES there).
 BYPASS = sys.modules[f"{COMPONENTS}.mmu_bypass"]
-GKAPI = sys.modules[f"{COMPONENTS}.mmu_ace_gkapi"]
 
 TPU_SKY = ("TPU", [135, 206, 235])  # what the printer screen has set, in most tests
 
@@ -50,19 +48,6 @@ def _spool(spool_id, vendor="Jayo", name="PLA Red", material="PLA",
     return {"id": spool_id, "filament": {
         "vendor": {"name": vendor}, "name": name, "material": material,
         "color_hex": color_hex, "settings_extruder_temp": temp}}
-
-
-class _RecordingGkapi:
-    """Stands in for GkapiRpcClient: records what would be sent."""
-
-    def __init__(self, fail=False):
-        self.sent = []
-        self.fail = fail
-
-    async def set_ext_spool(self, info):
-        if self.fail:
-            raise GKAPI.GkapiRpcError("refused")
-        self.sent.append(info.to_params())
 
 
 class ExternalSpoolControllerCase(unittest.IsolatedAsyncioTestCase):
@@ -605,9 +590,9 @@ class MmuAceBypassFilamentTests(ExternalSpoolControllerCase):
         self.assertEqual(self._active().spool_id, -1)
 
 
-class MmuAceExternalSpoolSyncTests(ExternalSpoolControllerCase):
-    """A Spoolman pick for the bypass is sent on to the printer's own external
-    spool setting through gkapi's Filament/SetInfo; nothing else is."""
+class MmuAceAceRollPickTests(ExternalSpoolControllerCase):
+    """An ACE gate's spool picked in Spoolman while the external spool is in
+    use: taken as the roll moved to the external holder, so it is the bypass."""
 
     def setUp(self):
         super().setUp()
@@ -615,67 +600,10 @@ class MmuAceExternalSpoolSyncTests(ExternalSpoolControllerCase):
 
     def _new_controller(self):
         super()._new_controller()
-        self.gkapi = _RecordingGkapi()
-        self.controller.bypass.gkapi = self.gkapi
         self.spoolman = self.server.add_spoolman()
 
-    def test_sync_setting_picks_the_gkapi_client(self):
-        # [mmu_ace] external_spool_sync, and only for this printer's own gkapi.
-        cases = [
-            ("on, local", {"host": None, "external_spool_sync": True}, True),
-            ("off", {"host": None, "external_spool_sync": False}, False),
-            ("not set", {"host": None}, False),
-            ("on, remote host", {"host": "192.0.2.1", "external_spool_sync": True}, False),
-        ]
-        for label, kwargs, expected in cases:
-            with self.subTest(label):
-                server = DummyServer()
-                # A remote host is reached through Moonraker's http_client.
-                server._components["http_client"] = types.SimpleNamespace()
-                controller = MODULE.MmuAceController(server, **kwargs)
-                self.assertEqual(isinstance(controller.bypass.gkapi, GKAPI.GkapiRpcClient), expected)
-
-    async def test_a_pick_is_sent_with_the_material_the_screen_knows(self):
-        cases = [
-            ("as is", "PETG", "ff8800", {"type": "PETG", "color": [255, 136, 0]}),
-            ("case and spacing", "pla  silk", "ffffff", {"type": "PLA Silk", "color": [255, 255, 255]}),
-        ]
-        for label, material, color_hex, sent in cases:
-            with self.subTest(label):
-                self._new_controller()
-                await self._update(ext_spool=1, filament_present=1)
-                self.spools[23] = _spool(23, material=material, color_hex=color_hex)
-
-                await self._pick(23)
-
-                self.assertEqual(self.gkapi.sent, [sent])
-
-    async def test_picks_that_are_not_sent(self):
-        def ace_connected(controller):
-            controller.ace.enabled = True
-
-        cases = [
-            # (label, spool, prepare)
-            ("material the screen lacks", _spool(23, material="Nylon-X"), None),
-            ("same as the screen setting", _spool(23, material="TPU", color_hex="87ceeb"), None),
-            ("non-hex colour", _spool(23, material="PETG", color_hex="GGGGGG"), None),
-            ("ACE connected", _spool(23, material="PETG"), ace_connected),
-        ]
-        for label, spool, prepare in cases:
-            with self.subTest(label):
-                self._new_controller()
-                if prepare is not None:
-                    prepare(self.controller)
-                await self._update(ext_spool=1, filament_present=1)
-                self.spools[23] = spool
-
-                await self._pick(23)
-
-                self.assertEqual(self.gkapi.sent, [])
-
     async def test_an_ace_roll_picked_is_the_bypass_with_a_warning(self):
-        # Picked in Spoolman with no ACE connected: the roll moved to the
-        # external holder. Live and remembered assignments alike; both kept.
+        # Live and remembered assignments alike; both kept.
         def live(controller):
             controller._manual_spool_overrides[0] = 23
 
@@ -695,8 +623,8 @@ class MmuAceExternalSpoolSyncTests(ExternalSpoolControllerCase):
                 await self._update(filament_present=0)
 
                 self.assertIn("Spool 23 is assigned to an ACE gate", "\n".join(logs.output))
-                self.assertEqual(self.gkapi.sent, [{"type": "PETG", "color": [255, 0, 0]}])
                 self.assertEqual(self._active().spool_id, 23)
+                self.assertEqual(self._active().material, "PETG")
                 self.assertTrue(self.controller._spool_in_ace(23))
 
     async def test_an_ace_roll_pick_ends_with_the_mode(self):
@@ -727,32 +655,6 @@ class MmuAceExternalSpoolSyncTests(ExternalSpoolControllerCase):
 
         self.assertEqual(self._active().spool_id, -1)
 
-    async def test_a_sent_setting_is_shown_without_a_hub_update(self):
-        # An idle printer sends no hub update, and gkapi may not have written
-        # the file yet: clearing the pick shows what was sent, not the old file.
-        await self._update(ext_spool=1, filament_present=1)
-        self.spools[23] = _spool(23, material="PETG", color_hex="bc2726")
-        await self._pick(23)
-        self.status_updates.clear()
-
-        await self._pick(None)
-
-        self.assertEqual(self._active().material, "PETG")
-        self.assertEqual(self._active().color, "BC2726FF")
-        self.assertEqual(self._active().spool_id, -1)
-        self.assertEqual(self.status_updates, [{"force": True}])
-
-    async def test_a_failed_send_keeps_the_old_setting(self):
-        self.gkapi.fail = True
-        await self._update(ext_spool=1, filament_present=1)
-        self.spools[23] = _spool(23, material="PETG")
-        with self.assertLogs(level="ERROR"):
-            await self._pick(23)
-
-        await self._pick(None)
-
-        self.assertEqual(self._active().material, "TPU")
-
     async def test_non_hex_colour_leaves_the_bypass_colour_blank(self):
         await self._update(ext_spool=1, filament_present=1)
         self.spools[23] = _spool(23, material="PETG", color_hex="GGGGGG")
@@ -761,108 +663,6 @@ class MmuAceExternalSpoolSyncTests(ExternalSpoolControllerCase):
 
         self.assertEqual(self._active().spool_id, 23)
         self.assertEqual(self._active().color, "")
-
-    async def test_the_active_spool_at_start_is_not_sent(self):
-        # A screen change made since the pick must survive a Moonraker restart.
-        self.spoolman.spool_id = 23
-        self.spools[23] = _spool(23, material="PETG")
-
-        await self._update(ext_spool=1, filament_present=1)
-        await self._run_spawned()
-
-        self.assertEqual(self._active().spool_id, 23)
-        self.assertEqual(self.gkapi.sent, [])
-
-    async def test_gkapi_failure_is_logged_not_raised(self):
-        self.gkapi.fail = True
-        await self._update(ext_spool=1, filament_present=1)
-        self.spools[23] = _spool(23, material="PETG")
-
-        with self.assertLogs(level="ERROR"):
-            await self._pick(23)
-
-        self.assertEqual(self._active().spool_id, 23)
-
-    async def test_a_screen_change_since_the_last_update_is_seen(self):
-        self.spools[23] = _spool(23, material="TPU", color_hex="87ceeb")
-        await self._update(ext_spool=1, filament_present=1)
-        # Set on the screen, no hub update since.
-        self._write_ext("PLA", [255, 0, 0], mtime=2000)
-
-        await self._pick(23)
-
-        self.assertEqual(self.gkapi.sent, [{"type": "TPU", "color": [135, 206, 235]}])
-
-    async def test_quick_picks_reach_gkapi_in_order(self):
-        await self._update(ext_spool=1, filament_present=1)
-        self.spools[23] = _spool(23, material="PETG", color_hex="ff0000")
-        self.spools[24] = _spool(24, material="ABS", color_hex="00ff00")
-
-        release = asyncio.Event()
-        sent = self.gkapi.sent
-
-        async def slow_first(info):
-            if not sent:
-                await release.wait()
-            sent.append(info.to_params())
-        self.gkapi.set_ext_spool = slow_first
-
-        self.spoolman.spool_id = 23
-        self.controller.bypass.on_active_spool_set(23)
-        await self.spawned.pop(0)            # fetch 23 -> starts the sender
-        sender = asyncio.ensure_future(self.spawned.pop(0))
-        await asyncio.sleep(0)
-        self.spoolman.spool_id = 24
-        self.controller.bypass.on_active_spool_set(24)
-        # Bounded: a second sender would wait on release here for ever.
-        await asyncio.wait_for(self._run_spawned(), 1)  # fetch 24 -> queued, no 2nd sender
-        release.set()
-        await asyncio.wait_for(sender, 1)
-
-        self.assertEqual([p["type"] for p in sent], ["PETG", "ABS"])
-
-    async def test_a_pick_back_to_the_screen_value_still_lands_last(self):
-        # Screen says TPU sky blue. Two picks go out while the first send is
-        # still in flight; the third matches what the screen still says, but
-        # must not be skipped, or the queued second pick would land last.
-        await self._update(ext_spool=1, filament_present=1)
-        self.spools[23] = _spool(23, material="PETG", color_hex="ff0000")
-        self.spools[24] = _spool(24, material="ABS", color_hex="00ff00")
-        self.spools[25] = _spool(25, material="TPU", color_hex="87ceeb")
-
-        release = asyncio.Event()
-        sent = self.gkapi.sent
-
-        async def slow_first(info):
-            if not sent:
-                await release.wait()
-            sent.append(info.to_params())
-        self.gkapi.set_ext_spool = slow_first
-
-        self.spoolman.spool_id = 23
-        self.controller.bypass.on_active_spool_set(23)
-        await self.spawned.pop(0)            # fetch 23 -> starts the sender
-        sender = asyncio.ensure_future(self.spawned.pop(0))
-        await asyncio.sleep(0)
-        for spool_id in (24, 25):
-            self.spoolman.spool_id = spool_id
-            self.controller.bypass.on_active_spool_set(spool_id)
-            await asyncio.wait_for(self._run_spawned(), 1)
-        release.set()
-        await asyncio.wait_for(sender, 1)
-
-        self.assertEqual([p["type"] for p in sent], ["PETG", "TPU"])
-
-    async def test_sync_off_sends_nothing(self):
-        self.controller.bypass.gkapi = None
-        await self._update(ext_spool=1, filament_present=1)
-        self.spools[23] = _spool(23, material="PETG")
-
-        await self._pick(23)
-
-        self.assertEqual(self.gkapi.sent, [])
-        self.assertNotIn("_send_ext_spool", self.started)
-        self.assertEqual(self._active().material, "PETG")
 
 
 class MmuAceExternalSpoolPrintDataTests(unittest.TestCase):
