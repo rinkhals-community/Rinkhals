@@ -373,11 +373,16 @@ if ! wait_for_socket /tmp/unix_uds1 15000 return; then
             echo "Nothing in printer.custom.cfg is applied until this is fixed. Fix or remove the part of"
             echo "printer.custom.cfg the error names, then restart the printer. This file is removed on the next start."
         } > $CUSTOM_CFG_ERROR
-        kill_by_name gklib
-        rm -f /tmp/unix_uds1
-        nice -n -5 ./gklib -a /tmp/unix_uds1 rinkhals_gklib.cfg >> $RINKHALS_LOGS/gklib.log 2>&1 &
-    elif reset_mcus; then
+        GKLIB_RETRY=1
+    fi
+
+    # Both can be true at once, so reset the MCUs either way
+    if reset_mcus; then
         log "/!\ gklib is not starting. Its MCUs may still be set up by another Klipper: they were reset, starting gklib again"
+        GKLIB_RETRY=1
+    fi
+
+    if [ "$GKLIB_RETRY" = "1" ]; then
         kill_by_name gklib
         rm -f /tmp/unix_uds1
         nice -n -5 ./gklib -a /tmp/unix_uds1 rinkhals_gklib.cfg >> $RINKHALS_LOGS/gklib.log 2>&1 &
