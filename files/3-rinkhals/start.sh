@@ -260,12 +260,19 @@ fi
 ################
 log "> Restarting Anycubic apps..."
 
-# Generate the printer.cfg file
-sed '/-- SAVE_CONFIG --/,$d' /userdata/app/gk/printer.cfg > /tmp/rinkhals/printer.1.cfg
-sed -n '/-- SAVE_CONFIG --/,$p' /userdata/app/gk/printer.cfg > /tmp/rinkhals/printer.2.cfg
-python /opt/rinkhals/scripts/process-cfg.py /tmp/rinkhals/printer.1.cfg $RINKHALS_ROOT/home/rinkhals/printer_data/config/printer.rinkhals.cfg > /userdata/app/gk/printer_data/config/printer.generated.cfg
-cat /tmp/rinkhals/printer.2.cfg >> /userdata/app/gk/printer_data/config/printer.generated.cfg
-rm /tmp/rinkhals/printer.1.cfg /tmp/rinkhals/printer.2.cfg
+# Generate the printer.cfg file from the stock one and $1, the Rinkhals one
+generate_printer_cfg() {
+    sed '/-- SAVE_CONFIG --/,$d' /userdata/app/gk/printer.cfg > /tmp/rinkhals/printer.1.cfg
+    sed -n '/-- SAVE_CONFIG --/,$p' /userdata/app/gk/printer.cfg > /tmp/rinkhals/printer.2.cfg
+    python /opt/rinkhals/scripts/process-cfg.py /tmp/rinkhals/printer.1.cfg $1 > /userdata/app/gk/printer_data/config/printer.generated.cfg
+    cat /tmp/rinkhals/printer.2.cfg >> /userdata/app/gk/printer_data/config/printer.generated.cfg
+    rm /tmp/rinkhals/printer.1.cfg /tmp/rinkhals/printer.2.cfg
+}
+generate_printer_cfg $RINKHALS_ROOT/home/rinkhals/printer_data/config/printer.rinkhals.cfg
+
+CUSTOM_CFG=/userdata/app/gk/printer_data/config/printer.custom.cfg
+CUSTOM_CFG_ERROR=/userdata/app/gk/printer_data/config/printer.custom.cfg.error.txt
+rm -f $CUSTOM_CFG_ERROR
 
 cd /userdata/app/gk
 
@@ -320,6 +327,7 @@ done
 # Tweak processes priority to avoid MCU timing and more generally priting errors. (https://github.com/rinkhals-community/Rinkhals/issues/128)
 rm -f /userdata/app/gk/rinkhals_gklib.cfg
 ln -sf /userdata/app/gk/printer_data/config/printer.generated.cfg /userdata/app/gk/rinkhals_gklib.cfg
+GKLIB_LOG_LINES=$(cat /tmp/gklib.log 2> /dev/null | wc -l)
 nice -n -5 ./gklib -a /tmp/unix_uds1 rinkhals_gklib.cfg >> $RINKHALS_LOGS/gklib.log 2>&1 &
 chrt -p 89 $(get_by_name ksoftirqd/0)
 
@@ -343,7 +351,32 @@ done
 # not lost power since, it can't: that is a reboot with Klipper (vanilla) or a tunneled Klipper running.
 # gklib then hangs without ever opening its socket. Reset the MCUs and start it once more before giving up
 if ! wait_for_socket /tmp/unix_uds1 15000 return; then
-    if reset_mcus; then
+    # gklib also stops right away when it can't load its config, and the usual
+    # cause is something added to printer.custom.cfg that GoKlipper can't read,
+    # like the |int filter in Moonraker's sample SET_ACTIVE_SPOOL macro (#221,
+    # #287). Rinkhals would then give up, and stay off on every boot until the
+    # file is fixed by hand. Log why, and if printer.custom.cfg has anything in
+    # it, start gklib once more without it, so the printer stays reachable and
+    # the file can be fixed from Mainsail or Fluidd
+    GKLIB_ERROR=$(tail -n +$((GKLIB_LOG_LINES + 1)) /tmp/gklib.log 2> /dev/null | grep -m 1 "Unhandled exception during connect" | cut -c 1-400)
+    [ -n "$GKLIB_ERROR" ] && log "/!\ gklib failed to start: $GKLIB_ERROR"
+
+    if [ -n "$GKLIB_ERROR" ] && grep -q '^[[:space:]]*\[' $CUSTOM_CFG 2> /dev/null; then
+        log "/!\ Starting gklib again without printer.custom.cfg, see printer.custom.cfg.error.txt"
+        grep -v '^\[include .*printer\.custom\.cfg\]' $RINKHALS_ROOT/home/rinkhals/printer_data/config/printer.rinkhals.cfg > /tmp/rinkhals/printer.rinkhals.nocustom.cfg
+        generate_printer_cfg /tmp/rinkhals/printer.rinkhals.nocustom.cfg
+        {
+            echo "GoKlipper failed to start with printer.custom.cfg, so Rinkhals started it without that file:"
+            echo
+            echo "$GKLIB_ERROR"
+            echo
+            echo "Nothing in printer.custom.cfg is applied until this is fixed. Fix or remove the part of"
+            echo "printer.custom.cfg the error names, then restart the printer. This file is removed on the next start."
+        } > $CUSTOM_CFG_ERROR
+        kill_by_name gklib
+        rm -f /tmp/unix_uds1
+        nice -n -5 ./gklib -a /tmp/unix_uds1 rinkhals_gklib.cfg >> $RINKHALS_LOGS/gklib.log 2>&1 &
+    elif reset_mcus; then
         log "/!\ gklib is not starting. Its MCUs may still be set up by another Klipper: they were reset, starting gklib again"
         kill_by_name gklib
         rm -f /tmp/unix_uds1
