@@ -177,6 +177,20 @@ class MmuAceExternalSpoolStatusTests(ExternalSpoolControllerCase):
                 self.assertFalse(self._mmu().has_bypass)
                 self.assertEqual(self._mmu().enabled, ace_enabled)
 
+    async def test_a_hub_without_ext_spool_never_turns_the_mode_on(self):
+        # Only checked on the KS1: other models' filament_hub may not report
+        # ext_spool at all. No ACE, filament in and out, still no bypass.
+        await self._update(filament_hubs=None, filament_present=1)
+        await self._update(filament_present=0)
+        await self._update(filament_present=1)
+
+        self.assertFalse(self.controller.bypass.in_use)
+        self.assertEqual(self.status_updates, [])
+        self.assertEqual(self.cache_resets, [])
+        mmu = self._mmu()
+        self.assertFalse(mmu.has_bypass)
+        self.assertNotEqual(mmu.gate, MODULE.TOOL_GATE_BYPASS)
+
     async def test_cable_pull_reads_ext_spool_from_the_same_update(self):
         self.controller.ace.enabled = True
 

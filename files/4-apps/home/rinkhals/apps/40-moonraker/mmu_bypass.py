@@ -154,7 +154,9 @@ class MmuBypass:
         # encoder on KS1) sees filament. Only meaningful while in_use.
         self.filament_present: bool = False
         # Last filament_hub.ext_spool seen. Subscription updates only carry the
-        # keys that changed, so this outlives the update that set it.
+        # keys that changed, so this outlives the update that set it. False
+        # until reported: a model whose filament_hub has no ext_spool field
+        # (only the KS1 is checked) never enters the mode.
         self._hub_ext_spool: bool = False
 
         # What the bypass shows while the external spool is in use. The
