@@ -676,6 +676,18 @@ class MmuAceActiveSpoolOnAceSwitchTests(ExternalSpoolControllerCase):
         self.assertEqual(self.spoolman.activated, [None])
         self.assertEqual(self._active().spool_id, -1)
 
+    async def test_ace_going_off_before_ext_spool_is_reported_clears_the_active_spool(self):
+        # Seen on a KS1: the ACE disconnect arrives first, ext_spool 1 two
+        # seconds later in its own update.
+        self.controller._set_ace_status(_external_hub())
+        self.spoolman.spool_id = 23  # the last ACE roll loaded
+
+        await self._update(filament_hubs=None, ext_spool=0)
+        await self._update(ext_spool=1)
+
+        self.assertTrue(self.controller.bypass.in_use)
+        self.assertEqual(self.spoolman.activated, [None])
+
     async def test_ace_coming_back_clears_the_bypass_pick(self):
         await self._update(ext_spool=1, filament_present=1)
         self.spools[7] = _spool(7)

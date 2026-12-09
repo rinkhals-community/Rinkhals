@@ -163,8 +163,11 @@ class MmuBypass:
         # until reported: a model whose filament_hub has no ext_spool field
         # (only the KS1 is checked) never enters the mode.
         self._hub_ext_spool: bool = False
-        # Whether an ACE was connected at the last update; None before the first.
-        self._ace_connected: Optional[bool] = None
+        # Whether an ACE has been connected since external spool mode last
+        # turned on; None while none has been seen since start. Not just the
+        # previous update: the ACE disconnect and ext_spool 1 come in separate
+        # updates (KS1: about 2 s apart).
+        self._ace_seen: Optional[bool] = None
 
         # What the bypass shows while the external spool is in use. The
         # Spoolman active spool wins; without one, the printer's own external
@@ -213,8 +216,8 @@ class MmuBypass:
         active = self._hub_ext_spool and not ace_connected
         mode_changed = active != self.in_use
         present_changed = present != self.filament_present
-        ace_was_connected = self._ace_connected
-        self._ace_connected = ace_connected
+        if ace_connected:
+            self._ace_seen = True
 
         self.in_use = active
         self.filament_present = present
@@ -224,7 +227,9 @@ class MmuBypass:
             # Same reason as in _disable_ace: the next push must be a full
             # snapshot, not a diff against the other mode.
             self._reset_status_cache()
-            self._clear_other_feeds_spool(active, ace_was_connected)
+            self._clear_other_feeds_spool(active, ace_connected)
+            if active:
+                self._ace_seen = False
         if active:
             # Refetched each time the mode turns on, so a rename or recolour in
             # Spoolman shows up; otherwise only retried after a failed fetch.
@@ -236,7 +241,7 @@ class MmuBypass:
 
         return mode_changed or (active and (present_changed or ext_changed))
 
-    def _clear_other_feeds_spool(self, active: bool, ace_was_connected: Optional[bool]) -> None:
+    def _clear_other_feeds_spool(self, active: bool, ace_connected: bool) -> None:
         """On a switch between the ACE and the external spool, deactivate the
         spool that belonged to the other feed, so nothing is debited for it.
 
@@ -246,13 +251,13 @@ class MmuBypass:
         the external spool before a Moonraker restart.
         """
         if active:
-            if ace_was_connected:
+            if self._ace_seen:
                 self._spools.clear_active()
-            elif ace_was_connected is None:
+            elif self._ace_seen is None:
                 spool_id = self._active_spool_id()
                 if spool_id is not None and self._spools.in_ace(spool_id):
                     self._spools.clear_active()
-        elif self._ace_connected:
+        elif ace_connected:
             self._spools.clear_active()
 
     def _read_ext_filament(self) -> bool:
