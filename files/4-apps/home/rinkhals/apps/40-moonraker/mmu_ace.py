@@ -686,6 +686,8 @@ class MmuAceController:
             spools=SpoolSource(
                 active_spool_id=lambda: getattr(self.server.lookup_component("spoolman", None), "spool_id", None),
                 in_ace=lambda spool_id: self._spool_in_ace(spool_id),
+                take_from_ace=lambda spool_id: self._take_spool_from_ace(spool_id),
+                clear_active=lambda: self._deactivate_spoolman(),
                 fetch=lambda spool_id: self._fetch_filament(spool_id),
             ),
             spawn=lambda coro: self._spawn(coro),
@@ -749,13 +751,46 @@ class MmuAceController:
         Loading a gate makes its spool Spoolman's active spool, so with the ACE
         off the active spool is often just the last ACE roll. The remembered
         assignments survive a restart, which an in-memory note would not. A
-        roll moved from the ACE to the external holder shows as the bypass
-        once picked in Spoolman with no ACE connected (MmuBypass._refresh_spool).
+        roll moved from the ACE to the external holder leaves its gate once
+        picked in Spoolman with no ACE connected (_take_spool_from_ace).
         """
-        if spool_id in self._manual_spool_overrides.values():
-            return True
-        return any(entry.get("spool_id") == spool_id
-                   for entry in self._spool_store.entries.values())
+        return bool(self._ace_gates_holding(spool_id))
+
+    def _ace_gates_holding(self, spool_id: int) -> list[int]:
+        """The ACE gates assigned this spool, live or remembered."""
+        gates = {g for g, s in self._manual_spool_overrides.items() if s == spool_id}
+        gates.update(g for g, entry in self._spool_store.entries.items()
+                     if entry.get("spool_id") == spool_id)
+        return sorted(gates)
+
+    def _deactivate_spoolman(self):
+        """Clear Spoolman's active spool, if there is a Spoolman."""
+        spoolman = self.server.lookup_component("spoolman", None)
+        if spoolman is None:
+            return
+        logging.info("[mmu_ace] Feed switched between the ACE and the external spool: "
+                     "Spoolman active spool cleared")
+        # Synchronous at the pinned Moonraker commit, but cheap to tolerate both.
+        result = spoolman.set_active_spool(None)
+        if inspect.isawaitable(result):
+            async def wait_for_it():
+                await result
+            self._spawn(wait_for_it())
+
+    def _take_spool_from_ace(self, spool_id: int):
+        """A spool picked for the external spool leaves its ACE gate.
+
+        The same move as assigning it to another gate (_remember_spool_assignment):
+        one roll is in one place. Nothing is deactivated, since the pick that
+        moved it is Spoolman's active spool now.
+        """
+        for gate_index in self._ace_gates_holding(spool_id):
+            logging.warning(f"[mmu_ace] Spool {spool_id} moved from gate {gate_index} to the "
+                            "external spool, clearing the gate assignment")
+            self._forget_spool_assignment(gate_index)
+            gate_lookup = self._get_gate_by_index(gate_index)
+            if gate_lookup:
+                gate_lookup[1].spool_id = 0
 
     async def _fetch_filament(self, spool_id: int) -> Optional[FilamentInfo]:
         """A Spoolman spool as a FilamentInfo, named the way the ACE gates are;

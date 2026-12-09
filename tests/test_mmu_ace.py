@@ -259,6 +259,8 @@ class DummySpoolman:
 
     def set_active_spool(self, spool_id):
         self.activated.append(spool_id)
+        # As Moonraker's component: the active spool is what was last set.
+        self.spool_id = spool_id
         return DummyFuture(None) if self._awaitable else None
 
     def set_catalogue(self, *spools):

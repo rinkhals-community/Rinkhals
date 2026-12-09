@@ -438,11 +438,15 @@ back.
 What the bypass holds is published the way Happy Hare 4.2 does it, in `mmu.active_filament`
 (name, vendor, material, colour, spool ID, temperature):
 
-- the Spoolman **active spool**, if one is set and it is not assigned to an ACE gate (with the
-  ACE off, the active spool is often just the last ACE roll loaded). An ACE gate's spool picked in
-  Spoolman while the external spool is in use counts: the roll is taken to have moved to the
-  external holder. Its gate assignment is kept, and the log warns;
+- the Spoolman **active spool**, if one is set and it is not assigned to an ACE gate. A spool
+  picked in Spoolman while the external spool is in use is the bypass spool, including one
+  assigned to an ACE gate: the roll is taken to have moved to the external holder, so it leaves
+  its gate, the same as moving it to another gate, and the log warns;
 - otherwise the external spool set on the **printer screen** (material and colour).
+
+Switching between the ACE and the external spool clears the Spoolman active spool, so nothing is
+debited for the feed no longer in use: the last ACE roll when the ACE goes off, the bypass spool
+when it comes back. The next gate load or Spoolman pick sets it again.
 
 Mainsail and Fluidd do not draw `active_filament` yet. Fluidd shows the Spoolman active spool
 on the bypass; Mainsail colours the filament path from it but names the bypass spool "Unknown".

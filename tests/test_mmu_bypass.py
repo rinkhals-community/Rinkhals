@@ -605,8 +605,9 @@ class MmuAceBypassFilamentTests(ExternalSpoolControllerCase):
 
 
 class MmuAceAceRollPickTests(ExternalSpoolControllerCase):
-    """An ACE gate's spool picked in Spoolman while the external spool is in
-    use: taken as the roll moved to the external holder, so it is the bypass."""
+    """A spool assigned to an ACE gate, picked in Spoolman while the external
+    spool is in use: the roll moved to the external holder, so it moves off its
+    gate and becomes the bypass spool, the way a gate-to-gate assignment moves."""
 
     def setUp(self):
         super().setUp()
@@ -616,10 +617,11 @@ class MmuAceAceRollPickTests(ExternalSpoolControllerCase):
         super()._new_controller()
         self.spoolman = self.server.add_spoolman()
 
-    async def test_an_ace_roll_picked_is_the_bypass_with_a_warning(self):
-        # Live and remembered assignments alike; both kept.
+    async def test_an_ace_roll_picked_moves_off_its_gate(self):
+        # Live and remembered assignments alike.
         def live(controller):
             controller._manual_spool_overrides[0] = 23
+            controller._spool_store.entries[0] = {"spool_id": 23, "sku": "OS-23"}
 
         def remembered(controller):
             controller._spool_store.entries[0] = {"spool_id": 23, "sku": "OS-23"}
@@ -636,38 +638,15 @@ class MmuAceAceRollPickTests(ExternalSpoolControllerCase):
                 # A later hub update keeps it.
                 await self._update(filament_present=0)
 
-                self.assertIn("Spool 23 is assigned to an ACE gate", "\n".join(logs.output))
+                self.assertIn("Spool 23 moved from gate 0 to the external spool",
+                              "\n".join(logs.output))
                 self.assertEqual(self._active().spool_id, 23)
                 self.assertEqual(self._active().material, "PETG")
-                self.assertTrue(self.controller._spool_in_ace(23))
-
-    async def test_an_ace_roll_pick_ends_with_the_mode(self):
-        self.controller._manual_spool_overrides[0] = 23
-        await self._update(ext_spool=1, filament_present=1)
-        self.spools[23] = _spool(23, material="PETG")
-        await self._pick(23)
-
-        # ACE back and off again: the active spool is the ACE roll again.
-        await self._update(ext_spool=0)
-        await self._update(ext_spool=1)
-        await self._run_spawned()
-
-        self.assertEqual(self._active().spool_id, -1)
-
-    async def test_an_ace_roll_pick_ends_when_another_spool_is_picked(self):
-        self.controller._manual_spool_overrides[0] = 23
-        await self._update(ext_spool=1, filament_present=1)
-        self.spools[23] = _spool(23, material="PETG")
-        self.spools[24] = _spool(24, material="ABS")
-        await self._pick(23)
-        await self._pick(24)
-
-        # Set back to the ACE roll without a pick (say, an ACE load elsewhere
-        # in Spoolman): not taken as the bypass.
-        self.spoolman.spool_id = 23
-        await self._update(filament_present=0)
-
-        self.assertEqual(self._active().spool_id, -1)
+                self.assertFalse(self.controller._spool_in_ace(23))
+                self.assertNotIn(0, self.controller._manual_spool_overrides)
+                self.assertNotIn(0, self.controller._spool_store.entries)
+                # The pick stays active: moving it off the gate deactivates nothing.
+                self.assertEqual(self.spoolman.spool_id, 23)
 
     async def test_non_hex_colour_leaves_the_bypass_colour_blank(self):
         await self._update(ext_spool=1, filament_present=1)
@@ -677,6 +656,66 @@ class MmuAceAceRollPickTests(ExternalSpoolControllerCase):
 
         self.assertEqual(self._active().spool_id, 23)
         self.assertEqual(self._active().color, "")
+
+
+class MmuAceActiveSpoolOnAceSwitchTests(ExternalSpoolControllerCase):
+    """The ACE going off or coming back clears Spoolman's active spool: what was
+    active belonged to the other feed, and nothing should be debited for it."""
+
+    def _new_controller(self):
+        super()._new_controller()
+        self.spoolman = self.server.add_spoolman()
+
+    async def test_ace_going_off_clears_the_active_spool(self):
+        self.controller._set_ace_status(_external_hub())
+        self.spoolman.spool_id = 23  # the last ACE roll loaded
+
+        await self._update(filament_hubs=None, ext_spool=1, filament_present=1)
+
+        self.assertTrue(self.controller.bypass.in_use)
+        self.assertEqual(self.spoolman.activated, [None])
+        self.assertEqual(self._active().spool_id, -1)
+
+    async def test_ace_coming_back_clears_the_bypass_pick(self):
+        await self._update(ext_spool=1, filament_present=1)
+        self.spools[7] = _spool(7)
+        await self._pick(7)
+
+        self.controller._set_ace_status(_external_hub(ext_spool=1))
+
+        self.assertFalse(self.controller.bypass.in_use)
+        self.assertEqual(self.spoolman.activated, [None])
+        self.assertIsNone(self.spoolman.spool_id)
+
+    async def test_starting_in_external_mode(self):
+        # No ACE seen yet: Spoolman's active spool is kept unless it is an ACE roll.
+        cases = [
+            ("ACE roll active", True, [None]),
+            ("other spool active", False, []),
+        ]
+        for label, in_ace, activated in cases:
+            with self.subTest(label):
+                self._new_controller()
+                self.spoolman.spool_id = 23
+                self.spools[23] = _spool(23)
+                if in_ace:
+                    self.controller._manual_spool_overrides[0] = 23
+
+                await self._update(ext_spool=1, filament_present=1)
+
+                self.assertEqual(self.spoolman.activated, activated)
+
+    async def test_ext_spool_flicker_without_an_ace_keeps_the_pick(self):
+        await self._update(ext_spool=1, filament_present=1)
+        self.spools[7] = _spool(7)
+        await self._pick(7)
+
+        await self._update(ext_spool=0)
+        await self._update(ext_spool=1)
+        await self._run_spawned()
+
+        self.assertEqual(self.spoolman.activated, [])
+        self.assertEqual(self._active().spool_id, 7)
 
 
 class MmuAceExternalSpoolPrintDataTests(unittest.TestCase):

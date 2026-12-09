@@ -114,11 +114,16 @@ class SpoolSource:
 
     active_spool_id() is Spoolman's active spool (None: none, or no Spoolman).
     in_ace(spool_id) says whether an ACE gate is assigned that spool.
+    take_from_ace(spool_id) drops that assignment: the roll moved to the
+    external holder.
+    clear_active() deactivates Spoolman's active spool.
     fetch(spool_id) returns the spool as a FilamentInfo, named like an ACE
     gate; None when Spoolman has no such spool; raises when it cannot answer.
     """
     active_spool_id: Callable[[], Optional[int]]
     in_ace: Callable[[int], bool]
+    take_from_ace: Callable[[int], None]
+    clear_active: Callable[[], None]
     fetch: Callable[[int], Awaitable[Optional[FilamentInfo]]]
 
 
@@ -158,14 +163,13 @@ class MmuBypass:
         # until reported: a model whose filament_hub has no ext_spool field
         # (only the KS1 is checked) never enters the mode.
         self._hub_ext_spool: bool = False
+        # Whether an ACE was connected at the last update; None before the first.
+        self._ace_connected: Optional[bool] = None
 
         # What the bypass shows while the external spool is in use. The
         # Spoolman active spool wins; without one, the printer's own external
         # spool setting. See filament.
         self._spool_id: Optional[int] = None
-        # An ACE gate's spool picked in Spoolman while in this mode: taken as
-        # the roll having moved to the external holder, so it is the bypass.
-        self._picked_ace_spool: Optional[int] = None
         self._spool_info: FilamentInfo = NO_FILAMENT
         self._ext_filament: FilamentInfo = NO_FILAMENT
         self._ext_filament_mtime: Optional[float] = None
@@ -209,19 +213,18 @@ class MmuBypass:
         active = self._hub_ext_spool and not ace_connected
         mode_changed = active != self.in_use
         present_changed = present != self.filament_present
+        ace_was_connected = self._ace_connected
+        self._ace_connected = ace_connected
 
         self.in_use = active
         self.filament_present = present
 
-        if not active:
-            # The ACE has its gates back; the next mode starts from Spoolman's
-            # active spool again, which is usually just the last ACE roll.
-            self._picked_ace_spool = None
         if mode_changed:
             logging.info(f"[mmu_ace] External spool mode {'on' if active else 'off'}")
             # Same reason as in _disable_ace: the next push must be a full
             # snapshot, not a diff against the other mode.
             self._reset_status_cache()
+            self._clear_other_feeds_spool(active, ace_was_connected)
         if active:
             # Refetched each time the mode turns on, so a rename or recolour in
             # Spoolman shows up; otherwise only retried after a failed fetch.
@@ -232,6 +235,25 @@ class MmuBypass:
         ext_changed = active and self._read_ext_filament()
 
         return mode_changed or (active and (present_changed or ext_changed))
+
+    def _clear_other_feeds_spool(self, active: bool, ace_was_connected: Optional[bool]) -> None:
+        """On a switch between the ACE and the external spool, deactivate the
+        spool that belonged to the other feed, so nothing is debited for it.
+
+        ACE off: the active spool is the last ACE roll loaded. ACE back: it is
+        the bypass pick; the next gate load sets the next one. Starting with no
+        ACE seen yet, only an ACE roll is cleared: anything else was picked for
+        the external spool before a Moonraker restart.
+        """
+        if active:
+            if ace_was_connected:
+                self._spools.clear_active()
+            elif ace_was_connected is None:
+                spool_id = self._active_spool_id()
+                if spool_id is not None and self._spools.in_ace(spool_id):
+                    self._spools.clear_active()
+        elif self._ace_connected:
+            self._spools.clear_active()
 
     def _read_ext_filament(self) -> bool:
         """Re-read EXT_FILAMENT_PATH if it changed. True when what it says changed."""
@@ -257,26 +279,21 @@ class MmuBypass:
 
     # Spoolman active spool
 
-    def _refresh_spool(self, refetch: bool = False, picked: bool = False) -> None:
+    def _active_spool_id(self) -> Optional[int]:
+        """Spoolman's active spool, or None."""
+        spool_id = self._spools.active_spool_id()
+        return spool_id if isinstance(spool_id, int) and spool_id > 0 else None
+
+    def _refresh_spool(self, refetch: bool = False) -> None:
         """Follow Spoolman's active spool for the bypass, fetching its details.
 
-        An ACE gate's spool is left out (loading a gate makes it the active
-        spool, so with the ACE off it is usually the last ACE roll) unless it
-        was picked while in this mode (picked=True, see on_active_spool_set).
+        An ACE gate's spool is left out: loading a gate makes it the active
+        spool, so with the ACE off it is usually the last ACE roll. Picked in
+        this mode, it moves off its gate first (see on_active_spool_set).
         """
-        spool_id = self._spools.active_spool_id()
-        if not isinstance(spool_id, int) or spool_id <= 0:
+        spool_id = self._active_spool_id()
+        if spool_id is not None and self._spools.in_ace(spool_id):
             spool_id = None
-        elif self._spools.in_ace(spool_id):
-            if picked and spool_id != self._picked_ace_spool:
-                logging.warning(f"[mmu_ace] Spool {spool_id} is assigned to an ACE gate but was "
-                                "picked in Spoolman with no ACE connected: using it as the "
-                                "external spool (the gate assignment is kept)")
-                self._picked_ace_spool = spool_id
-            if spool_id != self._picked_ace_spool:
-                spool_id = None
-        if spool_id != self._picked_ace_spool:
-            self._picked_ace_spool = None
 
         if spool_id != self._spool_id:
             self._spool_id = spool_id
@@ -303,7 +320,11 @@ class MmuBypass:
         if not self.in_use:
             return
         before = self.filament
-        self._refresh_spool(picked=True)
+        picked = self._active_spool_id()
+        if picked is not None and self._spools.in_ace(picked):
+            # The roll moved from the ACE to the external holder.
+            self._spools.take_from_ace(picked)
+        self._refresh_spool()
         if self.filament != before:
             self._push_status()
 
