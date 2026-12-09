@@ -56,5 +56,12 @@ assert_file_md5 $D/gkapi.original $TRUNC_MD5 "uninstall (.original=trunc): .orig
 case "$OUT" in *'/!\'*'.original'*) warned=yes ;; *) warned=no ;; esac
 assert_eq yes $warned "uninstall (.original=trunc): logs a /!\\ line about .original"
 
+# The restore fails (read-only /userdata): .original is the only stock copy left, keep it
+new_dir
+cp $WORK/patched $D/gkapi; cp $WORK/stock $D/gkapi.original
+OUT=$( mv() { return 1; }; cleanup 2>&1 )
+assert_file_md5 $D/gkapi $PATCHED_MD5 "uninstall (restore fails): gkapi still patched"
+assert_file_md5 $D/gkapi.original $STOCK_MD5 "uninstall (restore fails): stock .original kept"
+
 rm -rf $WORK
 finish

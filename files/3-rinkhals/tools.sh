@@ -426,7 +426,8 @@ cleanup_patched_binaries() {
         rm -f $gk_dir/$target.patch $gk_dir/$target.tmp
         [ -e $gk_dir/$target.original ] || continue
 
-        if [ -n "$stock_md5" ] && [ "$(file_md5 $gk_dir/$target.original)" = "$stock_md5" ]; then
+        # Only once $target itself is stock: if the restore failed, .original is the only stock copy left
+        if [ -n "$stock_md5" ] && [ "$(file_md5 $gk_dir/$target)" = "$stock_md5" ] && [ "$(file_md5 $gk_dir/$target.original)" = "$stock_md5" ]; then
             rm -f $gk_dir/$target.original
         else
             log "/!\ Keeping $gk_dir/$target.original, it doesn't match the stock firmware"
