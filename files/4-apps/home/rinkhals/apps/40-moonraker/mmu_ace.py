@@ -373,6 +373,7 @@ class MmuAce:
     gate: int = TOOL_GATE_UNKNOWN
     tool: int = TOOL_GATE_UNKNOWN
     loaded_gate: int = TOOL_GATE_UNKNOWN  # Track which gate is physically loaded in extruder
+    hub_reported_loaded: bool = False  # The hub has said what is loaded (current_filament) at least once
     ttg_map: List[int] = []
     num_toolchanges: int = 0
     last_tool: int = TOOL_GATE_UNKNOWN
@@ -1157,6 +1158,7 @@ class MmuAceController:
 
         if current_filament is None:
             return
+        self.ace.hub_reported_loaded = True
 
         if current_filament == "":
             if self.ace.loaded_gate != TOOL_GATE_UNKNOWN or was_loaded:
@@ -3006,11 +3008,12 @@ class MmuAcePatcher:
 
         # Only the loaded gate has filament in the hotend that needs melting.
         # Fluidd 1.38 offers Eject on every gate. Until the hub has reported
-        # what is loaded (filament.pos still unknown, e.g. just after a restart)
-        # any gate may be in the hotend, so heat then too.
+        # what is loaded (e.g. just after a restart) any gate may be in the
+        # hotend, so heat then too. Not filament.pos: MMU_SELECT sets it without
+        # anything being unloaded.
         is_loaded = gate == self.ace.loaded_gate
         hub_unknown = (self.ace.loaded_gate == TOOL_GATE_UNKNOWN
-                       and self.ace.filament.pos == FILAMENT_POS_UNKNOWN)
+                       and not self.ace.hub_reported_loaded)
 
         # Ensure extruder is heated to minimum temperature for retraction
         if (is_loaded or hub_unknown) and not await self._ensure_extruder_temp(gate):

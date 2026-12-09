@@ -1774,6 +1774,7 @@ class MmuEjectUnloadGateTests(AsyncControllerTestBase):
         ace = self.controller.ace
         ace.gate = 2
         ace.loaded_gate = self.module.TOOL_GATE_UNKNOWN
+        ace.hub_reported_loaded = False
         ace.filament.pos = self.module.FILAMENT_POS_UNKNOWN
 
         await self._eject(2)
@@ -1784,6 +1785,27 @@ class MmuEjectUnloadGateTests(AsyncControllerTestBase):
         ])
         self.assertEqual(ace.gate, 2)
         self.assertEqual(ace.filament.pos, self.module.FILAMENT_POS_UNKNOWN)
+
+    async def test_ejecting_after_a_select_before_the_hub_reports_still_heats(self):
+        # MMU_SELECT sets filament.pos to unloaded without unloading anything,
+        # so it must not count as the hub having said nothing is loaded.
+        ace = self.controller.ace
+        ace.gate = 1
+        ace.loaded_gate = self.module.TOOL_GATE_UNKNOWN
+        ace.hub_reported_loaded = False
+        ace.filament.pos = self.module.FILAMENT_POS_UNLOADED
+
+        await self._eject(1)
+
+        self.assertEqual(self.events[0], ("heat", 1))
+
+    def test_hub_report_marks_the_loaded_state_known(self):
+        ace = self.controller.ace
+        ace.hub_reported_loaded = False
+        self.controller._sync_loaded_gate_from_current_filament(None)
+        self.assertFalse(ace.hub_reported_loaded)
+        self.controller._sync_loaded_gate_from_current_filament("")
+        self.assertTrue(ace.hub_reported_loaded)
 
     async def test_unload_without_gate_unloads_the_loaded_gate(self):
         self._load(1)
