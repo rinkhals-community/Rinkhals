@@ -333,6 +333,14 @@ class MmuBypass:
         if self.filament != before:
             self._push_status()
 
+    def on_spoolman_status_changed(self, connected: bool) -> None:
+        """spoolman:spoolman_status_changed: Spoolman (re)connected, so fetch the
+        bypass spool again. Covers Spoolman coming up after the printer, when
+        nothing else triggers the retry while idle. _fetch_spool pushes the
+        status once the details arrive."""
+        if connected and self.in_use:
+            self._refresh_spool(refetch=True)
+
     async def _fetch_spool(self, spool_id: int) -> None:
         """Background task: fetch the bypass spool from Spoolman and show it."""
         try:

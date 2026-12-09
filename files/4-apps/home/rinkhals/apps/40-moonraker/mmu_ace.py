@@ -2538,6 +2538,11 @@ class MmuAcePatcher:
         self.server.register_event_handler(
             "spoolman:active_spool_set",
             lambda data: self.ace_controller.bypass.on_active_spool_set((data or {}).get("spool_id")))
+        # Spoolman coming up after the printer: fetch the bypass spool again.
+        self.server.register_event_handler(
+            "spoolman:spoolman_status_changed",
+            lambda data: self.ace_controller.bypass.on_spoolman_status_changed(
+                bool((data or {}).get("spoolman_connected"))))
 
         # Tracks the single in-flight auto-feed poller (issue #464). patch_print_data
         # runs inside kobra.py's network retry loop, so without tracking, a retried

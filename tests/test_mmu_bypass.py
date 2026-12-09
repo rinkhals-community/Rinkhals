@@ -579,6 +579,30 @@ class MmuAceBypassFilamentTests(ExternalSpoolControllerCase):
         self.assertEqual(calls, [23, 23])
         self.assertEqual(self._active().spool_id, 23)
 
+    async def test_spoolman_reconnecting_fetches_the_bypass_spool_again(self):
+        # Spoolman booting after the printer: nothing else changes while idle,
+        # so the reconnect is what brings the pick back.
+        spoolman = self.server.add_spoolman()
+        spoolman.spool_id = 23
+        calls = []
+
+        async def down_then_up(spool_id):
+            calls.append(spool_id)
+            if len(calls) == 1:
+                raise MODULE.SpoolmanUnavailable("down")
+            return _spool(23)
+        self.controller._matcher.get_spool = down_then_up
+        await self._update(ext_spool=1, filament_present=1)
+        await self._run_spawned()
+
+        self.controller.bypass.on_spoolman_status_changed(False)
+        self.assertEqual(self.spawned, [])
+        self.controller.bypass.on_spoolman_status_changed(True)
+        await self._run_spawned()
+
+        self.assertEqual(calls, [23, 23])
+        self.assertEqual(self._active().spool_id, 23)
+
     async def test_spoolman_edit_shows_after_the_mode_turns_on_again(self):
         spoolman = self.server.add_spoolman()
         spoolman.spool_id = 23
