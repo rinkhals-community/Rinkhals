@@ -131,6 +131,8 @@ func modelDisplayName(code string) string {
 		return "Anycubic Kobra 3 V2"
 	case "K3M":
 		return "Anycubic Kobra 3 Max"
+	case "K3MV2":
+		return "Anycubic Kobra 3 Max V2"
 	case "KS1":
 		return "Anycubic Kobra S1"
 	case "KS1M":

@@ -1514,6 +1514,7 @@ class RinkhalsUiApp(BaseApp):
             asset_group = {
                 'K2P': 'k2p-k3', 'K3': 'k2p-k3', 'K3V2': 'k2p-k3',
                 'K3M': 'k3m',
+                'K3MV2': 'k3m',
                 'KS1': 'ks1', 'KS1M': 'ks1',
             }.get((KOBRA_MODEL_CODE or '').strip().upper())
 

@@ -173,6 +173,9 @@ class PrinterInfo:
             elif model_id == '20029':
                 printer_info.model = 'Anycubic Kobra S1 Max'
                 printer_info.model_code = 'KS1M'
+            elif model_id == '20032':
+                printer_info.model = 'Anycubic Kobra 3 Max V2'
+                printer_info.model_code = 'K3MV2'
         except:
             return None
         
@@ -388,6 +391,7 @@ class Firmware:
         'K3V2': 'https://raw.githubusercontent.com/rinkhals-community/Rinkhals.Firmwares/refs/heads/main/manifests-anycubic/manifest-k3v2.json',
         'KS1': 'https://raw.githubusercontent.com/rinkhals-community/Rinkhals.Firmwares/refs/heads/main/manifests-anycubic/manifest-ks1.json',
         'K3M': 'https://raw.githubusercontent.com/rinkhals-community/Rinkhals.Firmwares/refs/heads/main/manifests-anycubic/manifest-k3m.json',
+        'K3MV2': 'https://raw.githubusercontent.com/rinkhals-community/Rinkhals.Firmwares/refs/heads/main/manifests-anycubic/manifest-k3mv2.json',
         'KS1M': 'https://raw.githubusercontent.com/rinkhals-community/Rinkhals.Firmwares/refs/heads/main/manifests-anycubic/manifest-ks1m.json',
     }
 
@@ -852,7 +856,7 @@ class BaseApp:
             self.modal_dialog.button_action.set_width(lv.dpx(160))
     
         # Leave an empty 24px gap at the top of K2P / K3 screen
-        if self.printer_info.model_code == 'K2P' or self.printer_info.model_code == 'K3' or self.printer_info.model_code == 'K3M' or self.printer_info.model_code == 'K3V2':
+        if self.printer_info.model_code == 'K2P' or self.printer_info.model_code == 'K3' or self.printer_info.model_code == 'K3M' or self.printer_info.model_code == 'K3V2' or self.printer_info.model_code == 'K3MV2':
             layer_bottom = lv.display_get_default().get_layer_bottom()
             #layer_bottom.set_style_bg_opa(lv.OPA.TRANSP, lv.STATE.DEFAULT)
             layer_bottom.set_style_bg_opa(lv.OPA.COVER, lv.STATE.DEFAULT)
@@ -1988,7 +1992,7 @@ class BaseApp:
             password = 'U2FsdGVkX19deTfqpXHZnB5GeyQ/dtlbHjkUnwgCi+w='
         elif self.printer_info.model_code == 'KS1' or self.printer_info.model_code == 'KS1M':
             password = 'U2FsdGVkX1+lG6cHmshPLI/LaQr9cZCjA8HZt6Y8qmbB7riY'
-        elif self.printer_info.model_code == 'K3M':
+        elif self.printer_info.model_code == 'K3M' or self.printer_info.model_code == 'K3MV2':
             password = '4DKXtEGStWHpPgZm8Xna9qluzAI8VJzpOsEIgd8brTLiXs8fLSu3vRx8o7fMf4h6'
             
         if system('rm -rf /useremain/update_swu') != 0:

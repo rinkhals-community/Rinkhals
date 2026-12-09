@@ -145,6 +145,9 @@ class CheckUpdateProgram:
             elif model_code == 'K3M':
                 self.model_id = '20026'
                 self.firmware_version = '2.4.6.5'
+            elif model_code == 'K3MV2':
+                self.model_id = '20032'
+                self.firmware_version = '1.0.5.2'
             elif model_code == 'K3V2':
                 self.model_id = '20027'
                 self.firmware_version = '1.0.5.8'

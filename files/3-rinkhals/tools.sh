@@ -56,6 +56,9 @@ elif [ "$KOBRA_MODEL_ID" == "20027" ]; then
 elif [ "$KOBRA_MODEL_ID" == "20029" ]; then
     export KOBRA_MODEL="Anycubic Kobra S1 Max"
     export KOBRA_MODEL_CODE=KS1M
+elif [ "$KOBRA_MODEL_ID" == "20032" ]; then
+    export KOBRA_MODEL="Anycubic Kobra 3 Max V2"
+    export KOBRA_MODEL_CODE=K3MV2
 fi
 
 read_first_line KOBRA_VERSION /useremain/dev/version
@@ -119,6 +122,7 @@ is_supported_firmware() {
     [ "$KOBRA_MODEL_CODE" = "K3M" ] && [ "$KOBRA_VERSION" = "2.5.1.7" ] && SUPPORTED=1
     [ "$KOBRA_MODEL_CODE" = "K3M" ] && [ "$KOBRA_VERSION" = "2.5.1.3" ] && SUPPORTED=1
     [ "$KOBRA_MODEL_CODE" = "K3M" ] && [ "$KOBRA_VERSION" = "2.5.2.8" ] && SUPPORTED=1
+    [ "$KOBRA_MODEL_CODE" = "K3MV2" ] && [ "$KOBRA_VERSION" = "1.0.5.2" ] && SUPPORTED=1
     [ "$KOBRA_MODEL_CODE" = "K3" ] && [ "$KOBRA_VERSION" = "2.4.6.4" ] && SUPPORTED=1
     [ "$KOBRA_MODEL_CODE" = "K3" ] && [ "$KOBRA_VERSION" = "2.4.6.7" ] && SUPPORTED=1
     [ "$KOBRA_MODEL_CODE" = "K3" ] && [ "$KOBRA_VERSION" = "2.4.5" ] && SUPPORTED=1
@@ -136,7 +140,7 @@ get_swu_password() {
     case "${1:-$KOBRA_MODEL_CODE}" in
         K2P|K3|K3V2) echo "U2FsdGVkX19deTfqpXHZnB5GeyQ/dtlbHjkUnwgCi+w=" ;;
         KS1|KS1M)    echo "U2FsdGVkX1+lG6cHmshPLI/LaQr9cZCjA8HZt6Y8qmbB7riY" ;;
-        K3M)         echo "4DKXtEGStWHpPgZm8Xna9qluzAI8VJzpOsEIgd8brTLiXs8fLSu3vRx8o7fMf4h6" ;;
+        K3M|K3MV2)         echo "4DKXtEGStWHpPgZm8Xna9qluzAI8VJzpOsEIgd8brTLiXs8fLSu3vRx8o7fMf4h6" ;;
     esac
 }
 install_swu() {

@@ -23,7 +23,7 @@ if [ "$KOBRA_MODEL_CODE" = "KS1" ] || [ "$KOBRA_MODEL_CODE" = "KS1M" ]; then
     SCALE="0.75"
     TRANSPOSE="vflip,hflip"
     FILTER="[0:v] drawbox=x=0:y=0:w=iw:h=ih:t=fill:c=black"
-elif [ "$KOBRA_MODEL_CODE" = "K3M" ]; then
+elif [ "$KOBRA_MODEL_CODE" = "K3M" ] || [ "$KOBRA_MODEL_CODE" = "K3MV2" ]; then
     SCALE="0.5"
     TRANSPOSE="transpose=2"
     FILTER="[0:v] drawbox=x=24:y=0:w=iw-24:h=ih:t=fill:c=black"
