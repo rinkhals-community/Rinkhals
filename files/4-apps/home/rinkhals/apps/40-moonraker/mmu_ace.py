@@ -1034,6 +1034,10 @@ class MmuAceController:
             except Exception as e:
                 logging.warning(f"[mmu_ace] Re-reading the ACE after reconnect failed: {e}")
                 continue
+            # A disconnect pushed while the query was in flight wins over its older answer,
+            # which would otherwise re-enable the ACE with stale gates
+            if not self.ace.enabled:
+                return
             if not self._has_filament_hub_data(result):
                 # Gone again. The push path disables it; nothing to rebuild here.
                 return
