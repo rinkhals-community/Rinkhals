@@ -9,6 +9,7 @@ imports, so it is testable on its own (tests/test_mmu_ace_sku.py).
 
 import logging
 import re
+from enum import StrEnum
 
 from typing import Optional
 
@@ -111,7 +112,25 @@ _SKU_COLOR_MAP = {
 # here, including ones added in later releases) or "off" (none, the default).
 # The formats cannot overlap - OS- then digits, SM then digits, and a SKU with an
 # H and a dash - so at most one of them reads any SKU.
-SKU_ID_FORMATS = ("openspool", "spoolkid_ac", "anycubic_style")
+class SkuIdFormat(StrEnum):
+    """A SKU format that carries a Spoolman spool ID.
+
+    The value is the name sku_spool_id takes and the regex group in
+    _SPOOL_ID_SKU that holds the format's digits. StrEnum, so a member still
+    equals and prints as that name.
+    """
+    OPENSPOOL = "openspool"
+    SPOOLKID_AC = "spoolkid_ac"
+    ANYCUBIC_STYLE = "anycubic_style"
+
+
+class SkuIdSetting(StrEnum):
+    """Words sku_spool_id takes besides format names."""
+    OFF = "off"  # no format (the default)
+    ALL = "all"  # every format, including ones added in later releases
+
+
+SKU_ID_FORMATS = tuple(SkuIdFormat)
 
 # Older ACE firmware reports the payload's "protocol" field as the SKU, so
 # this is what an OpenSpool tag looks like there: the same for every roll.
@@ -128,9 +147,9 @@ NON_IDENTIFYING_SKUS = frozenset({"OPENSPOOL"})
 # - anycubic_style: <vendor>H<filament>-<digits> on tags written by hand; the H
 #   format is checked apart, by split_sku_code, so the code part is captured whole.
 _SPOOL_ID_SKU = re.compile(
-    r"OS-(?P<openspool>[0-9]+)"
-    r"|SM(?P<spoolkid_ac>[0-9]+)"
-    r"|(?P<code>[^-]+)-(?P<anycubic_style>[0-9]+)")
+    rf"OS-(?P<{SkuIdFormat.OPENSPOOL}>[0-9]+)"
+    rf"|SM(?P<{SkuIdFormat.SPOOLKID_AC}>[0-9]+)"
+    rf"|(?P<code>[^-]+)-(?P<{SkuIdFormat.ANYCUBIC_STYLE}>[0-9]+)")
 # Largest ID read from a SKU; beyond a 32-bit row ID it is a UID, not a spool.
 MAX_SPOOL_ID = 2**31 - 1
 
@@ -149,23 +168,19 @@ def parse_sku_id_formats(setting) -> frozenset:
         return frozenset()
     if not isinstance(setting, str):
         names = (str(name).strip().lower() for name in setting)
-        return frozenset(name for name in names if name in SKU_ID_FORMATS)
+        return frozenset(SkuIdFormat(name) for name in names if name in SKU_ID_FORMATS)
     formats = set()
     for name in setting.split(","):
         name = name.strip().lower()
-        if not name or name == "off":
+        if not name or name == SkuIdSetting.OFF:
             continue
-        if name == "all":
+        if name == SkuIdSetting.ALL:
             formats.update(SKU_ID_FORMATS)
         elif name in SKU_ID_FORMATS:
-            formats.add(name)
-        elif name == "serial":
-            # The old single value: say what it became rather than just "unknown".
-            logging.warning("[mmu_ace] sku_spool_id 'serial' was split into named formats "
-                            "and is ignored; use 'openspool, anycubic_style' for what it read")
+            formats.add(SkuIdFormat(name))
         else:
             logging.warning(f"[mmu_ace] Ignoring sku_spool_id format '{name}'. "
-                            f"Valid: off, all, {', '.join(SKU_ID_FORMATS)}")
+                            f"Valid: {SkuIdSetting.OFF}, {SkuIdSetting.ALL}, {', '.join(SKU_ID_FORMATS)}")
     return frozenset(formats)
 
 
@@ -375,8 +390,8 @@ class SkuFormat:
         found = _SPOOL_ID_SKU.fullmatch(sku)
         if found is None:
             return None
-        sku_format = found.lastgroup
-        if sku_format == "anycubic_style":
+        sku_format = SkuIdFormat(found.lastgroup)
+        if sku_format is SkuIdFormat.ANYCUBIC_STYLE:
             split = split_sku_code(found.group("code"))
             if split is None or split[0] in STOCK_ANYCUBIC_VENDOR_CODES:
                 return None

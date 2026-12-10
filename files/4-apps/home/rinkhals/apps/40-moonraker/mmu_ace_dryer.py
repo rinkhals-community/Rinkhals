@@ -86,6 +86,8 @@ class MmuAceDryer:
     send_request(method, params) sends a filament_hub/* request to GoKlipper.
     arg_int(name, args, default) reads an integer G-code argument.
     error(message) builds the exception an endpoint raises.
+    refuse(command) answers a G-code command that can't run now (external
+    spool in use) and returns True; by default nothing is refused.
 
     Settings come from [mmu_ace]: temperature_sensor (default true) and
     humidity_sensor (default false) pick the published objects; dryer_duration
@@ -98,6 +100,7 @@ class MmuAceDryer:
         send_request: Callable[[str, dict], Awaitable[Any]],
         arg_int: Callable[..., int],
         error: Callable[[str], Exception] = RuntimeError,
+        refuse: Optional[Callable[[str], Awaitable[bool]]] = None,
         temperature_sensor: bool = True,
         humidity_sensor: bool = False,
         dryer_duration: int = DEFAULT_DRYER_DURATION,
@@ -106,6 +109,7 @@ class MmuAceDryer:
         self._send_request = send_request
         self._arg_int = arg_int
         self._error = error
+        self._refuse = refuse
         self.temperature_sensors_enabled = temperature_sensor
         self.humidity_sensors_enabled = humidity_sensor
         self.dryer_duration = dryer_duration
@@ -137,6 +141,9 @@ class MmuAceDryer:
         mmuN, UNIT=N and the id sent to the hub are all this number."""
         units = getattr(self._get_ace(), "units", None) or []
         return [getattr(unit, "id", index) for index, unit in enumerate(units)]
+
+    async def _refused(self, command: str) -> bool:
+        return self._refuse is not None and await self._refuse(command)
 
     def _is_connected(self, command: str, unit: int) -> bool:
         """True if an ACE with hub id `unit` is connected; warns otherwise."""
@@ -273,6 +280,8 @@ class MmuAceDryer:
         TEMP is optional and defaults to 45°C (suitable for PLA).
         Use 55°C for PETG, 65°C for ABS.
         """
+        if await self._refused("MMU_DRYER_START"):
+            return None
         unit = self._arg_int("UNIT", args, default=0)
         duration = self._arg_int("DURATION", args, default=self.dryer_duration)  # minutes
         temp = self._arg_int("TEMP", args, default=DEFAULT_DRYER_TEMP)
@@ -295,6 +304,8 @@ class MmuAceDryer:
 
     async def on_gcode_dryer_stop(self, args: dict[str, str | None], delegate):
         """Stop dryer: MMU_DRYER_STOP UNIT=0"""
+        if await self._refused("MMU_DRYER_STOP"):
+            return None
         unit = self._arg_int("UNIT", args, default=0)
         if not self._is_connected("MMU_DRYER_STOP", unit):
             return
@@ -307,6 +318,8 @@ class MmuAceDryer:
 
     async def on_gcode_dryer_fan_speed(self, args: dict[str, str | None], delegate):
         """Adjust fan: MMU_DRYER_FAN_SPEED UNIT=0 SPEED=4000"""
+        if await self._refused("MMU_DRYER_FAN_SPEED"):
+            return None
         unit = self._arg_int("UNIT", args, default=0)
         speed = self._arg_int("SPEED", args)
         if not self._is_connected("MMU_DRYER_FAN_SPEED", unit):

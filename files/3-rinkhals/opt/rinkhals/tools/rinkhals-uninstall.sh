@@ -28,11 +28,28 @@ if [ -e /useremain/rinkhals/.current/stop.sh ]; then
     /useremain/rinkhals/.current/stop.sh
 fi
 
+# Put the stock gkapi/K3SysUi back and remove the patched copies, while the patch scripts still exist.
+# This script comes from the installer, but tools.sh is the installed version's, which may predate
+# cleanup_patched_binaries. Run it in a subshell so a damaged tools.sh can't end the uninstall
+if [ -f /useremain/rinkhals/.current/tools.sh ]; then
+    (
+        . /useremain/rinkhals/.current/tools.sh
+        if type cleanup_patched_binaries > /dev/null 2>&1; then
+            PATCHES=/useremain/rinkhals/.current/opt/rinkhals/patches
+            cleanup_patched_binaries /userdata/app/gk \
+                gkapi "$(stock_md5_of $PATCHES/gkapi.${KOBRA_MODEL_CODE}_${KOBRA_VERSION}.sh)" \
+                K3SysUi "$(stock_md5_of $PATCHES/K3SysUi.${KOBRA_MODEL_CODE}_${KOBRA_VERSION}.sh)"
+        fi
+    )
+fi
+
+# Never the stock binary, safe to remove whatever version was installed
+rm -f /userdata/app/gk/gkapi.patch /userdata/app/gk/K3SysUi.patch /userdata/app/gk/gkapi.tmp /userdata/app/gk/K3SysUi.tmp
+
 # Delete Rinkhals completely
 rm -rf /useremain/rinkhals 2> /dev/null
 rm -rf /useremain/home/rinkhals 2> /dev/null
 rm -rf /useremain/home/root 2> /dev/null
-rm -rf /userdata/app/gk/K3SysUi.patch 2> /dev/null
 
 sed -i '/# Rinkhals\/begin/,/# Rinkhals\/end/d' /userdata/app/gk/start.sh
 if [ -f /userdata/app/gk/restart_k3c.sh ]; then
