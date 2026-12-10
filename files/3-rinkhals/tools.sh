@@ -383,18 +383,18 @@ swap_in_patched_binary() {
     sync
 }
 # Puts $2.original back at $1/$2 and keeps the patched binary as $2.patch
+# The patched binary is running at this point, so it has to be renamed, not hardlinked and replaced:
+# replacing its path makes /proc/<pid>/exe read "<path> (deleted)", and the K2 Pro screen (Qt
+# applicationDirPath) then can't find config/para.cfg and shows the setup wizard on every boot (#285).
+# A power cut between the two mv is recovered by restore_stock_binary
 swap_back_stock_binary() {
     local dir=$1 target=$2
 
     [ -f $dir/$target.original ] || return 1
 
     rm -f $dir/$target.patch
-    if ln -f $dir/$target $dir/$target.patch 2> /dev/null; then
-        mv -f $dir/$target.original $dir/$target
-    else
-        mv $dir/$target $dir/$target.patch
-        mv $dir/$target.original $dir/$target
-    fi
+    mv $dir/$target $dir/$target.patch
+    mv $dir/$target.original $dir/$target
     sync
 }
 # Restores the stock binaries in $1, given as pairs of name and stock MD5 ($2 $3 ...). A name without
