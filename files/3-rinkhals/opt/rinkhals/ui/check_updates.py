@@ -7,6 +7,7 @@ import json
 import paho.mqtt.client as mqtt
 import urllib.parse
 import time
+import threading
 import ssl
 import uuid
 import traceback
@@ -16,6 +17,7 @@ import base64
 # How long to wait for Anycubic's answer to the version report. A broker that
 # accepts the connection but never replies would otherwise hang the check
 MQTT_TIMEOUT_SECONDS = 20
+MQTT_STOP_GRACE_SECONDS = 1
 
 
 def md5(input: str) -> str:
@@ -234,11 +236,16 @@ class CheckUpdateProgram:
             while self.mqtt_result is None and self.mqtt_error is None and time.monotonic() < deadline:
                 time.sleep(0.1)
         finally:
-            self.cloud_client.loop_stop()
             try:
                 self.cloud_client.disconnect()
             except Exception:
                 pass
+            # loop_stop() joins paho's loop thread with no timeout, and a DNS
+            # lookup on that thread can hang. Stop it from a side thread and
+            # wait only briefly: the loop thread is a daemon
+            stopper = threading.Thread(target=self.cloud_client.loop_stop, daemon=True)
+            stopper.start()
+            stopper.join(MQTT_STOP_GRACE_SECONDS)
 
         if self.mqtt_result is None and self.mqtt_error is None:
             self.mqtt_error = 'Timed out waiting for Anycubic OTA response'

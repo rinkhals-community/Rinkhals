@@ -350,13 +350,16 @@ class Rinkhals:
                         break
                 return versions
             else:
-                logging.warning(f'Failed to fetch releases: {response.status_code}')
-                return []
+                raise RuntimeError(f'Failed to fetch releases: {response.status_code}')
         except Exception as e:
+            # Raise, so the list can say it failed instead of showing no versions
             logging.error(f'Error listing Rinkhals versions: {e}')
-            return []
+            raise
     def get_latest_version(include_test=False):
-        return (Rinkhals.get_available_versions(include_test=include_test, limit=1) or [None])[0]
+        try:
+            return (Rinkhals.get_available_versions(include_test=include_test, limit=1) or [None])[0]
+        except Exception:
+            return None  # Unknown, already logged
 
 
 ################
@@ -414,7 +417,10 @@ class Firmware:
             if not result:
                 current_version = Firmware.get_current_version()
 
-                available_versions = Firmware.get_available_versions()
+                try:
+                    available_versions = Firmware.get_available_versions()
+                except Exception:
+                    available_versions = []  # Still report the current version as the latest
                 matching_version = ([ v for v in available_versions if v.version == current_version] or [None])[0]
                 if matching_version:
                     return matching_version
@@ -460,8 +466,7 @@ class Firmware:
             }
             response = requests.get(manifest_url, timeout=5, headers=headers)
             if response.status_code != 200:
-                logging.warning(f'Failed to fetch firmware manifest: {response.status_code}')
-                return versions
+                raise RuntimeError(f'Failed to fetch firmware manifest: {response.status_code}')
             
             manifest = json.loads(response.text)
             manifest_entries = sorted(manifest.get('firmwares', []), key=lambda e: e.get('version', ''), reverse=True)
@@ -482,8 +487,9 @@ class Firmware:
                 versions.append(version)
             return versions
         except Exception as e:
+            # Raise, so the list can say it failed instead of showing no versions
             logging.error(f'Error fetching firmware versions: {e}')
-            return []
+            raise
 
 
 ################
@@ -1006,12 +1012,10 @@ class BaseApp:
         icon_back.set_text('')
         icon_back.add_event_cb(lambda e: self.show_screen(self.screen_main), lv.EVENT_CODE.CLICKED, None)
 
-        def refresh_ota(e):
-            self.show_screen(self.screen_ota)
-            self.show_ota(True)
-
+        # The icon is on this screen, so it's already shown: show_screen would
+        # run show_ota() too and start a second check
         icon_refresh = lvr.button_icon(title_bar)
-        icon_refresh.add_event_cb(refresh_ota, lv.EVENT_CODE.CLICKED, None)
+        icon_refresh.add_event_cb(lambda e: self.show_ota(True), lv.EVENT_CODE.CLICKED, None)
         icon_refresh.set_text('')
         icon_refresh.set_align(lv.ALIGN.RIGHT_MID)
         self.screen_ota.icon_refresh = icon_refresh
