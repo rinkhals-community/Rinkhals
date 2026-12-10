@@ -492,6 +492,27 @@ class KobraMmuObjectStrippingTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('gcode_macro _MMU_SOFTWARE_VARS', captured['objects'])
         self.assertIn('toolhead', captured['objects'])
 
+    async def test_patcher_heaters_stripped_when_goklipper_running(self):
+        def patcher(status, is_subscription_update=False, requested=None):
+            heaters = status["heaters"]
+            heaters["available_heaters"].append("heater_generic mmu0")
+            heaters["available_sensors"].extend(["heater_generic mmu0", "temperature_sensor mmu0_humidity"])
+            return status
+        self.kobra.status_patchers = [patcher]
+        captured = await self._install_fake_and_patch(goklipper_pid=12345)
+
+        web_request = FakeObjectsWebRequest(
+            "objects/subscribe",
+            {"objects": {"heater_generic mmu0": None, "temperature_sensor mmu0_humidity": None,
+                         "heater_generic chamber": None, "extruder": None}},
+        )
+        await self.klippy_connection_module.KlippyConnection._request_standard(None, web_request)
+
+        self.assertNotIn('heater_generic mmu0', captured['objects'])
+        self.assertNotIn('temperature_sensor mmu0_humidity', captured['objects'])
+        self.assertIn('heater_generic chamber', captured['objects'])
+        self.assertIn('extruder', captured['objects'])
+
     async def test_mmu_objects_not_stripped_when_goklipper_not_running(self):
         captured = await self._install_fake_and_patch(goklipper_pid=None)
 

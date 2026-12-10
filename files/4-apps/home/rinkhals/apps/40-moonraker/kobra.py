@@ -1870,6 +1870,15 @@ class Kobra:
                     args['objects'].pop('mmu', None)
                     args['objects'].pop('mmu_machine', None)
                     args['objects'].pop(MMU_SOFTWARE_VARS_OBJECT, None)
+                    # Same for the heaters our status patchers add (mmu_ace's
+                    # heater_generic mmuN): patch_status adds them back
+                    if any(name.startswith(('heater_generic ', 'temperature_sensor '))
+                           for name in args['objects']):
+                        try:
+                            for name in self._heater_names_added_by_patchers():
+                                args['objects'].pop(name, None)
+                        except Exception as e:
+                            logging.warning(f'[Kobra] Could not list patcher heaters: {e!r}')
 
                 return await original__request_standard(me, web_request, timeout)
             return _request_standard
