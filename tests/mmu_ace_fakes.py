@@ -329,7 +329,9 @@ class DummyServer:
 def _ensure_package(name: str):
     if name not in sys.modules:
         package = types.ModuleType(name)
-        package.__path__ = []
+        # A real search path, so a sibling missing from SIBLING_MODULES (or one
+        # imported by a sibling) still resolves instead of raising ImportError.
+        package.__path__ = [str(MODULE_PATH.parent)] if name.endswith(".components") else []
         sys.modules[name] = package
     return sys.modules[name]
 
