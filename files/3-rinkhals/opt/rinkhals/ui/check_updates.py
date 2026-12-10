@@ -5,12 +5,17 @@ import subprocess
 import hashlib
 import json
 import paho.mqtt.client as mqtt
-import urllib
+import urllib.parse
 import time
 import ssl
 import uuid
 import traceback
 import base64
+
+
+# How long to wait for Anycubic's answer to the version report. A broker that
+# accepts the connection but never replies would otherwise hang the check
+MQTT_TIMEOUT_SECONDS = 20
 
 
 def md5(input: str) -> str:
@@ -167,6 +172,11 @@ class CheckUpdateProgram:
         self.mqtt_error = None
 
         def mqtt_on_connect(client, userdata, connect_flags, reason_code, properties):
+            if reason_code.is_failure:
+                self.mqtt_error = f'Anycubic MQTT server refused the connection: {reason_code}'
+                self.cloud_client.disconnect()
+                return
+
             self.cloud_client.subscribe(f'anycubic/anycubicCloud/v1/+/printer/{self.model_id}/{self.cloud_device_id}/ota')
             
             payload = {
@@ -190,11 +200,15 @@ class CheckUpdateProgram:
             self.mqtt_error = 'Failed to connect to Anycubic MQTT server'
             self.cloud_client.disconnect()
         def mqtt_on_message(client, userdata, msg):
-            ota = msg.payload.decode("utf-8")
-            ota = json.loads(ota)
-            data = ota.get('data') if ota else None
-
-            self.mqtt_result = json.dumps(data) if data else ''
+            # An exception here would kill paho's loop thread and turn into a
+            # timeout, so report it instead
+            try:
+                ota = msg.payload.decode("utf-8")
+                ota = json.loads(ota)
+                data = ota.get('data') if ota else None
+                self.mqtt_result = json.dumps(data) if data else ''
+            except Exception as e:
+                self.mqtt_error = f'Invalid Anycubic OTA response: {e}'
             self.cloud_client.disconnect()
 
         mqtt_broker_endpoint = urllib.parse.urlparse(mqtt_broker)
@@ -210,8 +224,24 @@ class CheckUpdateProgram:
         self.cloud_client.on_message = mqtt_on_message
 
         self.cloud_client.username_pw_set(mqtt_username, mqtt_password)
-        self.cloud_client.connect(mqtt_broker_endpoint.hostname, mqtt_broker_endpoint.port or 1883)
-        self.cloud_client.loop_forever()
+        # Connect on the loop thread, so a DNS lookup or handshake that hangs
+        # is covered by the timeout too
+        self.cloud_client.connect_async(mqtt_broker_endpoint.hostname, mqtt_broker_endpoint.port or 1883)
+
+        deadline = time.monotonic() + MQTT_TIMEOUT_SECONDS
+        self.cloud_client.loop_start()
+        try:
+            while self.mqtt_result is None and self.mqtt_error is None and time.monotonic() < deadline:
+                time.sleep(0.1)
+        finally:
+            self.cloud_client.loop_stop()
+            try:
+                self.cloud_client.disconnect()
+            except Exception:
+                pass
+
+        if self.mqtt_result is None and self.mqtt_error is None:
+            self.mqtt_error = 'Timed out waiting for Anycubic OTA response'
 
         return (self.mqtt_result, self.mqtt_error)
         
