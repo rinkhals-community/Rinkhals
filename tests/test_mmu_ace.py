@@ -4224,32 +4224,47 @@ class MmuAcePackagingTests(unittest.TestCase):
     boot that never finishes, leaving .disable-rinkhals behind. Cheap to check.
     """
 
+    SCRIPTS = ("moonraker.sh", "app.sh")
+
+    @staticmethod
+    def _sibling_imports(text):
+        return re.findall(r"^from \.(\w+) import", text, re.MULTILINE)
+
     def test_every_sibling_import_is_copied_by_moonraker_sh(self):
         app_dir = MODULE_PATH.parent
         source = MODULE_PATH.read_text(encoding="utf-8-sig")
-        script = (app_dir / "moonraker.sh").read_text()
 
-        def sibling_imports(text):
-            return re.findall(r"^from \.(\w+) import", text, re.MULTILINE)
-
-        siblings = sibling_imports(source)
+        siblings = self._sibling_imports(source)
         self.assertTrue(siblings, "expected mmu_ace.py to import sibling modules")
         # Followed down: a sibling's own sibling imports must be copied too.
         for name in siblings:
             path = app_dir / f"{name}.py"
             if path.is_file():
-                siblings += [n for n in sibling_imports(path.read_text(encoding="utf-8-sig"))
+                siblings += [n for n in self._sibling_imports(path.read_text(encoding="utf-8-sig"))
                              if n not in siblings]
 
-        for name in siblings:
-            with self.subTest(module=name):
-                self.assertTrue(
-                    (app_dir / f"{name}.py").is_file(),
-                    f"{name}.py is imported but does not exist")
-                self.assertIn(
-                    f"components/{name}.py", script,
-                    f"{name}.py is imported (by mmu_ace.py or a sibling) but moonraker.sh "
-                    f"never copies it into Moonraker's components directory")
+        for script_name in self.SCRIPTS:
+            script = (app_dir / script_name).read_text()
+            for name in siblings:
+                with self.subTest(script=script_name, module=name):
+                    self.assertTrue(
+                        (app_dir / f"{name}.py").is_file(),
+                        f"{name}.py is imported but does not exist")
+                    self.assertIn(
+                        f"components/{name}.py", script,
+                        f"{name}.py is imported (by mmu_ace.py or a sibling) but {script_name} "
+                        f"never copies it into Moonraker's components directory")
+
+    def test_every_mmu_module_is_copied_by_both_scripts(self):
+        """Also catches a sibling that is only imported by another sibling."""
+        app_dir = MODULE_PATH.parent
+        modules = sorted(p.stem for p in app_dir.glob("mmu_*.py"))
+        self.assertIn("mmu_ace", modules)
+        for script_name in self.SCRIPTS:
+            script = (app_dir / script_name).read_text()
+            for name in modules:
+                with self.subTest(script=script_name, module=name):
+                    self.assertIn(f"components/{name}.py", script)
 
 
 class MmuAceSpoolmanQueryScalingTests(MatcherTestBase):
