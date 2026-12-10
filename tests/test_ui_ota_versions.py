@@ -530,17 +530,28 @@ class InstallAndUpdatesScreenTests(OtaScreenTestCase):
 
         self.assertEqual(firmware_latest.calls, 1)
 
-    def test_no_network_shows_latest_rinkhals_as_unknown(self):
-        screen = self.app.screen_ota
-        with mock.patch.dict(sys.modules, {'requests': NetworkDown()}), \
+    def show_ota_with(self, requests):
+        with mock.patch.dict(sys.modules, {'requests': requests}), \
                 mock.patch.object(common.PrinterInfo, 'get', lambda: printer()), \
                 mock.patch.object(common.Firmware, 'get_latest_version', lambda: None), \
                 mock.patch('logging.error'), mock.patch('threading.excepthook'):
             self.app.show_ota(True)
             self.join_refreshes()
 
-        self.assertEqual(screen.label_rinkhals_latest_value.text, '?')
+    def test_no_network_shows_latest_rinkhals_as_error_like_anycubic(self):
+        screen = self.app.screen_ota
+        self.show_ota_with(NetworkDown())
+
+        self.assertEqual(screen.label_rinkhals_latest_value.text, 'Error')
+        self.assertEqual(screen.label_firmware_latest_value.text, 'Error')
         self.assertFalse(screen.button_rinkhals_refresh.disabled)
+
+    def test_no_release_for_this_model_shows_latest_rinkhals_as_unknown(self):
+        # GitHub answers, but no release has an update for this printer
+        no_releases = mock.Mock(get=lambda *a, **k: mock.Mock(status_code=200, json=lambda: []))
+        self.show_ota_with(no_releases)
+
+        self.assertEqual(self.app.screen_ota.label_rinkhals_latest_value.text, '?')
 
     def test_failed_check_still_frees_the_icon_and_its_button(self):
         # Fails at the first step, so everything after it is skipped too

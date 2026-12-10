@@ -356,10 +356,8 @@ class Rinkhals:
             logging.error(f'Error listing Rinkhals versions: {e}')
             raise
     def get_latest_version(include_test=False):
-        try:
-            return (Rinkhals.get_available_versions(include_test=include_test, limit=1) or [None])[0]
-        except Exception:
-            return None  # Unknown, already logged
+        # None: no release for this printer. Raises when the check fails
+        return (Rinkhals.get_available_versions(include_test=include_test, limit=1) or [None])[0]
 
 
 ################
@@ -1408,14 +1406,21 @@ class BaseApp:
                     self.screen_ota.label_rinkhals_current_value.set_text('Not found')
                 lv.unlock()
 
+                # A failed check says Error, like the Anycubic one; ? only
+                # when there's no release for this printer
+                failed = False
                 if force or not self.cache_rinkhals_latest:
-                    self.cache_rinkhals_latest = Rinkhals.get_latest_version()
+                    try:
+                        self.cache_rinkhals_latest = Rinkhals.get_latest_version()
+                    except Exception:
+                        self.cache_rinkhals_latest = None  # Logged by the fetcher
+                        failed = True
 
                 lv.lock()
                 if self.cache_rinkhals_latest:
                     self.screen_ota.label_rinkhals_latest_value.set_text(self.cache_rinkhals_latest.version)
                 else:
-                    self.screen_ota.label_rinkhals_latest_value.set_text('?')
+                    self.screen_ota.label_rinkhals_latest_value.set_text('Error' if failed else '?')
                 lv.unlock()
             finally:
                 lv.lock()
