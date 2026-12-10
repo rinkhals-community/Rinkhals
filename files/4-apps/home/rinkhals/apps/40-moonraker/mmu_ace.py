@@ -3032,7 +3032,8 @@ class MmuAcePatcher:
         """Manual unload filament: MMU_UNLOAD [GATE=0] [LENGTH=100] [SPEED=20]
 
         Uses GoKlipper's UNWIND_FILAMENT or UNWIND_ALL_FILAMENT G-code command internally.
-        Automatically heats extruder to min_extrude_temp if needed.
+        Heats the extruder and resets the MMU state only when the unloaded gate is
+        the one loaded in the extruder; any other gate is just unwound.
         If GATE not specified, unloads the loaded gate; only when no gate is known
         to be loaded does it fall back to UNWIND_ALL_FILAMENT (all gates).
         """
@@ -3165,8 +3166,15 @@ class MmuAcePatcher:
 
             return None  # Don't execute original command
 
+        # As for MMU_EJECT: only the loaded gate has filament in the hotend, so
+        # only it needs heating and only unloading it leaves the MMU unloaded.
+        # Until the hub has reported what is loaded, any gate may be, so heat.
+        is_loaded = gate == self.ace.loaded_gate
+        hub_unknown = (self.ace.loaded_gate == TOOL_GATE_UNKNOWN
+                       and not self.ace.hub_reported_loaded)
+
         # Ensure extruder is heated to gate-specific temperature
-        if not await self._ensure_extruder_temp(gate):
+        if (is_loaded or hub_unknown) and not await self._ensure_extruder_temp(gate):
             message = "MMU_UNLOAD: Extruder temperature check failed - aborting"
             logging.error(message)
             await self._send_gcode_response(message)
@@ -3183,20 +3191,21 @@ class MmuAcePatcher:
             # Send directly to GoKlipper via G-code
             await self.ace_controller.printer.send_gcode(gcode)
 
-            # Reset MMU status after unload
-            self.ace.gate = -1
-            self.ace.tool = -1
-            self.ace.loaded_gate = TOOL_GATE_UNKNOWN  # No gate loaded anymore
-            self.ace.filament.pos = FILAMENT_POS_UNLOADED
-            self.ace_controller._handle_status_update(force=True)
+            message = f"MMU_UNLOAD: Unloading {length}mm from gate {gate} (index {local_index}) at {speed}mm/s completed"
+            if is_loaded:
+                # Reset MMU status after unloading the loaded gate
+                self.ace.gate = -1
+                self.ace.tool = -1
+                self.ace.loaded_gate = TOOL_GATE_UNKNOWN  # No gate loaded anymore
+                self.ace.filament.pos = FILAMENT_POS_UNLOADED
+                self.ace_controller._handle_status_update(force=True)
 
-            # loaded_gate was just cleared here, so the loaded-gate sync will see
-            # no change when the hub reports the empty toolhead and will not
-            # fire. Stop Spoolman debiting the unloaded spool now, as MMU_LOAD
-            # activates its own.
-            await self.ace_controller._activate_spoolman_for_gate(TOOL_GATE_UNKNOWN)
-
-            message = f"MMU_UNLOAD: Unloading {length}mm from gate {gate} (index {local_index}) at {speed}mm/s completed, MMU status reset"
+                # loaded_gate was just cleared here, so the loaded-gate sync will see
+                # no change when the hub reports the empty toolhead and will not
+                # fire. Stop Spoolman debiting the unloaded spool now, as MMU_LOAD
+                # activates its own.
+                await self.ace_controller._activate_spoolman_for_gate(TOOL_GATE_UNKNOWN)
+                message += ", MMU status reset"
             logging.info(message)
             await self._send_gcode_response(message)
         except Exception as e:
