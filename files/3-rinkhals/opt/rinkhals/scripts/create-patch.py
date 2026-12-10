@@ -146,6 +146,10 @@ def patch_K3SysUi(binaryPath, modelCode, version):
         buttonCallback = k3sysui.symbols['_ZZN10MainWindow19AcSettingPageUiInitEvENKUlvE_clEv']
         patchJumpAddress = 0x1076ec
         patchReturnAddress = 0x10772c
+    elif modelCode == 'K3M' and version == '2.5.3.4':
+        buttonCallback = k3sysui.symbols['_ZZN10MainWindow19AcSettingPageUiInitEvENKUlvE_clEv']
+        patchJumpAddress = 0x109128
+        patchReturnAddress = 0x109168
 
     # KS1 - Settings > General > Service Support (4th button)
     
