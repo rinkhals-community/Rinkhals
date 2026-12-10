@@ -1043,6 +1043,29 @@ class Kobra:
     def register_status_patcher(self, patcher: Callable[..., dict]):
         self.status_patchers.append(patcher)
 
+    def _heater_names_added_by_patchers(self) -> list:
+        """Heater and sensor names our status patchers add to the heaters object
+        (e.g. mmu_ace's heater_generic mmuN), for the objects/list response.
+
+        The patchers run on an empty heaters object, so everything in it is
+        theirs: names GoKlipper itself reports are never offered unverified
+        (subscribing to an absent object can panic it). The printer's own
+        heaters answer cannot be diffed, because patch_status_updates' wrapper
+        has already patched it by the time objects/list sees it.
+        """
+        keys = ('available_heaters', 'available_sensors')
+        status = {'heaters': {key: [] for key in keys}}
+        for patcher in self.status_patchers:
+            status = patcher(status, False, {'heaters'})
+        heaters = status.get('heaters') if isinstance(status, dict) else None
+        names = []
+        for key in keys:
+            listed = heaters.get(key) if isinstance(heaters, dict) else None
+            for name in listed if isinstance(listed, list) else []:
+                if name not in names:
+                    names.append(name)
+        return names
+
     def register_print_data_patcher(self, patcher: Callable[[dict], dict]):
         self.print_data_patchers.append(patcher)
 
@@ -1770,7 +1793,6 @@ class Kobra:
                         "mmu_machine",
                         MMU_SOFTWARE_VARS_OBJECT
                     ]
-
                     # For KS1M: Do not expose motion_report to avoid GoKlipper panic:
                     # "interface conversion: interface {} is chelper._Ctype_struct_pull_move, not *chelper._Ctype_struct_pull_movegoroutine"
                     # For other models, insert motion_report at same position as before to avoid any regression
@@ -1810,6 +1832,14 @@ class Kobra:
                             f'[Kobra] Could not discover available heaters: {e!r}'
                         )
 
+                    # Heaters our status patchers add (e.g. mmu_ace's heater_generic mmuN).
+                    try:
+                        for name in self._heater_names_added_by_patchers():
+                            if name not in objects:
+                                objects.append(name)
+                    except Exception as e:
+                        logging.warning(f'[Kobra] Could not list patcher heaters: {e!r}')
+
                     if (self.KOBRA_MODEL_CODE == 'KS1M' and
                             self.KOBRA_VERSION == '2.7.1.4'):
                         # These three fans are verified on KS1M 2.7.1.4 only. In particular,
@@ -1843,6 +1873,15 @@ class Kobra:
                     args['objects'].pop('mmu', None)
                     args['objects'].pop('mmu_machine', None)
                     args['objects'].pop(MMU_SOFTWARE_VARS_OBJECT, None)
+                    # Same for the heaters our status patchers add (mmu_ace's
+                    # heater_generic mmuN): patch_status adds them back
+                    if any(name.startswith(('heater_generic ', 'temperature_sensor '))
+                           for name in args['objects']):
+                        try:
+                            for name in self._heater_names_added_by_patchers():
+                                args['objects'].pop(name, None)
+                        except Exception as e:
+                            logging.warning(f'[Kobra] Could not list patcher heaters: {e!r}')
 
                 return await original__request_standard(me, web_request, timeout)
             return _request_standard

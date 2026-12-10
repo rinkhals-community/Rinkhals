@@ -13,6 +13,7 @@ cp -rf mmu_ace_spool_store.py moonraker/moonraker/components/mmu_ace_spool_store
 cp -rf mmu_ace_sku.py moonraker/moonraker/components/mmu_ace_sku.py
 cp -rf mmu_ace_spool_matcher.py moonraker/moonraker/components/mmu_ace_spool_matcher.py
 cp -rf mmu_ace_metadata.py moonraker/moonraker/components/mmu_ace_metadata.py
+cp -rf mmu_ace_dryer.py moonraker/moonraker/components/mmu_ace_dryer.py
 
 # Sometimes .moonraker.uuid is empty for some reason (#199)
 if [ ! -s /useremain/home/rinkhals/printer_data/.moonraker.uuid ]; then

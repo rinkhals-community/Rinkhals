@@ -140,7 +140,8 @@ class MmuAceExternalSpoolStatusTests(ExternalSpoolControllerCase):
         self.assertEqual(mmu.gate, MODULE.TOOL_GATE_BYPASS)
         self.assertEqual(mmu.tool, MODULE.TOOL_GATE_BYPASS)
         self.assertTrue(mmu.has_bypass)
-        self.assertTrue(self.controller.get_status().mmu_machine.unit_0.has_bypass)
+        # No ACE means no units: Fluidd and Mainsail then draw a standalone bypass
+        self.assertEqual(self.controller.get_status().mmu_machine.units, [])
         self.assertEqual(mmu.filament_pos, MODULE.FILAMENT_POS_UNLOADED)
         self.assertEqual(mmu.filament, "Unloaded")
         self.assertTrue(mmu.active_filament.empty)
@@ -339,9 +340,12 @@ class MmuAceExternalSpoolCommandTests(unittest.IsolatedAsyncioTestCase):
             (p._on_gcode_mmu_check_gate, {"GATE": "0"}),
             (p._on_gcode_mmu_check_gates, {}),
             (p._on_gcode_mmu_recover, {}),
-            (p._on_gcode_dryer_start, {"DURATION": "60"}),
-            (p._on_gcode_dryer_stop, {}),
-            (p._on_gcode_dryer_fan_speed, {"SPEED": "4000"}),
+            (p.dryer.on_gcode_dryer_start, {"DURATION": "60"}),
+            (p.dryer.on_gcode_mmu_dryer, {"DURATION": "60", "TEMP": "45"}),
+            (p.dryer.on_gcode_set_heater_temperature, {"HEATER": "mmu0", "TARGET": "45"}),
+            (p.dryer.on_gcode_set_heater_temperature, {"HEATER": "mmu0", "TARGET": "0"}),
+            (p.dryer.on_gcode_dryer_stop, {}),
+            (p.dryer.on_gcode_dryer_fan_speed, {"SPEED": "4000"}),
             (p._on_gcode_mmu_select, {"GATE": "2"}),
             (p.bypass_commands.on_gcode_mmu_preload, {}),
             (p.bypass_commands.on_gcode_mmu_unlock, {}),
@@ -369,7 +373,7 @@ class MmuAceExternalSpoolCommandTests(unittest.IsolatedAsyncioTestCase):
         cases = [
             (p._on_gcode_mmu_load, {}, BYPASS.EXTRUDER_HINT),
             (p._on_gcode_mmu_set_spool, {"GATE": "0", "SPOOLID": "5"}, BYPASS.GATE_EDIT_HINT),
-            (p._on_gcode_dryer_start, {"DURATION": "60"}, None),
+            (p.dryer.on_gcode_dryer_start, {"DURATION": "60"}, None),
             (p._on_gcode_mmu_check_gates, {}, None),
             (p._on_gcode_mmu_recover, {}, None),
             (p._on_gcode_mmu_select, {"GATE": "2"}, None),

@@ -18,7 +18,7 @@ MODULE_PATH = (
 MODULE_NAME = "testsupport.moonraker.components.mmu_ace"
 # mmu_ace imports these as package siblings, so they must exist under those
 # names before mmu_ace itself is executed.
-SIBLING_MODULES = ("mmu_ace_spool_store", "mmu_ace_sku", "mmu_ace_spool_matcher")
+SIBLING_MODULES = ("mmu_ace_spool_store", "mmu_ace_sku", "mmu_ace_spool_matcher", "mmu_ace_dryer")
 COMMON_NAME = "testsupport.moonraker.common"
 SIBLING_MODULES += ("mmu_bypass",)
 
@@ -454,22 +454,18 @@ class MmuAceControllerSyncTests(unittest.TestCase):
 
         self.controller._set_ace_status(hub)
 
-        machine = self.controller.get_machine_status()
-        self.assertEqual(machine.num_units, 4)
-        units = [machine.unit_0, machine.unit_1, machine.unit_2, machine.unit_3]
+        units = self.controller.get_machine_status().units
+        self.assertEqual(len(units), 4)
         self.assertEqual([u.name for u in units], ["ACE 1", "ACE 2", "ACE 3", "ACE 4"])
         self.assertEqual([u.num_gates for u in units], [4, 4, 4, 4])
         self.assertEqual([u.first_gate for u in units], [0, 4, 8, 12])
 
-    def test_machine_status_fills_missing_units_with_dummies(self):
+    def test_machine_status_describes_only_connected_units(self):
         self.controller._set_ace_status(self._build_filament_hub(""))
 
-        machine = self.controller.get_machine_status()
-        self.assertEqual(machine.num_units, 1)
-        self.assertEqual(machine.unit_0.num_gates, 4)
-        for unit in (machine.unit_1, machine.unit_2, machine.unit_3):
-            self.assertEqual(unit.name, "")
-            self.assertEqual(unit.num_gates, 0)
+        units = self.controller.get_machine_status().units
+        self.assertEqual(len(units), 1)
+        self.assertEqual(units[0].num_gates, 4)
 
     def test_refresh_clears_loaded_gate_when_hardware_reports_empty(self):
         self.controller.ace.loaded_gate = 1
@@ -891,7 +887,10 @@ class MmuRecoverTests(unittest.IsolatedAsyncioTestCase):
         patcher.ace_controller = types.SimpleNamespace(
             _handle_status_update=lambda **kwargs: refresh_calls.append(kwargs)
         )
-        patcher.ace = types.SimpleNamespace(units=[types.SimpleNamespace(gates=[gate_ready, gate_empty])])
+        unit = self.module.MmuAceUnit(0, "ACE 1")
+        unit.gates = [gate_ready, gate_empty]
+        patcher.ace = self.module.MmuAce()
+        patcher.ace.units = [unit]
 
         async def send_response(message):
             responses.append(message)
@@ -904,6 +903,87 @@ class MmuRecoverTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(refresh_calls, [{"force": True}])
         self.assertEqual(len(responses), 1)
         self.assertIn("ACE status refreshed", responses[0])
+
+
+class MmuAceTemperatureSensorTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.module = load_mmu_ace_module()
+
+    def _make_patcher(self, ace):
+        patcher = self.module.MmuAcePatcher.__new__(self.module.MmuAcePatcher)
+        patcher._last_pushed_mmu_status = {}
+        patcher.get_status = lambda: {}
+        patcher.ace = ace
+        patcher.ace_controller = types.SimpleNamespace(ace_humidity_units=set())
+        return patcher
+
+    def test_hub_temperature_is_exported_as_temperature_sensor(self):
+        unit = types.SimpleNamespace(temp=32, humidity=0)
+        patcher = self._make_patcher(types.SimpleNamespace(enabled=True, units=[unit]))
+
+        status = patcher.patch_status({}, is_subscription_update=False)
+
+        self.assertEqual(status["heater_generic mmu0"], {
+            "temperature": 32, "index": 0, "target": 0, "power": 0,
+            "dryer_status": "stop", "dryer_duration": 0, "dryer_remaining": 0,
+        })
+
+    def test_drying_state_is_exported_on_the_sensor(self):
+        unit = types.SimpleNamespace(temp=36, humidity=0, dryer={
+            "status": "drying", "target_temp": 45, "duration": 120, "remain_time": 7192,
+        })
+        patcher = self._make_patcher(types.SimpleNamespace(enabled=True, units=[unit]))
+
+        status = patcher.patch_status({}, is_subscription_update=False)
+
+        self.assertEqual(status["heater_generic mmu0"], {
+            "temperature": 36, "index": 0, "target": 45, "power": 1,
+            "dryer_status": "drying", "dryer_duration": 120, "dryer_remaining": 120,
+        })
+
+    def test_humidity_sensor_stays_hidden_on_a_hub_that_always_reports_zero(self):
+        unit = types.SimpleNamespace(temp=32, humidity=0)
+        patcher = self._make_patcher(types.SimpleNamespace(enabled=True, units=[unit]))
+
+        for _ in range(3):
+            status = patcher.patch_status({}, is_subscription_update=False)
+
+        self.assertNotIn("temperature_sensor mmu0_humidity", status)
+
+    def test_humidity_sensor_appears_once_the_hub_reports_humidity(self):
+        unit = types.SimpleNamespace(temp=32, humidity=0)
+        ace = types.SimpleNamespace(enabled=True, units=[unit])
+        patcher = self._make_patcher(ace)
+        patcher.patch_status({}, is_subscription_update=False)
+
+        patcher.dryer.humidity_sensors_enabled = True
+        unit.humidity = 41
+        status = patcher.patch_status({}, is_subscription_update=False)
+        self.assertEqual(status["temperature_sensor mmu0_humidity"], {"temperature": 41, "index": 0})
+
+        # Once seen, it stays published even if a later read is 0.
+        unit.humidity = 0
+        status = patcher.patch_status({}, is_subscription_update=False)
+        self.assertIn("temperature_sensor mmu0_humidity", status)
+
+    def test_no_sensor_objects_when_ace_is_disabled(self):
+        unit = types.SimpleNamespace(temp=32, humidity=0)
+        patcher = self._make_patcher(types.SimpleNamespace(enabled=False, units=[unit]))
+
+        status = patcher.patch_status({}, is_subscription_update=False)
+
+        self.assertNotIn("heater_generic mmu0", status)
+
+    def test_subscription_pushes_temperature_change(self):
+        unit = types.SimpleNamespace(temp=32, humidity=0)
+        patcher = self._make_patcher(types.SimpleNamespace(enabled=True, units=[unit]))
+        patcher.patch_status({}, is_subscription_update=True)
+
+        unit.temp = 33
+        status = patcher.patch_status({}, is_subscription_update=True)
+
+        self.assertEqual(status["heater_generic mmu0"]["temperature"], 33)
 
 
 class MmuAcePatchStatusTests(unittest.TestCase):
@@ -5310,6 +5390,7 @@ class MmuAceChangeToolTests(unittest.IsolatedAsyncioTestCase):
         m = self.module
         patcher = m.MmuAcePatcher.__new__(m.MmuAcePatcher)
         patcher.ace = m.MmuAce()
+        patcher.ace.units = [m.MmuAceUnit(0, "ACE 1")]
         patcher.ace.ttg_map = list(ttg_map)
         loads, responses = [], []
 
@@ -5377,7 +5458,831 @@ class MmuAceCanCrossloadTests(unittest.TestCase):
         finally:
             self.module.asyncio.create_task = original
         controller.ace = self.module.MmuAce()
+        controller.ace.units = [self.module.MmuAceUnit(0, "ACE 1")]
 
-        unit = controller.get_status().mmu_machine.unit_0
+        unit = controller.get_status().mmu_machine.units[0]
 
         self.assertTrue(unit.can_crossload)
+
+
+class MmuAceMultiUnitSensorTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.module = load_mmu_ace_module()
+
+    def _make_patcher(self, units):
+        patcher = self.module.MmuAcePatcher.__new__(self.module.MmuAcePatcher)
+        patcher._last_pushed_mmu_status = {}
+        patcher.get_status = lambda: {}
+        patcher.ace = types.SimpleNamespace(enabled=True, units=units)
+        patcher.ace_controller = types.SimpleNamespace(ace_humidity_units=set())
+        return patcher
+
+    def test_each_unit_gets_its_own_zero_based_sensor(self):
+        units = [
+            types.SimpleNamespace(id=0, temp=32, humidity=0),
+            types.SimpleNamespace(id=1, temp=28, humidity=0,
+                                  dryer={"status": "drying", "target_temp": 50, "remain_time": 600}),
+        ]
+        patcher = self._make_patcher(units)
+
+        status = patcher.patch_status({}, is_subscription_update=False)
+
+        self.assertEqual(status["heater_generic mmu0"]["index"], 0)
+        self.assertEqual(status["heater_generic mmu1"], {
+            "temperature": 28, "index": 1, "target": 50, "power": 1,
+            "dryer_status": "drying", "dryer_duration": 0, "dryer_remaining": 10,
+        })
+        self.assertNotIn("temperature_sensor ace", status)
+
+    def test_sensor_names_follow_the_units(self):
+        units = [types.SimpleNamespace(id=0, temp=32, humidity=0),
+                 types.SimpleNamespace(id=1, temp=28, humidity=0)]
+        patcher = self._make_patcher(units)
+
+        self.assertEqual(patcher.dryer.sensor_names(),
+                         ["heater_generic mmu0", "heater_generic mmu1"])
+
+    def test_sensor_names_include_humidity_when_enabled(self):
+        units = [types.SimpleNamespace(id=0, temp=32, humidity=0)]
+        patcher = self._make_patcher(units)
+        units[0].humidity = 40
+        patcher.dryer.humidity_sensors_enabled = True
+        patcher.patch_status({}, is_subscription_update=False)
+
+        self.assertIn("temperature_sensor mmu0_humidity", patcher.dryer.sensor_names())
+
+
+class MmuMachineUnitsTests(ControllerTestBase):
+    """Seam: MmuAceController.get_machine_status() -> the flat mmu_machine
+    object clients read (as serialised by MmuAcePatcher.get_status)."""
+
+    def _patcher(self, unit_count):
+        self.controller.ace.units = [
+            self.module.MmuAceUnit(i, f"ACE {i + 1}") for i in range(unit_count)
+        ]
+        patcher = self.module.MmuAcePatcher.__new__(self.module.MmuAcePatcher)
+        patcher.ace_controller = self.controller
+        patcher.ace = self.controller.ace
+        return patcher
+
+    def _machine(self, unit_count):
+        # Through the patcher, so this is what Moonraker actually sends.
+        return self._patcher(unit_count).get_status()["mmu_machine"]
+
+    def test_four_units_are_all_reported(self):
+        machine = self._machine(4)
+
+        self.assertEqual(machine["num_units"], 4)
+        for i in range(4):
+            self.assertIn(f"unit_{i}", machine)
+        self.assertEqual(
+            [machine[f"unit_{i}"]["first_gate"] for i in range(4)],
+            [0, 4, 8, 12],
+        )
+
+    def test_one_unit_reports_only_unit_0(self):
+        # Happy Hare's shape: num_units plus unit_0..unit_{n-1}. Fluidd and
+        # Mainsail loop to num_units and check each key, so no placeholder.
+        machine = self._machine(1)
+
+        self.assertEqual(set(machine), {"num_units", "unit_0"})
+        self.assertEqual(machine["num_units"], 1)
+        self.assertEqual(machine["unit_0"]["name"], "ACE 1")
+
+    def test_a_disabled_ace_reports_no_units(self):
+        # No placeholder: with no ACE the web UIs show only the bypass.
+        patcher = self._patcher(2)
+        self.controller._disable_ace("test")
+
+        self.assertEqual(self.controller.get_machine_status().units, [])
+        self.assertEqual(self.controller.get_status().mmu.num_gates, 0)
+        self.assertEqual(patcher.get_status()["mmu_machine"], {"num_units": 0})
+
+    def test_two_units_report_exactly_unit_0_and_unit_1(self):
+        machine = self._machine(2)
+
+        self.assertEqual(machine["num_units"], 2)
+        self.assertEqual(machine["unit_1"]["name"], "ACE 2")
+        self.assertNotIn("unit_2", machine)
+
+    def test_drying_state_is_reported_per_unit_beyond_unit_1(self):
+        self._patcher(3)
+        self.controller.ace.units[2].dryer = {
+            "status": "drying", "target_temp": 50, "duration": 240, "remain_time": 600,
+        }
+        self.controller.ace.units[2].temp = 41
+
+        unit = self.controller.get_machine_status().units[2]
+
+        self.assertEqual(unit.dryer_status, "drying")
+        self.assertEqual(unit.dryer_target_temp, 50)
+        self.assertEqual(unit.dryer_remaining, 10)
+        self.assertEqual(unit.dryer_temp, 41)
+
+    def test_humidity_sensor_on_unit_2_appears_only_when_reported(self):
+        patcher = self._patcher(3)
+        patcher._last_pushed_mmu_status = {}
+        unit = self.controller.ace.units[2]
+        unit.temp = 30
+        unit.humidity = 0
+
+        status = patcher.patch_status({}, is_subscription_update=False)
+        self.assertIn("heater_generic mmu2", status)
+        self.assertNotIn("temperature_sensor mmu2_humidity", status)
+
+        unit.humidity = 55
+        patcher.dryer.humidity_sensors_enabled = True
+        status = patcher.patch_status({}, is_subscription_update=False)
+        self.assertEqual(status["temperature_sensor mmu2_humidity"],
+                         {"temperature": 55, "index": 2})
+
+    def test_sensor_names_cover_all_four_units(self):
+        patcher = self._patcher(4)
+        for unit in self.controller.ace.units:
+            unit.temp = 30
+
+        self.assertEqual(
+            patcher.dryer.sensor_names(),
+            [f"heater_generic mmu{i}" for i in range(4)],
+        )
+
+    def test_names_skip_a_unit_whose_temperature_is_none(self):
+        patcher = self._patcher(3)
+        self.controller.ace.units[1].temp = None
+        for i in (0, 2):
+            self.controller.ace.units[i].temp = 30
+
+        self.assertEqual(patcher.dryer.sensor_names(),
+                         ["heater_generic mmu0", "heater_generic mmu2"])
+
+    def test_sensor_objects_skip_a_unit_whose_temperature_is_none(self):
+        patcher = self._patcher(2)
+        patcher._last_pushed_mmu_status = {}
+        self.controller.ace.units[0].temp = None
+        self.controller.ace.units[1].temp = 30
+
+        status = patcher.patch_status({}, is_subscription_update=False)
+
+        self.assertNotIn("heater_generic mmu0", status)
+        self.assertEqual(status["heater_generic mmu1"]["temperature"], 30)
+
+    def test_machine_dryer_temp_is_an_int_when_the_hub_gives_none(self):
+        patcher = self._patcher(2)
+        self.controller.ace.units[1].temp = None
+
+        unit = patcher.get_status()["mmu_machine"]["unit_1"]
+
+        self.assertEqual(unit["dryer_temp"], 0)
+        self.assertIsInstance(unit["dryer_temp"], int)
+
+
+class MmuAceHeatersSensorListTests(ControllerTestBase):
+    """Seam: heaters.available_sensors, which Moonraker's temperature store reads
+    at klippy_ready to decide what to graph. Without the ACE names there, the
+    ACE never gets a graph line in Fluidd."""
+
+    def _patcher(self, units):
+        self.controller.ace.units = units
+        patcher = self.module.MmuAcePatcher.__new__(self.module.MmuAcePatcher)
+        patcher.ace_controller = self.controller
+        patcher.ace = self.controller.ace
+        return patcher
+
+    def test_ace_sensors_are_added_to_heaters_available_sensors(self):
+        unit = self.module.MmuAceUnit(0, "ACE 1")
+        unit.temp = 32
+        patcher = self._patcher([unit])
+        status = {"heaters": {"available_heaters": ["heater_bed", "extruder"],
+                              "available_sensors": ["heater_bed", "extruder"],
+                              "available_monitors": []}}
+
+        status = patcher.dryer.add_to_heaters(status, False, None)
+
+        self.assertEqual(status["heaters"]["available_sensors"],
+                         ["heater_bed", "extruder", "heater_generic mmu0"])
+
+    def test_heaters_without_a_sensor_list_are_left_alone(self):
+        unit = self.module.MmuAceUnit(0, "ACE 1")
+        unit.temp = 32
+        patcher = self._patcher([unit])
+        status = {"print_stats": {"state": "standby"}}
+
+        self.assertEqual(patcher.dryer.add_to_heaters(dict(status), False, None), status)
+
+    def test_no_ace_sensor_when_the_unit_has_no_temperature(self):
+        unit = self.module.MmuAceUnit(0, "ACE 1")
+        unit.temp = None
+        patcher = self._patcher([unit])
+        status = {"heaters": {"available_sensors": ["extruder"]}}
+
+        status = patcher.dryer.add_to_heaters(status, False, None)
+
+        self.assertEqual(status["heaters"]["available_sensors"], ["extruder"])
+
+
+
+class MmuSensorConfigTests(ControllerTestBase):
+    """[mmu_ace] temperature_sensor (default on) and humidity_sensor (default off)
+    decide which ACE sensors are published."""
+
+    def _patcher(self):
+        self.controller.ace.units = [self.module.MmuAceUnit(0, "ACE 1")]
+        unit = self.controller.ace.units[0]
+        unit.temp = 30
+        unit.humidity = 41
+        patcher = self.module.MmuAcePatcher.__new__(self.module.MmuAcePatcher)
+        patcher.ace_controller = self.controller
+        patcher.ace = self.controller.ace
+        patcher._last_pushed_mmu_status = {}
+        return patcher
+
+    def test_defaults_publish_temperature_and_not_humidity(self):
+        status = self._patcher().patch_status({}, is_subscription_update=False)
+
+        self.assertIn("heater_generic mmu0", status)
+        self.assertNotIn("temperature_sensor mmu0_humidity", status)
+
+    def test_temperature_sensor_can_be_turned_off(self):
+        patcher = self._patcher()
+        patcher.dryer.temperature_sensors_enabled = False
+
+        status = patcher.patch_status({}, is_subscription_update=False)
+
+        self.assertNotIn("heater_generic mmu0", status)
+
+    def test_humidity_sensor_is_published_when_enabled(self):
+        patcher = self._patcher()
+        patcher.dryer.humidity_sensors_enabled = True
+
+        status = patcher.patch_status({}, is_subscription_update=False)
+
+        self.assertEqual(status["temperature_sensor mmu0_humidity"],
+                         {"temperature": 41, "index": 0})
+
+
+
+async def _noop_coroutine():
+    return None
+
+
+class MmuSensorReannounceTests(ControllerTestBase):
+    """Once an ACE has a temperature, Moonraker's data store is asked to re-read
+    heaters.available_sensors (it only reads it at klippy_ready, before the ACE
+    reports)."""
+
+    def setUp(self):
+        super().setUp()
+        self.init_calls = []
+
+        class _Store:
+            def _init_sensors(inner):
+                self.init_calls.append(1)
+                return _noop_coroutine()
+
+        class _Server:
+            def lookup_component(inner, name, default=None):
+                return _Store() if name == "data_store" else default
+
+        self.controller.server = _Server()
+        self.controller.ace.units = [self.module.MmuAceUnit(0, "ACE 1")]
+
+    def test_no_reannounce_until_the_ace_has_a_temperature(self):
+        unit = self.controller.ace.units[0]
+        unit.temp = None
+        self.controller._announce_ace_sensors(unit)
+        self.assertEqual(self.init_calls, [])
+
+    def test_reannounce_once_when_the_temperature_first_appears(self):
+        unit = self.controller.ace.units[0]
+        unit.temp = 30
+        self.controller._announce_ace_sensors(unit)
+        self.controller._announce_ace_sensors(unit)
+        self.assertEqual(self.init_calls, [1])
+
+    def _announce_twice_with_server(self, server):
+        self.controller.server = server
+        unit = self.controller.ace.units[0]
+        unit.temp = 30
+        with self.assertLogs(level="WARNING") as logs:
+            self.controller._announce_ace_sensors(unit)
+            self.controller._announce_ace_sensors(unit)
+        return [line for line in logs.output if "_init_sensors" in line]
+
+    def test_warns_once_when_the_data_store_has_no_init_sensors(self):
+        class _Server:
+            def lookup_component(inner, name, default=None):
+                return object() if name == "data_store" else default
+
+        self.assertEqual(len(self._announce_twice_with_server(_Server())), 1)
+
+    def test_warns_once_when_there_is_no_data_store(self):
+        class _Server:
+            def lookup_component(inner, name, default=None):
+                return default
+
+        self.assertEqual(len(self._announce_twice_with_server(_Server())), 1)
+
+
+class MmuDryerHeaterTests(ControllerTestBase):
+    """The ACE dryer is exposed as a heater (heater_generic mmuN), so Fluidd shows
+    Power and Target, and SET_HEATER_TEMPERATURE starts or stops the dryer."""
+
+    def _patcher(self):
+        self.controller.ace.units = [self.module.MmuAceUnit(0, "ACE 1")]
+        unit = self.controller.ace.units[0]
+        unit.temp = 30
+        unit.dryer = {"status": "drying", "target_temp": 45, "remain_time": 600}
+        patcher = self.module.MmuAcePatcher.__new__(self.module.MmuAcePatcher)
+        patcher.ace_controller = self.controller
+        patcher.ace = self.controller.ace
+        patcher._last_pushed_mmu_status = {}
+        return patcher
+
+    def test_heater_reports_target_and_power_while_drying(self):
+        status = self._patcher().patch_status({}, is_subscription_update=False)
+
+        self.assertEqual(status["heater_generic mmu0"]["target"], 45)
+        self.assertEqual(status["heater_generic mmu0"]["power"], 1)
+
+    def test_heater_is_listed_in_available_heaters(self):
+        patcher = self._patcher()
+        status = {"heaters": {"available_heaters": ["extruder"],
+                              "available_sensors": ["extruder"]}}
+
+        status = patcher.dryer.add_to_heaters(status, False, None)
+
+        self.assertIn("heater_generic mmu0", status["heaters"]["available_heaters"])
+
+    def test_set_heater_temperature_starts_the_dryer(self):
+        patcher = self._patcher()
+        calls = []
+
+        async def start(args, delegate):
+            calls.append(("start", dict(args)))
+
+        async def stop(args, delegate):
+            calls.append(("stop", dict(args)))
+
+        async def delegate():
+            calls.append(("delegate", None))
+
+        patcher.dryer.on_gcode_dryer_start = start
+        patcher.dryer.on_gcode_dryer_stop = stop
+        import asyncio
+        asyncio.run(patcher.dryer.on_gcode_set_heater_temperature(
+            {"HEATER": "heater_generic mmu0", "TARGET": "45"}, delegate))
+
+        self.assertEqual(calls, [("start", {"UNIT": "0", "DURATION": "120", "TEMP": "45"})])
+
+    def test_set_heater_temperature_zero_stops_the_dryer(self):
+        patcher = self._patcher()
+        calls = []
+
+        async def start(args, delegate):
+            calls.append("start")
+
+        async def stop(args, delegate):
+            calls.append(("stop", dict(args)))
+
+        async def delegate():
+            calls.append("delegate")
+
+        patcher.dryer.on_gcode_dryer_start = start
+        patcher.dryer.on_gcode_dryer_stop = stop
+        import asyncio
+        asyncio.run(patcher.dryer.on_gcode_set_heater_temperature(
+            {"HEATER": "heater_generic mmu0", "TARGET": "0"}, delegate))
+
+        self.assertEqual(calls, [("stop", {"UNIT": "0"})])
+
+    def test_other_heaters_are_delegated(self):
+        patcher = self._patcher()
+        calls = []
+
+        async def delegate():
+            calls.append("delegate")
+
+        import asyncio
+        asyncio.run(patcher.dryer.on_gcode_set_heater_temperature(
+            {"HEATER": "extruder", "TARGET": "200"}, delegate))
+
+        self.assertEqual(calls, ["delegate"])
+
+
+class MmuDryerHeaterShortNameTests(ControllerTestBase):
+    """Fluidd sends the short heater name (HEATER=mmu0), not heater_generic mmu0."""
+
+    _patcher = MmuDryerHeaterTests._patcher
+
+    def test_short_heater_name_starts_the_dryer(self):
+        patcher = self._patcher()
+        calls = []
+
+        async def start(args, delegate):
+            calls.append(("start", dict(args)))
+
+        async def delegate():
+            calls.append(("delegate", None))
+
+        patcher.dryer.on_gcode_dryer_start = start
+        import asyncio
+        asyncio.run(patcher.dryer.on_gcode_set_heater_temperature(
+            {"HEATER": "mmu0", "TARGET": "45"}, delegate))
+
+        self.assertEqual(calls, [("start", {"UNIT": "0", "DURATION": "120", "TEMP": "45"})])
+
+
+class MmuDryerDurationTests(ControllerTestBase):
+    """[mmu_ace] dryer_duration (minutes, default 120) is the time used when a
+    start does not give one: MMU_DRYER_START without DURATION, and heater starts."""
+
+    def _patcher(self):
+        patcher = self.module.MmuAcePatcher.__new__(self.module.MmuAcePatcher)
+        patcher.ace_controller = self.controller
+        patcher.ace = self.controller.ace
+        patcher.ace.units = [self.module.MmuAceUnit(0, "ACE 1")]
+        self.sent = []
+
+        class _Printer:
+            async def send_request(inner, method, params):
+                self.sent.append((method, dict(params)))
+
+        self.controller.printer = _Printer()
+        return patcher
+
+    def test_default_duration_is_120_minutes(self):
+        import asyncio
+        patcher = self._patcher()
+        asyncio.run(patcher.dryer.on_gcode_dryer_start({"UNIT": "0", "TEMP": "45"}, None))
+        self.assertEqual(self.sent[-1][1]["duration"], 120)
+
+    def test_configured_duration_is_used_when_no_duration_given(self):
+        import asyncio
+        patcher = self._patcher()
+        patcher.dryer.dryer_duration = 90
+        asyncio.run(patcher.dryer.on_gcode_dryer_start({"UNIT": "0", "TEMP": "45"}, None))
+        self.assertEqual(self.sent[-1][1]["duration"], 90)
+
+    def test_heater_start_uses_the_configured_duration(self):
+        import asyncio
+        patcher = self._patcher()
+        patcher.dryer.dryer_duration = 45
+        asyncio.run(patcher.dryer.on_gcode_set_heater_temperature(
+            {"HEATER": "mmu0", "TARGET": "50"}, None))
+        self.assertEqual(self.sent[-1][1]["duration"], 45)
+        self.assertEqual(self.sent[-1][1]["temp"], 50)
+
+
+class MmuDryerDurationFieldTests(ControllerTestBase):
+    """The heater object reports the run length the hub was started with."""
+
+    def test_selected_duration_is_on_the_heater_object(self):
+        self.controller.ace.units = [self.module.MmuAceUnit(0, "ACE 1")]
+        unit = self.controller.ace.units[0]
+        unit.temp = 37
+        unit.dryer = {"status": "drying", "target_temp": 45, "duration": 120, "remain_time": 7192}
+        patcher = self.module.MmuAcePatcher.__new__(self.module.MmuAcePatcher)
+        patcher.ace_controller = self.controller
+        patcher.ace = self.controller.ace
+        patcher._last_pushed_mmu_status = {}
+
+        status = patcher.patch_status({}, is_subscription_update=False)
+
+        self.assertEqual(status["heater_generic mmu0"]["dryer_duration"], 120)
+
+    def test_selected_duration_is_zero_when_stopped(self):
+        self.controller.ace.units = [self.module.MmuAceUnit(0, "ACE 1")]
+        unit = self.controller.ace.units[0]
+        unit.temp = 30
+        unit.dryer = {"status": "stop", "target_temp": 0, "duration": 0, "remain_time": 0}
+        patcher = self.module.MmuAcePatcher.__new__(self.module.MmuAcePatcher)
+        patcher.ace_controller = self.controller
+        patcher.ace = self.controller.ace
+        patcher._last_pushed_mmu_status = {}
+
+        status = patcher.patch_status({}, is_subscription_update=False)
+
+        self.assertEqual(status["heater_generic mmu0"]["dryer_duration"], 0)
+
+
+class MmuDryerDurationCommandTests(ControllerTestBase):
+    """MMU_DRYER_DURATION DURATION=n sets the run length for later starts
+    (MMU_DRYER_START without DURATION, and heater targets). Works from any UI
+    console, so Fluidd and Mainsail both get it."""
+
+    def _patcher(self):
+        patcher = self.module.MmuAcePatcher.__new__(self.module.MmuAcePatcher)
+        patcher.ace_controller = self.controller
+        patcher.ace = self.controller.ace
+        patcher.dryer.dryer_duration = 120
+        return patcher
+
+    def test_sets_the_duration_used_by_later_starts(self):
+        import asyncio
+        patcher = self._patcher()
+        result = asyncio.run(patcher.dryer.on_gcode_mmu_dryer_duration({"DURATION": "90"}, None))
+        self.assertIsNone(result)
+        self.assertEqual(patcher.dryer.dryer_duration, 90)
+
+    def test_rejects_a_non_positive_duration(self):
+        import asyncio
+        patcher = self._patcher()
+        asyncio.run(patcher.dryer.on_gcode_mmu_dryer_duration({"DURATION": "0"}, None))
+        self.assertEqual(patcher.dryer.dryer_duration, 120)
+
+
+class MmuDryerCommandTests(ControllerTestBase):
+    """MMU_DRYER DURATION=<min> TEMP=<°C> is handled on the Moonraker side, so
+    Fluidd's macro button (sent through Moonraker) starts the dryer. A Klipper
+    macro cannot call MMU_DRYER_START itself: GoKlipper does not know it."""
+
+    def _patcher(self):
+        self.controller.ace.units = [
+            self.module.MmuAceUnit(0, "ACE 1"), self.module.MmuAceUnit(1, "ACE 2")]
+        patcher = self.module.MmuAcePatcher.__new__(self.module.MmuAcePatcher)
+        patcher.ace_controller = self.controller
+        patcher.ace = self.controller.ace
+        patcher.dryer.dryer_duration = 120
+        self.starts = []
+
+        async def start(args, delegate):
+            self.starts.append(dict(args))
+
+        patcher.dryer.on_gcode_dryer_start = start
+        return patcher
+
+    def test_starts_the_dryer_with_the_given_duration_and_temp(self):
+        import asyncio
+        patcher = self._patcher()
+        result = asyncio.run(patcher.dryer.on_gcode_mmu_dryer({"DURATION": "1", "TEMP": "40"}, None))
+        self.assertIsNone(result)
+        self.assertEqual(self.starts, [{"UNIT": "0", "DURATION": "1", "TEMP": "40"}])
+
+    def test_defaults_to_the_configured_duration_and_45_degrees(self):
+        import asyncio
+        patcher = self._patcher()
+        patcher.dryer.dryer_duration = 90
+        asyncio.run(patcher.dryer.on_gcode_mmu_dryer({}, None))
+        self.assertEqual(self.starts, [{"UNIT": "0", "DURATION": "90", "TEMP": "45"}])
+
+    def test_unit_can_be_chosen(self):
+        import asyncio
+        patcher = self._patcher()
+        asyncio.run(patcher.dryer.on_gcode_mmu_dryer({"UNIT": "1", "DURATION": "30", "TEMP": "50"}, None))
+        self.assertEqual(self.starts, [{"UNIT": "1", "DURATION": "30", "TEMP": "50"}])
+
+
+
+class MmuDryerReviewFixTests(ControllerTestBase):
+    def test_reannounce_flag_resets_when_the_ace_is_loaded_again(self):
+        self.controller._ace_sensors_announced = True
+        self.controller._spawn = lambda coro: coro.close()
+        self.controller.set_ace(self.module.MmuAce())
+        self.assertFalse(self.controller._ace_sensors_announced)
+
+    def test_reannounce_flag_resets_when_the_ace_is_disabled(self):
+        self.controller._ace_sensors_announced = True
+        self.controller._disable_ace("test")
+        self.assertFalse(self.controller._ace_sensors_announced)
+
+    def test_mmu_dryer_rejects_zero_temperature(self):
+        import asyncio
+        patcher = self.module.MmuAcePatcher.__new__(self.module.MmuAcePatcher)
+        patcher.ace_controller = self.controller
+        patcher.dryer.dryer_duration = 120
+        starts = []
+
+        async def start(args, delegate):
+            starts.append(args)
+
+        patcher.dryer.on_gcode_dryer_start = start
+        asyncio.run(patcher.dryer.on_gcode_mmu_dryer({"TEMP": "0"}, None))
+        asyncio.run(patcher.dryer.on_gcode_mmu_dryer({"DURATION": "-5", "TEMP": "45"}, None))
+        self.assertEqual(starts, [])
+
+
+class MmuDryerStatusMapperTests(ControllerTestBase):
+    """Seam: dryer_status_from_unit(unit) -> MmuDryerStatus, the one place the
+    hub's dryer_status dict is read (mmu_machine and the heater object both use it)."""
+
+    def _unit(self, dryer):
+        unit = self.module.MmuAceUnit(0, "ACE 1")
+        unit.dryer = dryer
+        return unit
+
+    def test_drying_hub_maps_to_status_target_duration_and_minutes_left(self):
+        dryer = self.module.dryer_status_from_unit(self._unit(
+            {"status": "drying", "target_temp": 45, "duration": 120, "remain_time": 61}))
+
+        self.assertEqual(dryer.status, "drying")
+        self.assertTrue(dryer.drying)
+        self.assertEqual(dryer.target_temp, 45)
+        self.assertEqual(dryer.duration, 120)
+        self.assertEqual(dryer.remaining, 2)  # 61 s rounds up to 2 min
+
+    def test_no_dryer_dict_maps_to_stopped(self):
+        dryer = self.module.dryer_status_from_unit(self._unit({}))
+
+        self.assertEqual(dryer.status, "stop")
+        self.assertFalse(dryer.drying)
+        self.assertEqual((dryer.target_temp, dryer.duration), (0, 0))
+
+    def test_missing_remain_time_is_none_so_callers_pick_a_fallback(self):
+        dryer = self.module.dryer_status_from_unit(self._unit({"status": "stop"}))
+
+        self.assertIsNone(dryer.remaining)
+
+    def test_known_hub_states_map_to_the_dryer_state_enum(self):
+        State = self.module.MmuDryerState
+        for raw, state in (("stop", State.STOP), ("drying", State.DRYING),
+                           ("heater_err", State.HEATER_ERR)):
+            dryer = self.module.dryer_status_from_unit(self._unit({"status": raw}))
+            self.assertIs(dryer.status, state)
+
+    def test_a_null_hub_state_maps_to_stop(self):
+        dryer = self.module.dryer_status_from_unit(self._unit({"status": None}))
+
+        self.assertIs(dryer.status, self.module.MmuDryerState.STOP)
+
+    def test_an_unknown_hub_state_is_kept_as_sent_and_is_not_drying(self):
+        dryer = self.module.dryer_status_from_unit(self._unit({"status": "preheat"}))
+
+        self.assertEqual(dryer.status, "preheat")
+        self.assertFalse(dryer.drying)
+
+    def test_dryer_state_serializes_as_the_plain_hub_string(self):
+        import json
+        dryer = self.module.dryer_status_from_unit(self._unit({"status": "drying"}))
+
+        self.assertIs(dryer.status, self.module.MmuDryerState.DRYING)
+        self.assertEqual(json.dumps({"s": dryer.status}), '{"s": "drying"}')
+
+
+class MmuDryerUnitIdTests(ControllerTestBase):
+    """The dryer addresses an ACE by its hub id: heater_generic mmuN, UNIT=N and
+    the id sent to GoKlipper are the same number, and an id with no connected
+    ACE is refused on every path, not sent to the hub."""
+
+    def _dryer(self, hub_ids):
+        import asyncio
+        units = []
+        for hub_id in hub_ids:
+            unit = self.module.MmuAceUnit(hub_id, f"ACE {hub_id + 1}")
+            unit.temp = 30
+            unit.humidity = 0
+            units.append(unit)
+        self.controller.ace.units = units
+        patcher = self.module.MmuAcePatcher.__new__(self.module.MmuAcePatcher)
+        patcher.ace_controller = self.controller
+        patcher.ace = self.controller.ace
+        self.sent = []
+
+        async def send(method, params):
+            self.sent.append((method, dict(params)))
+
+        patcher.dryer._send_request = send
+        self._run = asyncio.run
+        return patcher.dryer
+
+    def test_heater_is_named_by_hub_id(self):
+        dryer = self._dryer([1])
+
+        objects = dryer.heater_objects()
+
+        self.assertIn("heater_generic mmu1", objects)
+        self.assertNotIn("heater_generic mmu0", objects)
+        self.assertEqual(objects["heater_generic mmu1"]["index"], 1)
+
+    def test_heater_target_starts_the_hub_with_that_id(self):
+        dryer = self._dryer([1])
+
+        self._run(dryer.on_gcode_set_heater_temperature({"HEATER": "mmu1", "TARGET": "45"}, None))
+
+        self.assertEqual([(m, p["id"]) for m, p in self.sent], [("filament_hub/start_drying", 1)])
+
+    def test_mmu_dryer_accepts_a_connected_hub_id(self):
+        dryer = self._dryer([1])
+
+        self._run(dryer.on_gcode_mmu_dryer({"UNIT": "1", "TEMP": "50"}, None))
+
+        self.assertEqual([(m, p["id"]) for m, p in self.sent], [("filament_hub/start_drying", 1)])
+
+    def test_unknown_unit_is_refused_on_every_path(self):
+        dryer = self._dryer([0])
+        calls = [
+            dryer.on_gcode_mmu_dryer({"UNIT": "2", "TEMP": "50"}, None),
+            dryer.on_gcode_dryer_start({"UNIT": "2"}, None),
+            dryer.on_gcode_dryer_stop({"UNIT": "2"}, None),
+            dryer.on_gcode_dryer_fan_speed({"UNIT": "2", "SPEED": "4000"}, None),
+            dryer.on_gcode_set_heater_temperature({"HEATER": "mmu2", "TARGET": "45"}, None),
+            dryer.on_gcode_set_heater_temperature({"HEATER": "mmu2", "TARGET": "0"}, None),
+        ]
+        with self.assertLogs(level="WARNING") as logs:
+            for call in calls:
+                self._run(call)
+
+        self.assertEqual(self.sent, [])
+        self.assertEqual(sum("UNIT=2" in line for line in logs.output), len(calls))
+
+
+class MmuAceNoUnitTests(unittest.IsolatedAsyncioTestCase):
+    """With no ACE connected MmuAce has no units at all. Gate commands answer
+    instead of indexing a unit that is not there, and gates on a second ACE are
+    found by their global number."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.module = load_mmu_ace_module()
+
+    def _patcher(self, unit_count):
+        m = self.module
+        patcher = m.MmuAcePatcher.__new__(m.MmuAcePatcher)
+        patcher.ace = m.MmuAce()
+        for index in range(unit_count):
+            unit = m.MmuAceUnit(index, f"ACE {index + 1}")
+            unit.gates = [m.MmuAceGate() for _ in range(4)]
+            for local, gate in enumerate(unit.gates):
+                gate.index = index * 4 + local
+                gate.status = m.GATE_EMPTY
+            patcher.ace.units.append(unit)
+        patcher.ace_controller = types.SimpleNamespace(_handle_status_update=lambda **kwargs: None)
+        patcher._refuse_on_external_spool = self._never_refuse
+        responses = []
+
+        async def respond(message):
+            responses.append(message)
+
+        patcher._send_gcode_response = respond
+        return patcher, responses
+
+    async def _never_refuse(self, command, hint=None):
+        return False
+
+    def test_a_new_mmu_ace_has_no_units(self):
+        ace = self.module.MmuAce()
+
+        self.assertEqual(ace.units, [])
+        self.assertEqual(ace.all_gates(), [])
+
+    async def test_gate_commands_answer_with_no_ace(self):
+        patcher, responses = self._patcher(0)
+        P = self.module.MmuAcePatcher
+
+        await P._on_gcode_mmu_check_gate(patcher, {"GATE": "0"}, None)
+        await P._on_gcode_mmu_check_gates(patcher, {}, None)
+        await P._on_gcode_mmu_recover(patcher, {}, None)
+
+        self.assertEqual(responses, [
+            "MMU_CHECK_GATE: no ACE connected",
+            "MMU_CHECK_GATES: no ACE connected",
+            "MMU_RECOVER: ACE status refreshed - no ACE connected",
+        ])
+
+    async def test_check_gate_finds_a_gate_on_the_second_ace(self):
+        patcher, responses = self._patcher(2)
+        gate = patcher.ace.units[1].gates[1]
+        gate.status = self.module.GATE_AVAILABLE
+        gate.filament_name = "PETG"
+
+        await self.module.MmuAcePatcher._on_gcode_mmu_check_gate(patcher, {"GATE": "5"}, None)
+
+        self.assertEqual(responses, ["MMU_CHECK_GATE: Gate #5 - AVAILABLE (PETG)"])
+
+    async def test_check_gates_and_recover_cover_every_ace(self):
+        patcher, responses = self._patcher(2)
+        patcher.ace.units[1].gates[3].status = self.module.GATE_AVAILABLE
+
+        await self.module.MmuAcePatcher._on_gcode_mmu_check_gates(patcher, {}, None)
+        await self.module.MmuAcePatcher._on_gcode_mmu_recover(patcher, {}, None)
+
+        self.assertIn("Gate #7: AVAILABLE", responses[0])
+        self.assertIn("1 gates available, 7 gates empty", responses[1])
+
+
+class MmuAceActiveSpoolIdTests(unittest.IsolatedAsyncioTestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.module = load_mmu_ace_module()
+
+    def _patcher(self, unit_count, gate):
+        m = self.module
+        patcher = m.MmuAcePatcher.__new__(m.MmuAcePatcher)
+        patcher.ace = m.MmuAce()
+        for index in range(unit_count):
+            unit = m.MmuAceUnit(index, f"ACE {index + 1}")
+            unit.gates = [m.MmuAceGate() for _ in range(4)]
+            patcher.ace.units.append(unit)
+        patcher.ace.gate = gate
+        return patcher
+
+    async def test_no_ace_has_no_active_spool(self):
+        patcher = self._patcher(0, gate=0)
+
+        self.assertEqual(await patcher._handle_get_spool_id(), {"spool_id": None})
+
+    async def test_a_gate_on_the_second_ace_reports_its_spool(self):
+        patcher = self._patcher(2, gate=6)
+        patcher.ace.units[1].gates[2].spool_id = 42
+
+        self.assertEqual(await patcher._handle_get_spool_id(), {"spool_id": 42})

@@ -16,6 +16,7 @@ import sys
 import time
 import traceback
 import tempfile
+import functools
 
 from collections import OrderedDict
 from dataclasses import dataclass, asdict
@@ -43,6 +44,7 @@ from .mmu_bypass import EXTRUDER_HINT, GATE_EDIT_HINT, NO_FILAMENT, FilamentInfo
 from .mmu_ace_spool_store import MmuAceSpoolStore
 from .mmu_ace_sku import SkuFormat, SkuIdSetting, parse_sku_id_formats
 from .mmu_ace_spool_matcher import MmuAceSpoolMatcher, SpoolAutoMatch, SpoolmanUnavailable
+from .mmu_ace_dryer import DEFAULT_DRYER_DURATION, MmuAceDryer, MmuDryerState, dryer_status_from_unit
 
 if TYPE_CHECKING:
     FlexCallback = Callable[..., Optional[Coroutine]]
@@ -128,19 +130,11 @@ class MmuUnitStatus:
     # unwinds any slot. Fluidd 1.38 greys those actions out without it.
     can_crossload: bool = True
     # Dryer Status
-    dryer_status: str = "stop"  # "stop", "drying", "heater_err"
+    dryer_status: str = MmuDryerState.STOP  # an MmuDryerState, or an unknown hub string as sent
     dryer_temp: int = 0
     dryer_target_temp: int = 0
     dryer_remaining: int = 0  # minutes
     dryer_humidity: int = 0
-
-@dataclass
-class MmuMachineStatus:
-    num_units: int
-    unit_0: MmuUnitStatus
-    unit_1: MmuUnitStatus
-    unit_2: MmuUnitStatus
-    unit_3: MmuUnitStatus
 
 @dataclass
 class MmuToolStatus:
@@ -203,9 +197,28 @@ class MmuStatus:
     grip: str
 
 @dataclass
+class MmuMachineStatus:
+    """One MmuUnitStatus per ACE, in unit order."""
+    units: List[MmuUnitStatus]
+
+    def to_json(self) -> Dict[str, Any]:
+        """Happy Hare's flat mmu_machine object: num_units plus unit_0..unit_{n-1}.
+        Fluidd and Mainsail loop to num_units and read each unit_<n> key, so the
+        count and the units share one object only here, on the way out."""
+        payload: Dict[str, Any] = {"num_units": len(self.units)}
+        for index, unit in enumerate(self.units):
+            payload[f"unit_{index}"] = asdict(unit)
+        return payload
+
+@dataclass
 class MmuAceStatus:
     mmu: MmuStatus
     mmu_machine: MmuMachineStatus
+
+    def to_json(self) -> Dict[str, Any]:
+        """The mmu and mmu_machine objects as Moonraker sends them to the web UIs.
+        Use this, not asdict(): asdict would send mmu_machine as {"units": [...]}."""
+        return {"mmu": asdict(self.mmu), "mmu_machine": self.mmu_machine.to_json()}
 
 # Happy Hare's settings macro. Mainsail's Tool Mapping dialog reads
 # automap_strategy from it with no fallback, so without it the dialog throws
@@ -409,10 +422,14 @@ class MmuAce:
     endless_spool_groups: List[int] = []
     action: str = ACTION_IDLE
 
+    def all_gates(self) -> List[MmuAceGate]:
+        """Every gate across all units, in global gate order (unit 0 gates first)."""
+        return [gate for unit in self.units for gate in unit.gates]
+
     def __init__(self):
-        self.units = [
-            MmuAceUnit(0, "ACE 1")
-        ]
+        # Empty until GoKlipper reports an ACE: with none connected the web UIs
+        # show only the bypass, not a made-up unit with empty gates.
+        self.units = []
 
         self.tools = []
 
@@ -680,6 +697,7 @@ class MmuAceController:
             self.printer = RemotePrinterController(self.server, host)
 
         self._last_gate_fingerprint: str = ""
+        self._ace_sensors_announced = False
         # Last temperature message logged per (unit_id, gate_index), used to
         # log gate temperatures only when they change (issue #130).
         self._last_gate_temp_log: Dict[tuple, Optional[str]] = {}
@@ -745,7 +763,8 @@ class MmuAceController:
             logging.info(f"ACE remains disabled: {reason}")
 
         self.ace.enabled = False
-        self.ace.units = [MmuAceUnit(0, "ACE 1")]
+        self._ace_sensors_announced = False
+        self.ace.units = []
         self.ace.tools = []
         self.ace.ttg_map = []
         self._invalidate_gate_cache()
@@ -882,7 +901,7 @@ class MmuAceController:
         """Send full status update"""
         try:
             status = self.get_status()
-            self.server.send_event("mmu_ace:status_update", asdict(status))
+            self.server.send_event("mmu_ace:status_update", status.to_json())
             self._last_status_update = time.time()
         except Exception as e:
             logging.error(f"Error sending status update: {e}")
@@ -918,6 +937,24 @@ class MmuAceController:
             current_gate_index -= len(unit.gates)
 
         return None
+
+    def _announce_ace_sensors(self, unit):
+        # Moonraker's data store reads heaters.available_sensors once, at
+        # klippy_ready, which is before the ACE reports its temperature. Ask it
+        # to read the list again now that a temperature exists. Once per ACE
+        # load: set_ace() and _disable_ace() clear the flag.
+        if self._ace_sensors_announced or getattr(unit, "temp", None) is None:
+            return
+        store = self.server.lookup_component("data_store", None)
+        init = getattr(store, "_init_sensors", None)
+        self._ace_sensors_announced = True
+        if init is None:
+            logging.warning(
+                "mmu_ace: Moonraker data_store has no _init_sensors; "
+                "ACE temperature will not be graphed until Moonraker restarts"
+            )
+            return
+        self._spawn(init())
 
     def _invalidate_gate_cache(self):
         """Invalidate gate lookup cache when units change."""
@@ -955,6 +992,7 @@ class MmuAceController:
 
     def set_ace(self, ace: MmuAce):
         self.ace = ace
+        self._ace_sensors_announced = False
         self._handle_status_update(force=True)
 
         # Cancel a retry loop left over from an earlier set_ace()/reinit() call
@@ -1397,6 +1435,7 @@ class MmuAceController:
             unit.status = hub["status"] if "status" in hub else None
             unit.temp = hub["temp"] if "temp" in hub else None
             unit.humidity = hub["humidity"] if "humidity" in hub else None
+            self._announce_ace_sensors(unit)
 
             if "dryer_status" in hub:
                 unit.dryer = hub["dryer_status"]
@@ -1523,7 +1562,7 @@ class MmuAceController:
         # Every gate is in place now, so claims that ended this rebuild can be seen.
         self._release_unblocked_gates()
 
-        gates = [g for u in self.ace.units for g in u.gates]
+        gates = self.ace.all_gates()
         fingerprint = str([
             (g.index, g.spool_id, g.status, g.material, g.color)
             for g in gates
@@ -1560,7 +1599,7 @@ class MmuAceController:
 
     def get_status(self) -> MmuAceStatus:
 
-        gates = [gate for gates in [unit.gates for unit in self.ace.units] for gate in gates]
+        gates = self.ace.all_gates()
         num_gates = len(gates)
         gate_status = [gate.status for gate in gates]
         gate_filament_name = [gate.filament_name if gate.filament_name else "" for gate in gates]
@@ -1686,43 +1725,15 @@ class MmuAceController:
             mmu_machine = self.get_machine_status()
         )
 
-    def get_machine_status(self):
-        # Fill missing units with a dummy one (Fluidd can't handle null).
-        # Up to 4 ACE units (16 colors, e.g. Kobra S1 Max with 4 ACE 2 Pro).
-        dummy_unit = MmuUnitStatus(
-            name="",
-            vendor="",
-            version="",
-            num_gates=0,
-            first_gate=0,
-            selector_type="",
-            variable_rotation_distances=False,
-            variable_bowden_lengths=False,
-            require_bowden_move=False,
-            filament_always_gripped=False,
-            has_bypass=False,
-            multi_gear=False,
-            dryer_status="stop",
-            dryer_temp=0,
-            dryer_target_temp=0,
-            dryer_remaining=0,
-            dryer_humidity=0
-        )
+    def get_machine_status(self) -> MmuMachineStatus:
+        # One unit per ACE, no placeholders for unused slots: Fluidd and Mainsail
+        # loop to num_units. With no ACE connected units is empty and both show
+        # only the bypass.
+        return MmuMachineStatus(units=[
+            self.get_unit_status(unit, index) for index, unit in enumerate(self.ace.units)
+        ])
 
-        def unit_or_dummy(index: int):
-            if len(self.ace.units) > index:
-                return self.get_unit_status(self.ace.units[index], index)
-            return dummy_unit
-
-        return MmuMachineStatus(
-            num_units = len(self.ace.units),
-            unit_0 = unit_or_dummy(0),
-            unit_1 = unit_or_dummy(1),
-            unit_2 = unit_or_dummy(2),
-            unit_3 = unit_or_dummy(3),
-        )
-
-    def get_unit_status(self, unit: MmuAceUnit, index: int):
+    def get_unit_status(self, unit: MmuAceUnit, index: int) -> MmuUnitStatus:
         status = MmuUnitStatus(
             name = unit.name,
             vendor = "Anycubic",
@@ -1741,7 +1752,8 @@ class MmuAceController:
 
         # Add dryer status if available
         if hasattr(unit, 'dryer') and unit.dryer:
-            status.dryer_status = unit.dryer.get("status", "stop")
+            dryer = dryer_status_from_unit(unit)
+            status.dryer_status = dryer.status
             # GoKlipper reports the ACE temperature and humidity on the hub
             # itself (filament_hubs[i].temp / .humidity) and the remaining
             # time as dryer_status.remain_time, in seconds (duration is in
@@ -1750,10 +1762,9 @@ class MmuAceController:
             temp = getattr(unit, 'temp', None)
             humidity = getattr(unit, 'humidity', None)
             status.dryer_temp = temp if temp is not None else unit.dryer.get("temp", 0)
-            status.dryer_target_temp = unit.dryer.get("target_temp", 0)
-            remain_seconds = unit.dryer.get("remain_time")
+            status.dryer_target_temp = dryer.target_temp
             status.dryer_remaining = (
-                -(-int(remain_seconds) // 60) if remain_seconds is not None
+                dryer.remaining if dryer.remaining is not None
                 else unit.dryer.get("remaining_time", 0)
             )
             status.dryer_humidity = humidity if humidity is not None else unit.dryer.get("humidity", 0)
@@ -2547,6 +2558,15 @@ class MmuAcePatcher:
         self.server = config.get_server()
         self.name = config.get_name()
         self.kobra = self.server.load_component(self.server.config, 'kobra')
+        # Dryer objects, commands and endpoints (mmu_ace_dryer.py). Temperature
+        # objects on by default; humidity off, since most hubs report none.
+        self.dryer = self._new_dryer(
+            temperature_sensor=config.getboolean("temperature_sensor", True),
+            humidity_sensor=config.getboolean("humidity_sensor", False),
+            # Minutes a dryer run lasts when a start does not give DURATION.
+            dryer_duration=config.getint("dryer_duration", DEFAULT_DRYER_DURATION),
+        )
+        self.kobra.register_status_patcher(self.dryer.add_to_heaters)
 
         host = config.get("host", None)
 
@@ -2617,9 +2637,8 @@ class MmuAcePatcher:
         # Spoolman emulation removed - causes system freeze
 
         # dryer control endpoints
-        self.server.register_endpoint("/server/filament_hub/start_drying", ['POST'], self._handle_start_drying)
-        self.server.register_endpoint("/server/filament_hub/stop_drying", ['POST'], self._handle_stop_drying)
-        self.server.register_endpoint("/server/filament_hub/set_fan_speed", ['POST'], self._handle_set_fan_speed)
+        for path, methods, handler in self.dryer.endpoints():
+            self.server.register_endpoint(path, methods, handler)
 
         # mmu status update notification
         self.server.register_notification("mmu_ace:status_update", "mmu_ace_status_update")
@@ -2674,9 +2693,7 @@ class MmuAcePatcher:
             "MMU_CHECK_GATES": self._on_gcode_mmu_check_gates,
             "MMU_GATE_SKUS": self._on_gcode_mmu_gate_skus,
             "MMU_RECOVER": self._on_gcode_mmu_recover,
-            "MMU_DRYER_START": self._on_gcode_dryer_start,
-            "MMU_DRYER_STOP": self._on_gcode_dryer_stop,
-            "MMU_DRYER_FAN_SPEED": self._on_gcode_dryer_fan_speed,
+            **self.dryer.gcode_handlers(),
         }
 
     def register_gcode_handler(self, cmd, callback: FlexCallback):
@@ -3303,8 +3320,11 @@ class MmuAcePatcher:
         self.ace_controller._handle_status_update(force=True)
 
         # Build status message for the specific gate
-        if gate >= 0 and gate < len(self.ace.units[0].gates):
-            gate_obj = self.ace.units[0].gates[gate]
+        gates = self.ace.all_gates()
+        if not gates:
+            message = "MMU_CHECK_GATE: no ACE connected"
+        elif 0 <= gate < len(gates):
+            gate_obj = gates[gate]
             if gate_obj.status == GATE_AVAILABLE or gate_obj.status == GATE_AVAILABLE_FROM_BUFFER:
                 message = f"MMU_CHECK_GATE: Gate #{gate} - AVAILABLE ({gate_obj.filament_name})"
             elif gate_obj.status == GATE_EMPTY:
@@ -3328,7 +3348,7 @@ class MmuAcePatcher:
 
         # Build status summary for all gates
         gates_status = []
-        for i, gate in enumerate(self.ace.units[0].gates):
+        for i, gate in enumerate(self.ace.all_gates()):
             if gate.status == GATE_AVAILABLE or gate.status == GATE_AVAILABLE_FROM_BUFFER:
                 gates_status.append(f"Gate #{i}: AVAILABLE ({gate.filament_name})")
             elif gate.status == GATE_EMPTY:
@@ -3336,7 +3356,10 @@ class MmuAcePatcher:
             else:
                 gates_status.append(f"Gate #{i}: UNKNOWN")
 
-        message = f"MMU_CHECK_GATES: ACE RFID Detection - {' | '.join(gates_status)}"
+        if gates_status:
+            message = f"MMU_CHECK_GATES: ACE RFID Detection - {' | '.join(gates_status)}"
+        else:
+            message = "MMU_CHECK_GATES: no ACE connected"
         logging.info(message)
         await self._send_gcode_response(message)
         return None  # Don't execute original command
@@ -3389,10 +3412,14 @@ class MmuAcePatcher:
         self.ace_controller._handle_status_update(force=True)
 
         # Build recovery status message
-        num_available = sum(1 for gate in self.ace.units[0].gates if gate.status in [GATE_AVAILABLE, GATE_AVAILABLE_FROM_BUFFER])
-        num_empty = sum(1 for gate in self.ace.units[0].gates if gate.status == GATE_EMPTY)
+        gates = self.ace.all_gates()
+        num_available = sum(1 for gate in gates if gate.status in [GATE_AVAILABLE, GATE_AVAILABLE_FROM_BUFFER])
+        num_empty = sum(1 for gate in gates if gate.status == GATE_EMPTY)
 
-        message = f"MMU_RECOVER: ACE status refreshed - {num_available} gates available, {num_empty} gates empty"
+        if gates:
+            message = f"MMU_RECOVER: ACE status refreshed - {num_available} gates available, {num_empty} gates empty"
+        else:
+            message = "MMU_RECOVER: ACE status refreshed - no ACE connected"
         logging.info(message)
         await self._send_gcode_response(message)
         return None  # Don't execute original command
@@ -3772,65 +3799,21 @@ class MmuAcePatcher:
             speed_override = self._get_gcode_arg_int("SPEED_OVERRIDE", args, default=gate.speed_override),
         )
 
-    async def _on_gcode_dryer_start(self, args: dict[str, str | None], delegate):
-        """Start dryer: MMU_DRYER_START UNIT=0 DURATION=120 [TEMP=45] [FAN_SPEED=0]
+    def _new_dryer(self, **settings) -> MmuAceDryer:
+        return MmuAceDryer(
+            get_ace=lambda: getattr(self, "ace", None),
+            send_request=lambda method, params: self.ace_controller.printer.send_request(method, params),
+            arg_int=self._get_gcode_arg_int,
+            error=lambda message: self.server.error(message),
+            refuse=lambda command: self._refuse_on_external_spool(command, hint=""),
+            **settings,
+        )
 
-        TEMP is optional and defaults to 45°C (suitable for PLA).
-        Use 55°C for PETG, 65°C for ABS.
-        """
-        if await self._refuse_on_external_spool("MMU_DRYER_START", hint=""):
-            return None
-        unit = self._get_gcode_arg_int("UNIT", args, default=0)
-        duration = self._get_gcode_arg_int("DURATION", args)  # minutes
-        temp = self._get_gcode_arg_int("TEMP", args, default=45)  # Temperature °C (default: PLA)
-        fan_speed = self._get_gcode_arg_int("FAN_SPEED", args, default=0)  # Fan speed
-
-        params = {
-            "id": unit,
-            "duration": duration,
-            "temp": temp,
-            "fan_speed": fan_speed
-        }
-
-        try:
-            await self.ace_controller.printer.send_request(
-                "filament_hub/start_drying",
-                params
-            )
-            logging.info(f"Started dryer on unit {unit} for {duration} minutes")
-        except Exception as e:
-            logging.error(f"Dryer start failed: {e}")
-
-    async def _on_gcode_dryer_stop(self, args: dict[str, str | None], delegate):
-        """Stop dryer: MMU_DRYER_STOP UNIT=0"""
-        if await self._refuse_on_external_spool("MMU_DRYER_STOP", hint=""):
-            return None
-        unit = self._get_gcode_arg_int("UNIT", args, default=0)
-
-        try:
-            await self.ace_controller.printer.send_request(
-                "filament_hub/stop_drying",
-                {"id": unit}
-            )
-            logging.info(f"Stopped dryer on unit {unit}")
-        except Exception as e:
-            logging.error(f"Dryer stop failed: {e}")
-
-    async def _on_gcode_dryer_fan_speed(self, args: dict[str, str | None], delegate):
-        """Adjust fan: MMU_DRYER_FAN_SPEED UNIT=0 SPEED=4000"""
-        if await self._refuse_on_external_spool("MMU_DRYER_FAN_SPEED", hint=""):
-            return None
-        unit = self._get_gcode_arg_int("UNIT", args, default=0)
-        speed = self._get_gcode_arg_int("SPEED", args)
-
-        try:
-            await self.ace_controller.printer.send_request(
-                "filament_hub/set_fan_speed",
-                {"id": unit, "fan_speed": speed}
-            )
-            logging.info(f"Set dryer fan speed to {speed} RPM on unit {unit}")
-        except Exception as e:
-            logging.error(f"Fan speed change failed: {e}")
+    @functools.cached_property
+    def dryer(self) -> MmuAceDryer:
+        """The dryer with default settings. __init__ replaces it with one built
+        from [mmu_ace]; this only serves patchers built without __init__."""
+        return self._new_dryer()
 
     def reinit(self):
 
@@ -3874,7 +3857,7 @@ class MmuAcePatcher:
         # self.selector.reinit()
 
     def get_status(self) -> dict:
-        return asdict(self.ace_controller.get_status())
+        return self.ace_controller.get_status().to_json()
 
     def close(self):
         """Called by Moonraker on every component at shutdown."""
@@ -3909,7 +3892,8 @@ class MmuAcePatcher:
 
         # Fresh copies: status values can end up in caches that update in place.
         mmu_status = {**self.get_status(),
-                      **{name: dict(value) for name, value in MMU_SOFTWARE_VARS_STATUS.items()}}
+                      **{name: dict(value) for name, value in MMU_SOFTWARE_VARS_STATUS.items()},
+                      **self.dryer.heater_objects()}
 
         # return the full, current status
         if not is_subscription_update:
@@ -4329,59 +4313,6 @@ class MmuAcePatcher:
 
         return destination
 
-    async def _handle_start_drying(self, web_request):
-        """Start ACE dryer (Anycubic N033 protocol)"""
-        hub_id = web_request.get_int("id")  # 0 or 1
-        fan_speed = web_request.get_int("fan_speed", 0)  # Fan speed, default 0
-        duration = web_request.get_int("duration")  # minutes
-        temp = web_request.get_int("temp")  # Temperature in °C (required)
-
-        params = {
-            "id": hub_id,
-            "duration": duration,
-            "temp": temp,
-            "fan_speed": fan_speed
-        }
-
-        try:
-            result = await self.ace_controller.printer.send_request(
-                "filament_hub/start_drying",
-                params
-            )
-            return {"result": "ok", "data": result}
-        except Exception as e:
-            logging.error(f"Failed to start dryer: {e}")
-            raise self.server.error(f"Dryer start failed: {e}")
-
-    async def _handle_stop_drying(self, web_request):
-        """Stop ACE dryer"""
-        hub_id = web_request.get_int("id")
-
-        try:
-            result = await self.ace_controller.printer.send_request(
-                "filament_hub/stop_drying",
-                {"id": hub_id}
-            )
-            return {"result": "ok"}
-        except Exception as e:
-            logging.error(f"Failed to stop dryer: {e}")
-            raise self.server.error(f"Dryer stop failed: {e}")
-
-    async def _handle_set_fan_speed(self, web_request):
-        """Adjust ACE dryer fan speed during operation"""
-        hub_id = web_request.get_int("id")
-        fan_speed = web_request.get_int("fan_speed")  # RPM
-
-        try:
-            result = await self.ace_controller.printer.send_request(
-                "filament_hub/set_fan_speed",
-                {"id": hub_id, "fan_speed": fan_speed}
-            )
-            return {"result": "ok"}
-        except Exception as e:
-            logging.error(f"Failed to set fan speed: {e}")
-            raise self.server.error(f"Fan speed change failed: {e}")
-
     async def _handle_mmu_request(self, web_request):
         return {
             "status": self.get_status()
@@ -4389,8 +4320,9 @@ class MmuAcePatcher:
 
     async def _handle_get_spool_id(self):
         """Return active spool ID (currently selected gate's spool_id)"""
-        if self.ace.gate >= 0 and self.ace.gate < len(self.ace.units[0].gates):
-            return {"spool_id": self.ace.units[0].gates[self.ace.gate].spool_id}
+        gates = self.ace.all_gates()
+        if 0 <= self.ace.gate < len(gates):
+            return {"spool_id": gates[self.ace.gate].spool_id}
         return {"spool_id": None}
 
     async def _handle_spoolman_proxy_ws(self, request_method: str, path: str, query: str = "", body=None, use_v2_response: bool = False):
