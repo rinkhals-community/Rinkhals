@@ -1908,6 +1908,140 @@ class MmuLoadActivationTests(AsyncControllerTestBase):
         self.assertEqual(spoolman.activated, [])
 
 
+class MmuEjectUnloadGateTests(AsyncControllerTestBase):
+    """Fluidd 1.38 offers Eject on every gate. Only the gate in the extruder has
+    filament in the hotend: ejecting any other gate must not heat the nozzle or
+    mark the MMU unloaded. The panel's Unload (no GATE=) unloads the loaded gate,
+    not all of them."""
+
+    def setUp(self):
+        super().setUp()
+        self.loop = CollectingEventLoop()
+        self.controller.eventloop = self.loop
+        self.patcher = self.module.MmuAcePatcher.__new__(self.module.MmuAcePatcher)
+        self.patcher.ace_controller = self.controller
+        self.patcher.ace = self.controller.ace
+        self.events: list[object] = []
+
+        async def send_response(message: str) -> None:
+            return None
+
+        async def ensure_temp(gate: int) -> bool:
+            self.events.append(("heat", gate))
+            return True
+
+        async def send_gcode(gcode: str) -> str:
+            self.events.append(gcode)
+            return "ok"
+
+        async def query_objects(objects: dict) -> dict:
+            return {"extruder": {"temperature": 250.0, "target": 250.0}}
+
+        self.patcher._send_gcode_response = send_response
+        self.patcher._ensure_extruder_temp = ensure_temp
+        self.controller.printer.send_gcode = send_gcode
+        self.controller.printer.query_objects = query_objects
+
+    def _load(self, gate: int) -> None:
+        ace = self.controller.ace
+        ace.gate = gate
+        ace.tool = gate
+        ace.loaded_gate = gate
+        ace.filament.pos = self.module.FILAMENT_POS_LOADED
+
+    async def _eject(self, gate: int) -> None:
+        await self.module.MmuAcePatcher._on_gcode_mmu_eject(
+            self.patcher, {"GATE": str(gate), "LENGTH": "30"}, None)
+        await self.loop.drain()
+
+    async def test_ejecting_the_loaded_gate_heats_unwinds_and_resets(self):
+        spoolman = self.server.add_spoolman()
+        self._load(1)
+
+        await self._eject(1)
+
+        self.assertEqual(self.events, [
+            ("heat", 1),
+            "UNWIND_FILAMENT ID=0 INDEX=1 LENGTH=30 SPEED=20",
+        ])
+        ace = self.controller.ace
+        self.assertEqual((ace.gate, ace.tool, ace.loaded_gate), (-1, -1, self.module.TOOL_GATE_UNKNOWN))
+        self.assertEqual(ace.filament.pos, self.module.FILAMENT_POS_UNLOADED)
+        self.assertEqual(spoolman.activated, [None])
+
+    async def test_ejecting_another_gate_only_unwinds_it(self):
+        spoolman = self.server.add_spoolman()
+        self._load(1)
+
+        await self._eject(2)
+
+        self.assertEqual(self.events, ["UNWIND_FILAMENT ID=0 INDEX=2 LENGTH=30 SPEED=20"])
+        ace = self.controller.ace
+        self.assertEqual((ace.gate, ace.tool, ace.loaded_gate), (1, 1, 1))
+        self.assertEqual(ace.filament.pos, self.module.FILAMENT_POS_LOADED)
+        self.assertEqual(spoolman.activated, [])
+
+    async def test_ejecting_with_nothing_loaded_does_not_heat(self):
+        await self._eject(2)
+
+        self.assertEqual(self.events, ["UNWIND_FILAMENT ID=0 INDEX=2 LENGTH=30 SPEED=20"])
+
+    async def test_ejecting_before_the_hub_reports_heats_but_keeps_state(self):
+        # Just after a restart the hub has not said what is loaded: any gate may
+        # be in the hotend, so heat as before, but do not reset a state we never had.
+        ace = self.controller.ace
+        ace.gate = 2
+        ace.loaded_gate = self.module.TOOL_GATE_UNKNOWN
+        ace.hub_reported_loaded = False
+        ace.filament.pos = self.module.FILAMENT_POS_UNKNOWN
+
+        await self._eject(2)
+
+        self.assertEqual(self.events, [
+            ("heat", 2),
+            "UNWIND_FILAMENT ID=0 INDEX=2 LENGTH=30 SPEED=20",
+        ])
+        self.assertEqual(ace.gate, 2)
+        self.assertEqual(ace.filament.pos, self.module.FILAMENT_POS_UNKNOWN)
+
+    async def test_ejecting_after_a_select_before_the_hub_reports_still_heats(self):
+        # MMU_SELECT sets filament.pos to unloaded without unloading anything,
+        # so it must not count as the hub having said nothing is loaded.
+        ace = self.controller.ace
+        ace.gate = 1
+        ace.loaded_gate = self.module.TOOL_GATE_UNKNOWN
+        ace.hub_reported_loaded = False
+        ace.filament.pos = self.module.FILAMENT_POS_UNLOADED
+
+        await self._eject(1)
+
+        self.assertEqual(self.events[0], ("heat", 1))
+
+    def test_hub_report_marks_the_loaded_state_known(self):
+        ace = self.controller.ace
+        ace.hub_reported_loaded = False
+        self.controller._sync_loaded_gate_from_current_filament(None)
+        self.assertFalse(ace.hub_reported_loaded)
+        self.controller._sync_loaded_gate_from_current_filament("")
+        self.assertTrue(ace.hub_reported_loaded)
+
+    async def test_unload_without_gate_unloads_the_loaded_gate(self):
+        self._load(1)
+
+        await self.module.MmuAcePatcher._on_gcode_mmu_unload(self.patcher, {"LENGTH": "40"}, None)
+
+        self.assertEqual(self.events, [
+            ("heat", 1),
+            "UNWIND_FILAMENT ID=0 INDEX=1 LENGTH=40 SPEED=20",
+        ])
+        self.assertEqual(self.controller.ace.loaded_gate, self.module.TOOL_GATE_UNKNOWN)
+
+    async def test_unload_without_gate_and_nothing_loaded_unwinds_all(self):
+        await self.module.MmuAcePatcher._on_gcode_mmu_unload(self.patcher, {}, None)
+
+        self.assertEqual(self.events, ["UNWIND_ALL_FILAMENT"])
+
+
 class MmuAceSpoolPersistenceTests(AsyncControllerTestBase):
     """Assignments survive a Moonraker restart, and are dropped when the evidence
     says the spool they referred to is gone."""
