@@ -8,6 +8,7 @@ import paho.mqtt.client as mqtt
 import urllib.parse
 import time
 import threading
+import logging
 import ssl
 import uuid
 import traceback
@@ -246,6 +247,8 @@ class CheckUpdateProgram:
             stopper = threading.Thread(target=self.cloud_client.loop_stop, daemon=True)
             stopper.start()
             stopper.join(MQTT_STOP_GRACE_SECONDS)
+            if stopper.is_alive():
+                logging.warning('Anycubic MQTT loop still busy (DNS?), left to finish in the background')
 
         if self.mqtt_result is None and self.mqtt_error is None:
             self.mqtt_error = 'Timed out waiting for Anycubic OTA response'

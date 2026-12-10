@@ -383,9 +383,28 @@ class NetworkFailureTests(OtaScreenTestCase):
         return [c.text for c in screen.panel_versions.children]
 
     def test_rinkhals_list_says_failed_with_no_network(self):
-        self.show(NetworkDown(), lambda: self.app.show_ota_rinkhals(True))
+        for requests in (NetworkDown(), NetworkDown(status_code=403)):
+            with self.subTest(status_code=requests.status_code):
+                self.show(requests, lambda: self.app.show_ota_rinkhals(True))
 
-        self.assertEqual(self.messages(self.app.screen_ota_rinkhals), ['Failed to load, tap refresh to try again'])
+                self.assertEqual(self.messages(self.app.screen_ota_rinkhals), ['Failed to load, tap refresh to try again'])
+
+    def test_rinkhals_list_still_shows_the_current_version_with_no_network(self):
+        with mock.patch.object(common.Rinkhals, 'get_current_version', lambda: rinkhals_version('20261101_01')):
+            self.show(NetworkDown(), lambda: self.app.show_ota_rinkhals(True))
+
+        screen = self.app.screen_ota_rinkhals
+        self.assertEqual(self.row_texts(screen), ['20261101_01'])
+        self.assertEqual(self.messages(screen)[-1], 'Failed to load, tap refresh to try again')
+
+    def test_firmware_list_keeps_anycubics_latest_when_the_manifest_fails(self):
+        with mock.patch.object(common.Firmware, 'get_latest_version', lambda: firmware_version('2.5.4.0')), \
+                mock.patch.object(common.Firmware, 'get_current_version', lambda: '2.5.3.5'):
+            self.show(NetworkDown(status_code=503), self.app.show_ota_firmware)
+
+        screen = self.app.screen_ota_firmware
+        self.assertEqual(self.row_texts(screen), ['2.5.4.0', '2.5.3.5'])
+        self.assertEqual(self.messages(screen)[-1], 'Failed to load, tap refresh to try again')
 
     def test_firmware_list_says_failed_when_the_manifest_cant_be_fetched(self):
         # The Anycubic check (MQTT) is a separate path; here it found nothing

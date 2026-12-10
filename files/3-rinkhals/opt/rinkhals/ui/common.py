@@ -1459,6 +1459,14 @@ class BaseApp:
         self.screen_ota.button_firmware_refresh.clear_event_cb()
         self.screen_ota.button_firmware_refresh.add_event_cb(lambda e: run_async(lambda: run_busy(refresh_firmware, True, self.screen_ota.button_firmware_refresh, self.screen_ota.label_firmware_latest_value)), lv.EVENT_CODE.CLICKED, None)
         run_async(lambda: run_busy(refresh_firmware, force, self.screen_ota.button_firmware_refresh, self.screen_ota.label_firmware_latest_value))
+    OTA_LIST_FAILED = 'Failed to load, tap refresh to try again'
+    def add_ota_list_message(self, panel, message):
+        label_message = lvr.label(panel)
+        label_message.set_width(lv.pct(100))
+        label_message.set_style_pad_top(lvr.get_global_margin(), lv.STATE.DEFAULT)
+        label_message.set_style_text_align(lv.TEXT_ALIGN.CENTER, lv.STATE.DEFAULT)
+        label_message.set_style_text_color(lvr.COLOR_DISABLED, lv.STATE.DEFAULT)
+        label_message.set_text(message)
     def show_ota_rinkhals(self, force=False):
         def load_available(refresh_id, force):
             # Empty the list while loading, unless a newer refresh has started
@@ -1471,9 +1479,16 @@ class BaseApp:
             rinkhals_current = Rinkhals.get_current_version()
             rinkhals_installed = Rinkhals.get_installed_versions()
 
+            # A failed fetch (no network) still lists the local versions, with
+            # the failure under them. None isn't cached, so the next open retries
+            fetch_failed = False
             if force or not self.cache_rinkhals_available:
                 include_test_versions = self.screen_ota_rinkhals.checkbox_include_test.get_checked()
-                available = Rinkhals.get_available_versions(include_test_versions)
+                try:
+                    available = Rinkhals.get_available_versions(include_test_versions)
+                except Exception:
+                    available = None  # Logged by the fetcher
+                    fetch_failed = True
                 if refresh_id != self.ota_rinkhals_refresh_id:
                     return
                 self.cache_rinkhals_available = available
@@ -1552,6 +1567,8 @@ class BaseApp:
                         tag_version.set_icon('')
                         tag_version.set_text('Latest')
 
+                if fetch_failed:
+                    self.add_ota_list_message(self.screen_ota_rinkhals.panel_versions, self.OTA_LIST_FAILED)
             finally:
                 lv.unlock()
         def refresh_available(force):
@@ -1574,7 +1591,7 @@ class BaseApp:
             if self.screen_ota_rinkhals.busy_refresh.run(load, self.OTA_REFRESH_TIMEOUT):
                 if not failed:
                     return
-                message = 'Failed to load, tap refresh to try again'
+                message = self.OTA_LIST_FAILED
             else:
                 logging.warning(f'Rinkhals version list refresh timed out after {self.OTA_REFRESH_TIMEOUT}s')
                 message = 'Timed out, tap refresh to try again'
@@ -1584,12 +1601,7 @@ class BaseApp:
                     return  # A newer refresh fills the list
                 self.ota_rinkhals_refresh_id += 1  # Drop the result if a hung load ever returns
                 self.screen_ota_rinkhals.panel_versions.clean()
-                label_message = lvr.label(self.screen_ota_rinkhals.panel_versions)
-                label_message.set_width(lv.pct(100))
-                label_message.set_style_pad_top(lvr.get_global_margin(), lv.STATE.DEFAULT)
-                label_message.set_style_text_align(lv.TEXT_ALIGN.CENTER, lv.STATE.DEFAULT)
-                label_message.set_style_text_color(lvr.COLOR_DISABLED, lv.STATE.DEFAULT)
-                label_message.set_text(message)
+                self.add_ota_list_message(self.screen_ota_rinkhals.panel_versions, message)
         def checkbox_include_test_cb(e):
             include_test_versions = self.screen_ota_rinkhals.checkbox_include_test.get_checked()
             self.screen_ota_rinkhals.checkbox_include_test.set_checked(not include_test_versions)
@@ -1613,9 +1625,17 @@ class BaseApp:
 
             firmware_current = Firmware.get_current_version()
 
+            # A failed manifest fetch still lists Anycubic's latest and the
+            # current version, with the failure under them. None isn't cached,
+            # so the next open retries
+            fetch_failed = False
             if force or not self.cache_firmware_available:
                 latest = Firmware.get_latest_version()
-                available = Firmware.get_available_versions()
+                try:
+                    available = Firmware.get_available_versions()
+                except Exception:
+                    available = None  # Logged by the fetcher
+                    fetch_failed = True
                 if refresh_id != self.ota_firmware_refresh_id:
                     return
                 self.cache_firmware_latest = latest
@@ -1690,6 +1710,8 @@ class BaseApp:
                         tag_version.set_icon('')
                         tag_version.set_text('Latest')
 
+                if fetch_failed:
+                    self.add_ota_list_message(self.screen_ota_firmware.panel_versions, self.OTA_LIST_FAILED)
             finally:
                 lv.unlock()
 
@@ -1713,7 +1735,7 @@ class BaseApp:
             if self.screen_ota_firmware.busy_refresh.run(load, self.OTA_REFRESH_TIMEOUT):
                 if not failed:
                     return
-                message = 'Failed to load, tap refresh to try again'
+                message = self.OTA_LIST_FAILED
             else:
                 logging.warning(f'Firmware version list refresh timed out after {self.OTA_REFRESH_TIMEOUT}s')
                 message = 'Timed out, tap refresh to try again'
@@ -1723,12 +1745,7 @@ class BaseApp:
                     return  # A newer refresh fills the list
                 self.ota_firmware_refresh_id += 1  # Drop the result if a hung load ever returns
                 self.screen_ota_firmware.panel_versions.clean()
-                label_message = lvr.label(self.screen_ota_firmware.panel_versions)
-                label_message.set_width(lv.pct(100))
-                label_message.set_style_pad_top(lvr.get_global_margin(), lv.STATE.DEFAULT)
-                label_message.set_style_text_align(lv.TEXT_ALIGN.CENTER, lv.STATE.DEFAULT)
-                label_message.set_style_text_color(lvr.COLOR_DISABLED, lv.STATE.DEFAULT)
-                label_message.set_text(message)
+                self.add_ota_list_message(self.screen_ota_firmware.panel_versions, message)
 
         self.screen_ota_firmware.icon_refresh.clear_event_cb()
         self.screen_ota_firmware.icon_refresh.add_event_cb(lambda e: run_async(lambda: refresh_available(True)), lv.EVENT_CODE.CLICKED, None)
