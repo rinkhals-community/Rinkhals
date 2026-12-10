@@ -920,7 +920,10 @@ class Kobra:
                 if 'state' in status['print_stats']: 
                     # Convert Kobra state
                     state = status['print_stats']['state']
-                    logging.info(f'[Kobra] Converted Kobra state {state}')
+                    # Every status update carries the state; log only changes (#304)
+                    if state != getattr(self, '_last_logged_kobra_state', None):
+                        self._last_logged_kobra_state = state
+                        logging.info(f'[Kobra] Converted Kobra state {state}')
 
                     if state.lower() == 'heating':
                         state = 'printing'
