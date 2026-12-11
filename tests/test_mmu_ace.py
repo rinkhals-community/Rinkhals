@@ -4885,6 +4885,40 @@ class MmuAceTtgMapCommandTests(_TtgMapPatcherBase):
         await self._ttg(patcher, {"MAP": "0,2,2,3"})
         self.assertEqual(responses, [])
 
+    async def test_exact_responses(self):
+        """What the console shows, byte for byte: the tool map's checks are
+        moving out of this handler and must keep every word (plan A2)."""
+        cases = [
+            ({"MAP": "0,x"}, "MMU_TTG_MAP: MAP=0,x is not a list of gate numbers"),
+            ({"MAP": "0,7,9"},
+             "MMU_TTG_MAP: gate 7, 9 does not exist (gates are 0 to 3). The tool map was not changed."),
+            ({"MAP": "0,1,2,3,0"},
+             "MMU_TTG_MAP: MAP has 5 entries but there are only 4 tools. The tool map was not changed."),
+            ({}, "MMU_TTG_MAP: T0>G0, T1>G1, T2>G2, T3>G3"),
+        ]
+        for args, expected in cases:
+            with self.subTest(args):
+                patcher, updates, responses = self._patcher()
+                await self._ttg(patcher, args)
+                self.assertEqual((updates, responses), ([], [expected]))
+
+    async def test_an_unknown_map_is_shown_as_such(self):
+        patcher, _, responses = self._patcher()
+        patcher.ace.ttg_map = []
+        await self._ttg(patcher, {})
+        self.assertEqual(responses, ["MMU_TTG_MAP: tool map not known yet"])
+
+    async def test_an_unknown_map_takes_a_map_of_any_length(self):
+        patcher, updates, responses = self._patcher()
+        patcher.ace.ttg_map = []
+        await self._ttg(patcher, {"MAP": "1,0"})
+        self.assertEqual((updates, responses), ([[1, 0]], []))
+
+    async def test_a_map_right_after_a_reset_is_ignored(self):
+        patcher, updates, responses = self._patcher()
+        await self._ttg(patcher, {"RESET": "1"})
+        await self._ttg(patcher, {"MAP": "3,2,1,0"})
+        self.assertEqual((updates, responses), ([[0, 1, 2, 3]], []))
 
 class MmuAceRemapTtgCommandTests(_TtgMapPatcherBase):
     """MMU_REMAP_TTG is what Mainsail's Tool Mapping dialog sends when a gate
@@ -4957,6 +4991,30 @@ class MmuAceRemapTtgCommandTests(_TtgMapPatcherBase):
         patcher._last_ttg_reset_time = 0.0
         await self._remap(patcher, {"MAP": "1,0"})
         self.assertEqual(updates[-1], [1, 0, 2, 3])
+
+    async def test_exact_responses(self):
+        """Byte for byte, as for MMU_TTG_MAP (plan A2)."""
+        cases = [
+            ({"TOOL": "4", "GATE": "0"},
+             "MMU_REMAP_TTG: tool 4 does not exist (tools are 0 to 3). The tool map was not changed."),
+            ({"TOOL": "1", "GATE": "7"},
+             "MMU_REMAP_TTG: gate 7 does not exist (gates are 0 to 3). The tool map was not changed."),
+            ({"TOOL": "9", "GATE": "9"},
+             "MMU_REMAP_TTG: tool 9 does not exist (tools are 0 to 3). The tool map was not changed."),
+        ]
+        for args, expected in cases:
+            with self.subTest(args):
+                patcher, updates, responses = self._patcher()
+                await self._remap(patcher, args)
+                self.assertEqual((updates, responses), ([], [expected]))
+
+    async def test_exact_response_for_an_unknown_map(self):
+        patcher, _, responses = self._patcher()
+        patcher.ace.ttg_map = []
+        await self._remap(patcher, {"TOOL": "0", "GATE": "1"})
+        self.assertEqual(responses, [
+            "MMU_REMAP_TTG: the tool map is not known yet (waiting for the ACE). "
+            "The tool map was not changed."])
 
 
 class MmuSoftwareVarsNameTests(unittest.TestCase):
@@ -5051,6 +5109,29 @@ class MmuAceEndlessSpoolCommandTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(patcher.ace.endless_spool_groups, [0, 1, 0, 1])
         self.assertTrue(any("GROUPS" in r for r in responses))
 
+    async def test_exact_responses(self):
+        """Byte for byte, as for MMU_TTG_MAP (plan A2)."""
+        cases = [
+            ({}, 'MMU_ENDLESS_SPOOL: give GROUPS="g0,g1,..." (one group per gate) or RESET=1.'),
+            ({"GROUPS": "a,0,0,0"},
+             "MMU_ENDLESS_SPOOL: GROUPS=a,0,0,0 is not a list of group numbers. "
+             "The groups were not changed."),
+            ({"GROUPS": "1,1"},
+             "MMU_ENDLESS_SPOOL: GROUPS needs 4 entries, one per gate, got 2. "
+             "The groups were not changed."),
+        ]
+        for args, expected in cases:
+            with self.subTest(args):
+                patcher, pushes, responses = self._patcher([0, 1, 0, 1])
+                await self._endless(patcher, args)
+                self.assertEqual(
+                    (patcher.ace.endless_spool_groups, pushes, responses),
+                    ([0, 1, 0, 1], [], [expected]))
+
+    async def test_blank_entries_are_group_zero(self):
+        patcher, _, _ = self._patcher([1, 1, 1, 1])
+        await self._endless(patcher, {"GROUPS": ",,2,"})
+        self.assertEqual(patcher.ace.endless_spool_groups, [0, 0, 2, 0])
 
 class MmuAceChangeToolTests(unittest.IsolatedAsyncioTestCase):
     """Fluidd 1.38's gate menu sends MMU_CHANGE_TOOL GATE=n ("Change tool").
