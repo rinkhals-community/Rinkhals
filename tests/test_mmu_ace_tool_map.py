@@ -20,10 +20,9 @@ PACKAGE = "testsupport.moonraker.components"
 
 try:
     TOOL_MAP: Any = importlib.import_module(f"{PACKAGE}.mmu_ace_tool_map")
-    CONSTANTS: Any = importlib.import_module(f"{PACKAGE}.mmu_ace_constants")
     MISSING_REASON = ""
 except ModuleNotFoundError as missing:
-    TOOL_MAP = CONSTANTS = None
+    TOOL_MAP = None
     MISSING_REASON = f"mmu_ace_tool_map not written yet (plan A2): {missing}"
 
 
@@ -46,9 +45,11 @@ class MmuAceToolMapShapeTests(_ToolMapTestBase):
         self.assertIsNot(first.ttg_map, second.ttg_map)
         self.assertIsNot(first.endless_spool_groups, second.endless_spool_groups)
 
-    def test_mmu_ace_reexports_the_constant(self):
-        self.assertEqual(CONSTANTS.TOOL_GATE_UNKNOWN, -1)
-        self.assertEqual(MMU_ACE.TOOL_GATE_UNKNOWN, CONSTANTS.TOOL_GATE_UNKNOWN)
+    def test_mmu_ace_keeps_the_tool_map_constants(self):
+        owner = TOOL_MAP.MmuAceToolMap
+        self.assertEqual((owner.TOOL_GATE_UNKNOWN, owner.TOOL_GATE_BYPASS), (-1, -2))
+        self.assertEqual(MMU_ACE.TOOL_GATE_UNKNOWN, owner.TOOL_GATE_UNKNOWN)
+        self.assertEqual(MMU_ACE.TOOL_GATE_BYPASS, owner.TOOL_GATE_BYPASS)
 
     def test_mmu_ace_keeps_a_live_list(self):
         """_set_ace_status appends to ace.ttg_map in place."""
@@ -104,7 +105,7 @@ class MmuAceToolMapLookupTests(_ToolMapTestBase):
 
     def test_tool_for_an_unused_gate_is_unknown(self):
         tool_map = self._map(ttg_map=(0, 2, 2, 3))
-        self.assertEqual(tool_map.tool_for_gate(1), CONSTANTS.TOOL_GATE_UNKNOWN)
+        self.assertEqual(tool_map.tool_for_gate(1), TOOL_MAP.MmuAceToolMap.TOOL_GATE_UNKNOWN)
 
     def test_describe_and_map_arg(self):
         tool_map = self._map(ttg_map=(0, 3, 2, 1))

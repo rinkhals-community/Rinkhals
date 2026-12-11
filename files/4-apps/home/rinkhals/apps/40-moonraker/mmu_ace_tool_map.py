@@ -10,8 +10,6 @@ import logging
 
 from typing import List, Optional, Sequence
 
-from .mmu_ace_constants import TOOL_GATE_UNKNOWN
-
 
 class MmuAceToolMap:
     """The TTG map and endless-spool groups of one ACE setup.
@@ -19,6 +17,11 @@ class MmuAceToolMap:
     Both lists are kept as given, never copied: the ACE status rebuild appends
     to ttg_map in place.
     """
+
+    # A tool or gate that is not known (nothing selected, no tool uses a gate).
+    TOOL_GATE_UNKNOWN = -1
+    # The bypass: filament fed past the ACE, from the external spool.
+    TOOL_GATE_BYPASS = -2
 
     def __init__(self):
         # ttg_map[tool] is the gate that tool prints from.
@@ -60,7 +63,7 @@ class MmuAceToolMap:
         for tool, gate_index in enumerate(self.ttg_map):
             if gate_index == gate:
                 return tool
-        return TOOL_GATE_UNKNOWN
+        return self.TOOL_GATE_UNKNOWN
 
     def describe(self) -> str:
         """The map as MMU_TTG_MAP shows it: "T0>G0, T1>G3"; empty when unknown."""

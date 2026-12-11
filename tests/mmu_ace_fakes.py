@@ -16,7 +16,7 @@ MODULE_PATH = (
 MODULE_NAME = "testsupport.moonraker.components.mmu_ace"
 # mmu_ace imports these as package siblings, so they must exist under those
 # names before mmu_ace itself is executed.
-SIBLING_MODULES = ("mmu_ace_constants", "mmu_ace_tool_map", "mmu_ace_spool_store", "mmu_ace_sku", "mmu_ace_spoolman_client", "mmu_ace_spool_matcher", "mmu_ace_dryer")
+SIBLING_MODULES = ("mmu_ace_tool_map", "mmu_ace_spool_store", "mmu_ace_sku", "mmu_ace_spoolman_client", "mmu_ace_spool_matcher", "mmu_ace_dryer")
 COMMON_NAME = "testsupport.moonraker.common"
 SIBLING_MODULES += ("mmu_bypass",)
 

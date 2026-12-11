@@ -44,9 +44,12 @@ from .mmu_ace_spool_store import MmuAceSpoolStore
 from .mmu_ace_sku import SkuFormat, SkuIdSetting, parse_sku_id_formats
 from .mmu_ace_spool_matcher import MmuAceSpoolMatcher, SpoolAutoMatch
 from .mmu_ace_spoolman_client import SpoolmanClient, SpoolmanUnavailable
-from .mmu_ace_constants import TOOL_GATE_BYPASS, TOOL_GATE_UNKNOWN
 from .mmu_ace_tool_map import MmuAceToolMap
 from .mmu_ace_dryer import DEFAULT_DRYER_DURATION, MmuAceDryer, MmuDryerState, dryer_status_from_unit
+
+# Owned by the tool map; kept here under the names mmu_ace has always used.
+TOOL_GATE_UNKNOWN = MmuAceToolMap.TOOL_GATE_UNKNOWN
+TOOL_GATE_BYPASS = MmuAceToolMap.TOOL_GATE_BYPASS
 
 if TYPE_CHECKING:
     FlexCallback = Callable[..., Optional[Coroutine]]
