@@ -366,6 +366,107 @@ class SpoolmanQueryModelTests(unittest.TestCase):
         self.assertEqual(CLIENT.SpoolQuery().params(), ())
 
 
+HAS_SPOOL_INFO = CLIENT is not None and hasattr(CLIENT.SpoolmanClient, "refresh_spool_info")
+
+
+def _named_spool(spool_id: int, vendor: Optional[str] = "Prusament",
+                 name: Optional[str] = "PLA Galaxy Black") -> dict:
+    spool = _spool(spool_id)
+    spool["filament"]["name"] = name
+    spool["filament"]["vendor"] = {"id": 1, "name": vendor} if vendor else None
+    return spool
+
+
+@unittest.skipUnless(HAS_SPOOL_INFO, "SpoolmanClient has no spool naming cache yet")
+class SpoolmanClientSpoolInfoTests(_ClientTestBase):
+    """What Spoolman says a spool is called, cached by spool ID. The client
+    starts no task: the caller asks whether a lookup is due and runs it."""
+
+    def setUp(self):
+        super().setUp()
+        self.spoolman = self._add_spoolman()
+        self.http = self.spoolman.http_client
+        self.http.set_spools([_named_spool(7), _named_spool(8, vendor=None, name=" ")])
+
+    def _age(self, seconds: float) -> None:
+        for info in self.client.spool_info.values():
+            info.fetched -= seconds
+        for spool_id in self.client._spool_info_failed_at:
+            self.client._spool_info_failed_at[spool_id] -= seconds
+
+    def test_naming_reads_vendor_and_name_with_blanks_as_none(self):
+        info = CLIENT.SpoolInfo.from_spool(_named_spool(8, vendor="  ", name=" PLA "))
+        self.assertIsNone(info.vendor)
+        self.assertEqual(info.name, "PLA")
+
+    def test_the_filament_name_does_not_repeat_the_vendor(self):
+        self.assertEqual(CLIENT.filament_name("Prusament", "PLA Galaxy Black"),
+                         "Prusament PLA Galaxy Black")
+        self.assertEqual(CLIENT.filament_name("Prusament", "prusament PLA"), "prusament PLA")
+        self.assertEqual(CLIENT.filament_name("", "PLA"), "PLA")
+
+    async def test_any_spool_fetched_by_id_is_cached(self):
+        await self.client.get_spool(7)
+
+        self.assertEqual(self.client.spool_info[7].vendor, "Prusament")
+        self.assertFalse(self.client.spool_info_due(7))
+
+    async def test_spools_on_a_list_are_not_cached(self):
+        await self.client.collect_spools(CLIENT.SpoolQuery(), lambda spool: True)
+
+        self.assertEqual(self.client.spool_info, {})
+
+    def test_an_unknown_spool_is_due_and_nothing_is_due_without_spoolman(self):
+        self.assertTrue(self.client.spool_info_due(7))
+        self.server._components.pop("spoolman")
+        self.assertFalse(self.client.spool_info_due(7))
+
+    async def test_refresh_returns_the_naming_and_it_expires(self):
+        info = await self.client.refresh_spool_info(7)
+
+        self.assertEqual((info.vendor, info.name), ("Prusament", "PLA Galaxy Black"))
+        self.assertFalse(self.client.spool_info_due(7))
+        self._age(self.client.SPOOL_INFO_TTL_S)
+        self.assertTrue(self.client.spool_info_due(7))
+
+    async def test_a_lookup_in_flight_is_not_due_again(self):
+        during: list = []
+        real_get_spool = self.client.get_spool
+
+        async def get_spool(spool_id: int) -> Optional[dict]:
+            during.append(self.client.spool_info_due(spool_id))
+            return await real_get_spool(spool_id)
+
+        self.client.get_spool = get_spool
+        await self.client.refresh_spool_info(7)
+
+        self.assertEqual(during, [False])
+
+    async def test_a_spool_gone_from_spoolman_is_dropped_and_rests(self):
+        await self.client.refresh_spool_info(7)
+        self._age(self.client.SPOOL_INFO_TTL_S)
+        self.http.set_spools([])
+
+        self.assertIsNone(await self.client.refresh_spool_info(7))
+
+        self.assertNotIn(7, self.client.spool_info)
+        self.assertFalse(self.client.spool_info_due(7))
+        self._age(self.client.SPOOL_INFO_RETRY_S)
+        self.assertTrue(self.client.spool_info_due(7))
+
+    async def test_an_outage_rests_and_keeps_what_was_known(self):
+        await self.client.refresh_spool_info(7)
+        self._age(self.client.SPOOL_INFO_TTL_S)
+        self.http.fail = True
+
+        with self.assertLogs(level=logging.INFO) as logs:
+            info = await self.client.refresh_spool_info(7)
+
+        self.assertEqual(info.vendor, "Prusament")
+        self.assertFalse(self.client.spool_info_due(7))
+        self.assertIn("details unavailable", "\n".join(logs.output))
+
+
 class SpoolmanClientPagingTests(_ClientTestBase):
     def setUp(self):
         super().setUp()
