@@ -5961,3 +5961,73 @@ class MmuAceActiveSpoolIdTests(unittest.IsolatedAsyncioTestCase):
         patcher.ace.units[1].gates[2].spool_id = 42
 
         self.assertEqual(await patcher._handle_get_spool_id(), {"spool_id": 42})
+
+
+class MmuAceTtgMapStatusRebuildTests(unittest.TestCase):
+    """_set_ace_status() rebuilds the tool map on every hub poll. A custom map
+    must survive it while the gates still fit, and fall back to 1:1 when the
+    gate count changes (issue #49)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.module = load_mmu_ace_module()
+
+    def setUp(self):
+        patcher = mock.patch.object(self.module.asyncio, "create_task", lambda coro: DummyTask(coro))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.controller = self.module.MmuAceController(DummyServer(), host=None)
+        self.controller.ace = self.module.MmuAce()
+        self.controller._handle_status_update = lambda *args, **kwargs: None
+        self.controller._set_ace_status(build_mixed_hub())
+
+    def _two_unit_hub(self):
+        hub = build_mixed_hub()
+        second = copy.deepcopy(hub["filament_hubs"][0])
+        second["id"] = 1
+        hub["filament_hubs"].append(second)
+        return hub
+
+    def test_the_default_map_is_one_to_one(self):
+        self.assertEqual(self.controller.ace.ttg_map, [0, 1, 2, 3])
+
+    def test_a_custom_map_survives_the_next_rebuild(self):
+        self.controller.update_ttg_map([3, 2, 1, 0])
+
+        self.controller._set_ace_status(build_mixed_hub())
+
+        self.assertEqual(self.controller.ace.ttg_map, [3, 2, 1, 0])
+
+    def test_a_custom_map_falls_back_to_one_to_one_when_a_unit_is_added(self):
+        self.controller.update_ttg_map([3, 2, 1, 0])
+
+        self.controller._set_ace_status(self._two_unit_hub())
+
+        self.assertEqual(self.controller.ace.ttg_map, list(range(8)))
+
+    def test_a_map_pointing_at_a_missing_gate_falls_back_to_one_to_one(self):
+        self.controller.update_ttg_map([0, 1, 2, 7])
+
+        self.controller._set_ace_status(build_mixed_hub())
+
+        self.assertEqual(self.controller.ace.ttg_map, [0, 1, 2, 3])
+
+
+class MmuAceInstanceStateTests(unittest.TestCase):
+    """Each MmuAce must own its lists. Today ttg_map and endless_spool_groups
+    are class-level lists that __init__ does not replace, so two instances share
+    them until something assigns a new list."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.module = load_mmu_ace_module()
+
+    @unittest.expectedFailure
+    def test_instances_do_not_share_the_tool_map(self):
+        first, second = self.module.MmuAce(), self.module.MmuAce()
+        self.assertIsNot(first.ttg_map, second.ttg_map)
+
+    @unittest.expectedFailure
+    def test_instances_do_not_share_the_endless_spool_groups(self):
+        first, second = self.module.MmuAce(), self.module.MmuAce()
+        self.assertIsNot(first.endless_spool_groups, second.endless_spool_groups)
