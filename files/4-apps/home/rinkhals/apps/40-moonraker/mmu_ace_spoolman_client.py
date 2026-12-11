@@ -14,7 +14,7 @@ import time
 
 from collections import OrderedDict
 
-from typing import Any, Callable, Optional
+from typing import Any, Awaitable, Callable, Optional
 from urllib.parse import quote
 
 
@@ -62,6 +62,11 @@ class SpoolmanClient:
         """Whether Moonraker has a [spoolman] section loaded, right now."""
         return self.server.lookup_component("spoolman", None) is not None
 
+    @property
+    def active_spool_id(self) -> Optional[int]:
+        """Moonraker's active spool; None when there is none or no [spoolman]."""
+        return getattr(self.server.lookup_component("spoolman", None), "spool_id", None)
+
     def clear_cache(self) -> None:
         self._cache.clear()
 
@@ -71,17 +76,24 @@ class SpoolmanClient:
             raise SpoolmanUnavailable("no spoolman component")
         return spoolman
 
-    async def set_active_spool(self, spool_id: Optional[int]) -> None:
-        """Point Moonraker's active spool at spool_id; None deactivates it.
+    def send_active_spool(self, spool_id: Optional[int]) -> Optional[Awaitable[Any]]:
+        """Point Moonraker's active spool at spool_id now; None deactivates it.
 
+        For callers that cannot await: the component is called at once, and
+        whatever is left to wait for is handed back rather than awaited.
         Errors from the component propagate: activation is best-effort, and
         that is the caller's decision to make.
         """
         spoolman = self._spoolman()
         # Synchronous at the pinned Moonraker commit, but cheap to tolerate both.
         result = spoolman.set_active_spool(spool_id)
-        if inspect.isawaitable(result):
-            await result
+        return result if inspect.isawaitable(result) else None
+
+    async def set_active_spool(self, spool_id: Optional[int]) -> None:
+        """send_active_spool, awaited to the end."""
+        left = self.send_active_spool(spool_id)
+        if left is not None:
+            await left
 
     async def get_spool(self, spool_id: int) -> Optional[dict]:
         """One spool by ID, or None if Spoolman says there is no such spool.

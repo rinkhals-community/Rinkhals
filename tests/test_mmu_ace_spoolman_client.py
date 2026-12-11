@@ -160,6 +160,45 @@ class SpoolmanClientActiveSpoolTests(_ClientTestBase):
             await self.client.set_active_spool(5)
 
 
+class SpoolmanClientSendActiveSpoolTests(_ClientTestBase):
+    """send_active_spool calls the component at once, for callers that cannot
+    await: what is left to wait for comes back instead of being awaited."""
+
+    def test_a_synchronous_component_is_called_now_and_nothing_is_left(self):
+        spoolman = self._add_spoolman()
+
+        self.assertIsNone(self.client.send_active_spool(None))
+        self.assertEqual(spoolman.activated, [None])
+
+    def test_an_awaitable_component_hands_back_what_to_await(self):
+        spoolman = self._add_spoolman(awaitable=True)
+
+        left = self.client.send_active_spool(4)
+
+        self.assertEqual(spoolman.activated, [4])
+        self.assertIsNotNone(left)
+
+    def test_raises_unavailable_without_the_component(self):
+        with self.assertRaises(CLIENT.SpoolmanUnavailable):
+            self.client.send_active_spool(None)
+
+
+class SpoolmanClientActiveSpoolIdTests(_ClientTestBase):
+    def test_none_without_the_component(self):
+        self.assertIsNone(self.client.active_spool_id)
+
+    def test_none_before_any_spool_is_set(self):
+        self._add_spoolman()
+
+        self.assertIsNone(self.client.active_spool_id)
+
+    def test_the_spool_moonraker_last_set(self):
+        spoolman = self._add_spoolman()
+        spoolman.set_active_spool(12)
+
+        self.assertEqual(self.client.active_spool_id, 12)
+
+
 class SpoolmanClientGetSpoolTests(_ClientTestBase):
     def setUp(self):
         super().setUp()

@@ -8,7 +8,6 @@ import filecmp
 import json
 import ast
 import logging
-import inspect
 import os
 import asyncio
 import shutil
@@ -715,7 +714,7 @@ class MmuAceController:
         # replace these after construction.
         self.bypass = MmuBypass(
             spools=SpoolSource(
-                active_spool_id=lambda: getattr(self.server.lookup_component("spoolman", None), "spool_id", None),
+                active_spool_id=lambda: self.spoolman.active_spool_id,
                 in_ace=lambda spool_id: self._spool_in_ace(spool_id),
                 take_from_ace=lambda spool_id: self._take_spool_from_ace(spool_id),
                 clear_active=lambda: self._deactivate_spoolman(),
@@ -797,14 +796,12 @@ class MmuAceController:
 
     def _deactivate_spoolman(self):
         """Clear Spoolman's active spool, if there is a Spoolman."""
-        spoolman = self.server.lookup_component("spoolman", None)
-        if spoolman is None:
+        if not self.spoolman.configured:
             return
         logging.info("[mmu_ace] Feed switched between the ACE and the external spool: "
                      "Spoolman active spool cleared")
-        # Synchronous at the pinned Moonraker commit, but cheap to tolerate both.
-        result = spoolman.set_active_spool(None)
-        if inspect.isawaitable(result):
+        result = self.spoolman.send_active_spool(None)
+        if result is not None:
             async def wait_for_it():
                 await result
             self._spawn(wait_for_it())
@@ -1388,18 +1385,14 @@ class MmuAceController:
         outage must never propagate into the MMU component.
         """
         try:
-            spoolman = self.server.lookup_component("spoolman", None)
-            if spoolman is None:
+            if not self.spoolman.configured:
                 return
 
             spool_id = self._manual_spool_overrides.get(gate_index)
             if not spool_id or spool_id <= 0:
                 spool_id = None
 
-            # Synchronous at the pinned Moonraker commit, but cheap to tolerate both.
-            result = spoolman.set_active_spool(spool_id)
-            if inspect.isawaitable(result):
-                await result
+            await self.spoolman.set_active_spool(spool_id)
 
             if spool_id is None:
                 logging.info(f"Gate {gate_index} loaded: no Spoolman spool assigned, "
@@ -1596,7 +1589,7 @@ class MmuAceController:
         set its active spool, but never write gate-map data back into Spoolman's
         filament records, which is what "push" means in Happy Hare.
         """
-        if self.server.lookup_component("spoolman", None) is None:
+        if not self.spoolman.configured:
             return "off"
         return "readonly"
 
@@ -2049,7 +2042,7 @@ class MmuAceController:
         """
         if not (self._matcher.enabled or self._matcher.sku_spool_id_enabled):
             return
-        if self.server.lookup_component("spoolman", None) is None:
+        if not self.spoolman.configured:
             # Auto-match is set in [mmu_ace], Spoolman in its own section, and
             # nothing ties them: matching on with no [spoolman] (or one that
             # failed to load) is a config state, not an outage. Say so once and
@@ -2341,7 +2334,7 @@ class MmuAceController:
         self._ensure_spoolman_info(spool_id)
 
     def _ensure_spoolman_info(self, spool_id: int):
-        if self.server.lookup_component("spoolman", None) is None:
+        if not self.spoolman.configured:
             return
         now = time.monotonic()
         info = self._spool_info.get(spool_id)
