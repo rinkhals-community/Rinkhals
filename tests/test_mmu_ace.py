@@ -6095,20 +6095,18 @@ class MmuAceTtgMapStatusRebuildTests(unittest.TestCase):
 
 
 class MmuAceInstanceStateTests(unittest.TestCase):
-    """Each MmuAce must own its lists. Today ttg_map and endless_spool_groups
-    are class-level lists that __init__ does not replace, so two instances share
-    them until something assigns a new list."""
+    """Each MmuAce must own its lists: ttg_map and endless_spool_groups used to
+    be class-level lists that two instances shared until something assigned a
+    new list."""
 
     @classmethod
     def setUpClass(cls):
         cls.module = load_mmu_ace_module()
 
-    @unittest.expectedFailure
     def test_instances_do_not_share_the_tool_map(self):
         first, second = self.module.MmuAce(), self.module.MmuAce()
         self.assertIsNot(first.ttg_map, second.ttg_map)
 
-    @unittest.expectedFailure
     def test_instances_do_not_share_the_endless_spool_groups(self):
         first, second = self.module.MmuAce(), self.module.MmuAce()
         self.assertIsNot(first.endless_spool_groups, second.endless_spool_groups)

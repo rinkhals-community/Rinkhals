@@ -44,6 +44,8 @@ from .mmu_ace_spool_store import MmuAceSpoolStore
 from .mmu_ace_sku import SkuFormat, SkuIdSetting, parse_sku_id_formats
 from .mmu_ace_spool_matcher import MmuAceSpoolMatcher, SpoolAutoMatch
 from .mmu_ace_spoolman_client import SpoolmanClient, SpoolmanUnavailable
+from .mmu_ace_constants import TOOL_GATE_BYPASS, TOOL_GATE_UNKNOWN
+from .mmu_ace_tool_map import MmuAceToolMap
 from .mmu_ace_dryer import DEFAULT_DRYER_DURATION, MmuAceDryer, MmuDryerState, dryer_status_from_unit
 
 if TYPE_CHECKING:
@@ -297,9 +299,6 @@ class MmuAcePrintState(Enum):
 
 UNIT_UNKNOWN = -1
 
-TOOL_GATE_UNKNOWN = -1
-TOOL_GATE_BYPASS = -2
-
 # Maximum tools for memory management (prevents unbounded list growth)
 MAX_TOOLS = 32  # Reasonable limit for multi-material printing
 
@@ -413,13 +412,11 @@ class MmuAce:
     tool: int = TOOL_GATE_UNKNOWN
     loaded_gate: int = TOOL_GATE_UNKNOWN  # Track which gate is physically loaded in extruder
     hub_reported_loaded: bool = False  # The hub has said what is loaded (current_filament) at least once
-    ttg_map: List[int] = []
     num_toolchanges: int = 0
     last_tool: int = TOOL_GATE_UNKNOWN
     next_tool: int = TOOL_GATE_UNKNOWN
     operation: str = ""
     filament: MmuAceFilament = MmuAceFilament()
-    endless_spool_groups: List[int] = []
     action: str = ACTION_IDLE
 
     def all_gates(self) -> List[MmuAceGate]:
@@ -432,6 +429,24 @@ class MmuAce:
         self.units = []
 
         self.tools = []
+        self.tool_map = MmuAceToolMap()
+
+    # The tool map owns these; kept as attributes for every reader and writer.
+    @property
+    def ttg_map(self) -> List[int]:
+        return self.tool_map.ttg_map
+
+    @ttg_map.setter
+    def ttg_map(self, value: List[int]) -> None:
+        self.tool_map.ttg_map = value
+
+    @property
+    def endless_spool_groups(self) -> List[int]:
+        return self.tool_map.endless_spool_groups
+
+    @endless_spool_groups.setter
+    def endless_spool_groups(self, value: List[int]) -> None:
+        self.tool_map.endless_spool_groups = value
 
 class PrinterController:
     async def send_request(self, method: str, params: Dict[str, Any], default: Any = Sentinel.MISSING) -> Any:
@@ -1539,15 +1554,9 @@ class MmuAceController:
         if self.bypass.update(filament_hub, ace.enabled):
             self._last_gate_fingerprint = ""  # force the push below
 
-        # Restore the previous tool-to-gate map if it still matches the
-        # current topology (same tool count, and every entry points at a gate
-        # that still exists). A custom mapping the user set via MMU_TTG_MAP
-        # therefore survives status polls, while an actual change in the
-        # number of gates (a unit added or removed) cleanly falls back to the
-        # 1:1 default that was just rebuilt above. See issue #49.
-        if (len(previous_ttg_map) == len(self.ace.ttg_map)
-                and all(0 <= gate_index < global_gate_index for gate_index in previous_ttg_map)):
-            self.ace.ttg_map = previous_ttg_map
+        # A custom map set via MMU_TTG_MAP survives the poll if it still fits
+        # the gates; a change in the gate count keeps the default (issue #49).
+        self.ace.tool_map.keep_if_fits(previous_ttg_map, global_gate_index)
 
         # Absent means "the hub did not say", not "nothing loaded". Defaulting to
         # "" made every full rebuild assert unloaded and undo what a partial update
@@ -1663,11 +1672,8 @@ class MmuAceController:
         # Fluidd expects null when no encoder is present, not a disabled encoder object
         encoder_status = None
 
-        # Ensure endless_spool_groups has correct length (Fluidd expects array with num_gates entries)
-        endless_spool_groups = self.ace.endless_spool_groups
-        if len(endless_spool_groups) != num_gates:
-            # Fill with zeros if empty or wrong length
-            endless_spool_groups = [0] * num_gates
+        # Fluidd expects one group per gate
+        endless_spool_groups = self.ace.tool_map.status_groups(num_gates)
 
         return MmuAceStatus(
             mmu = MmuStatus(
@@ -1771,8 +1777,9 @@ class MmuAceController:
         return MmuSlicerToolMapStatus([self.get_tool_status(tool_index, tool) for tool_index, tool in enumerate(self.ace.tools)])
 
     def get_tool_status(self, tool_index: int, tool: MmuAceTool):
-        # Get gate info from ttg_map
-        gate_index = self.ace.ttg_map[tool_index] if tool_index < len(self.ace.ttg_map) else -1
+        gate_index = self.ace.tool_map.gate_for_tool(tool_index)
+        if gate_index is None:
+            gate_index = -1
 
         # Find the gate using cached lookup
         gate = None
@@ -2762,11 +2769,7 @@ class MmuAcePatcher:
                 self.ace.gate = gate
 
                 # Find tool that maps to this gate (reverse TTG lookup)
-                self.ace.tool = -1
-                for tool_idx, gate_idx in enumerate(self.ace.ttg_map):
-                    if gate_idx == gate:
-                        self.ace.tool = tool_idx
-                        break
+                self.ace.tool = self.ace.tool_map.tool_for_gate(gate)
 
                 # Set filament_pos to UNLOADED (selection is not loading, just preparation)
                 self.ace.filament.pos = FILAMENT_POS_UNLOADED
@@ -2777,8 +2780,9 @@ class MmuAcePatcher:
                 logging.error(f"Invalid gate {gate}, total gates: {num_gates}")
         elif tool >= 0:
             # Resolve tool to gate via TTG map
-            if tool < len(self.ace.ttg_map):
-                self.ace.gate = self.ace.ttg_map[tool]
+            mapped_gate = self.ace.tool_map.gate_for_tool(tool)
+            if mapped_gate is not None:
+                self.ace.gate = mapped_gate
                 self.ace.tool = tool
 
                 # Set filament_pos to UNLOADED (selection is not loading, just preparation)
@@ -3223,8 +3227,9 @@ class MmuAcePatcher:
         gate = self._get_gcode_arg_int("GATE", args, default=-1)
         tool = self._get_gcode_arg_int("TOOL", args, default=-1)
         if gate < 0 and tool >= 0:
-            if tool < len(self.ace.ttg_map):
-                gate = self.ace.ttg_map[tool]
+            mapped_gate = self.ace.tool_map.gate_for_tool(tool)
+            if mapped_gate is not None:
+                gate = mapped_gate
             else:
                 await self._send_gcode_response(
                     f"MMU_CHANGE_TOOL: tool {tool} is not in the tool map")
@@ -3440,7 +3445,7 @@ class MmuAcePatcher:
         if reset == 1:
             # Reset to default: Tool 0 → Gate 0, Tool 1 → Gate 1, etc.
             num_gates = sum(len(unit.gates) for unit in self.ace.units)
-            ttg_map = list(range(num_gates))
+            ttg_map = MmuAceToolMap.default_map(num_gates)
             logging.info(f"MMU_TTG_MAP: Reset to default {ttg_map}")
             self.ace_controller.update_ttg_map(ttg_map)
             # Block further MAP updates for 2 seconds to prevent Fluidd from re-applying old map
@@ -3451,7 +3456,7 @@ class MmuAcePatcher:
         # No MAP: show the current map, as Happy Hare does, instead of failing
         # on the missing argument.
         if "MAP" not in args:
-            mapping = ", ".join(f"T{tool}>G{gate}" for tool, gate in enumerate(self.ace.ttg_map))
+            mapping = self.ace.tool_map.describe()
             await self._send_gcode_response(f"MMU_TTG_MAP: {mapping or 'tool map not known yet'}")
             return None
 
@@ -3464,31 +3469,11 @@ class MmuAcePatcher:
 
         ttg_map_str = self._get_gcode_arg_str("MAP", args)
         num_gates = sum(len(unit.gates) for unit in self.ace.units)
-        current_map = list(self.ace.ttg_map)
         try:
-            values = [int(value) for value in ttg_map_str.split(",") if value.strip() != ""]
-        except ValueError:
-            await self._send_gcode_response(f"MMU_TTG_MAP: MAP={ttg_map_str} is not a list of gate numbers")
+            ttg_map = self.ace.tool_map.apply_map(ttg_map_str, num_gates)
+        except ValueError as e:
+            await self._send_gcode_response(f"MMU_TTG_MAP: {e}")
             return None
-        invalid = [gate for gate in values if not 0 <= gate < num_gates]
-        if invalid:
-            await self._send_gcode_response(
-                f"MMU_TTG_MAP: gate {', '.join(str(g) for g in invalid)} does not exist "
-                f"(gates are 0 to {num_gates - 1}). The tool map was not changed."
-            )
-            return None
-        if current_map and len(values) > len(current_map):
-            await self._send_gcode_response(
-                f"MMU_TTG_MAP: MAP has {len(values)} entries but there are only "
-                f"{len(current_map)} tools. The tool map was not changed."
-            )
-            return None
-        # A partial MAP sets the first tools and keeps the rest. Storing it as-is
-        # left the map shorter than the tool list: a print started before the
-        # next ACE poll failed indexing it, and the poll itself then threw the map
-        # away because its length no longer matched (#131, where MAP=0,2 was used
-        # on a four-gate ACE).
-        ttg_map = values + current_map[len(values):]
         self.ace_controller.update_ttg_map(ttg_map)
         await self._note_ttg_map_applies_next_print()
 
@@ -3510,29 +3495,13 @@ class MmuAcePatcher:
             return None
 
         num_gates = sum(len(unit.gates) for unit in self.ace.units)
-        ttg_map = list(self.ace.ttg_map)
-        if not ttg_map:
-            await self._send_gcode_response(
-                "MMU_REMAP_TTG: the tool map is not known yet (waiting for the ACE). "
-                "The tool map was not changed."
-            )
-            return None
-        if not 0 <= tool < len(ttg_map):
-            await self._send_gcode_response(
-                f"MMU_REMAP_TTG: tool {tool} does not exist (tools are 0 to {len(ttg_map) - 1}). "
-                f"The tool map was not changed."
-            )
-            return None
-        if not 0 <= gate < num_gates:
-            await self._send_gcode_response(
-                f"MMU_REMAP_TTG: gate {gate} does not exist (gates are 0 to {num_gates - 1}). "
-                f"The tool map was not changed."
-            )
-            return None
-
         # No reset cooldown here: it guards against Fluidd re-sending its old
         # MAP after a RESET, not against a gate the user just picked.
-        ttg_map[tool] = gate
+        try:
+            ttg_map = self.ace.tool_map.remap(tool, gate, num_gates)
+        except ValueError as e:
+            await self._send_gcode_response(f"MMU_REMAP_TTG: {e}")
+            return None
         logging.info(f"MMU_REMAP_TTG: tool {tool} -> gate {gate}, map {ttg_map}")
         self.ace_controller.update_ttg_map(ttg_map)
         await self._note_ttg_map_applies_next_print()
@@ -3566,7 +3535,7 @@ class MmuAcePatcher:
         # Mainsail's Tool Mapping Reset sends this alongside MMU_TTG_MAP RESET=1
         # (#239). Every gate in one group is what Rinkhals reports by default.
         if self._get_gcode_arg_int("RESET", args, default=0) == 1:
-            self.ace.endless_spool_groups = [0] * num_gates
+            self.ace.tool_map.reset_endless_groups(num_gates)
             self.ace_controller._handle_status_update(force=False)
             logging.info(f"Endless spool groups reset: {self.ace.endless_spool_groups}")
             return None
@@ -3580,29 +3549,14 @@ class MmuAcePatcher:
         groups_str = self._get_gcode_arg_str("GROUPS", args) or ""
         logging.debug(f"handle _on_gcode_mmu_endless_spool groups_str: {groups_str}")
 
-        # Parse groups: "0,0,1,1" means gate 0+1 are group 0, gate 2+3 are group 1
-        # Handle empty strings (e.g., ",,0" becomes [0, 0, 0])
         try:
-            groups = [int(g) if g.strip() else 0 for g in groups_str.split(",")]
-        except ValueError:
-            await self._send_gcode_response(
-                f"MMU_ENDLESS_SPOOL: GROUPS={groups_str} is not a list of group numbers. "
-                f"The groups were not changed."
-            )
+            self.ace.tool_map.set_endless_groups(groups_str, num_gates)
+        except ValueError as e:
+            await self._send_gcode_response(f"MMU_ENDLESS_SPOOL: {e}")
             return None
-
-        if len(groups) != num_gates:
-            logging.error(f"GROUPS length {len(groups)} != num_gates {num_gates}")
-            await self._send_gcode_response(
-                f"MMU_ENDLESS_SPOOL: GROUPS needs {num_gates} entries, one per gate, "
-                f"got {len(groups)}. The groups were not changed."
-            )
-            return None
-
-        self.ace.endless_spool_groups = groups
         self.ace_controller._handle_status_update(force=False)  # Debounce
 
-        logging.info(f"Endless spool groups updated: {groups}")
+        logging.info(f"Endless spool groups updated: {self.ace.endless_spool_groups}")
 
     # Triggered on spool edit in ui
     async def _on_gcode_mmu_gate_map(self, args: dict[str, str | None], delegate):
@@ -4034,33 +3988,30 @@ class MmuAcePatcher:
 
                 logging.info(f"Mapping: paint_index {tool_index} (T{tool_index}) → ams_index {gate_index} ({gate.filament_name})")
 
-                # Add backup gates from endless spool groups
-                if gate_index < len(self.ace.endless_spool_groups):
+                # Add backup gates from endless spool groups: every other gate
+                # in this gate's group
+                for backup_gate_index in self.ace.tool_map.backup_gates(gate_index):
                     endless_spool_group = self.ace.endless_spool_groups[gate_index]
+                    # Find backup gate info
+                    backup_current_gate_index = backup_gate_index
+                    backup_gate = None
+                    for u in self.ace.units:
+                        num_gates = len(u.gates)
+                        if backup_current_gate_index < num_gates:
+                            backup_gate = u.gates[backup_current_gate_index]
+                            break
+                        backup_current_gate_index -= num_gates
 
-                    # Find all other gates in the same endless spool group
-                    for backup_gate_index, backup_group in enumerate(self.ace.endless_spool_groups):
-                        if backup_gate_index != gate_index and backup_group == endless_spool_group and endless_spool_group > 0:
-                            # Find backup gate info
-                            backup_current_gate_index = backup_gate_index
-                            backup_gate = None
-                            for u in self.ace.units:
-                                num_gates = len(u.gates)
-                                if backup_current_gate_index < num_gates:
-                                    backup_gate = u.gates[backup_current_gate_index]
-                                    break
-                                backup_current_gate_index -= num_gates
-
-                            if backup_gate:
-                                # Add backup gate with same paint_index (same color) but different ams_index (gate)
-                                mapping.append({
-                                    "paint_index": tool_index,
-                                    "ams_index": backup_gate_index,
-                                    "paint_color": backup_gate.color,
-                                    "ams_color": backup_gate.color,
-                                    "material_type": backup_gate.material
-                                })
-                                logging.info(f"Endless Spool: paint_index {tool_index} (T{tool_index}) can use Gate {backup_gate_index} as backup for Gate {gate_index} (group {endless_spool_group})")
+                    if backup_gate:
+                        # Add backup gate with same paint_index (same color) but different ams_index (gate)
+                        mapping.append({
+                            "paint_index": tool_index,
+                            "ams_index": backup_gate_index,
+                            "paint_color": backup_gate.color,
+                            "ams_color": backup_gate.color,
+                            "material_type": backup_gate.material
+                        })
+                        logging.info(f"Endless Spool: paint_index {tool_index} (T{tool_index}) can use Gate {backup_gate_index} as backup for Gate {gate_index} (group {endless_spool_group})")
 
 
             # A tool the print uses but that we left out of the mapping is only
@@ -4077,7 +4028,7 @@ class MmuAcePatcher:
                     message = (
                         f"Not starting this print: {'; '.join(problems)}. Load filament into "
                         "that gate, or change which gate each tool uses with MMU_TTG_MAP "
-                        f"(the current map is MAP={','.join(str(g) for g in self.ace.ttg_map)}), "
+                        f"(the current map is MAP={self.ace.tool_map.map_arg()}), "
                         "then start the print again."
                     )
                     logging.error(f"patch_print_data: {message}")
