@@ -27,10 +27,26 @@ quit() {
         echo 0 > $B/duty_cycle; [ -n "$SAVED_P" ] && echo $SAVED_P > $B/period; [ -n "$SAVED_D" ] && echo $SAVED_D > $B/duty_cycle
     fi
 
+    save_failed_start_logs
     ./stop.sh
     touch /useremain/rinkhals/.disable-rinkhals
 
     exit 1
+}
+
+# The logs of this start are in /tmp, so they are gone once the printer is turned off,
+# which is usually the first thing anyone does after a failed start (#285, #287).
+# Keep a copy in this version's logs folder, where every debug bundle already looks
+save_failed_start_logs() {
+    rm -f $RINKHALS_ROOT/logs/failed-start-*.log
+
+    for LOG_FILE in $RINKHALS_LOGS/*.log; do
+        [ -f $LOG_FILE ] || continue
+        tail -c 262144 $LOG_FILE > $RINKHALS_ROOT/logs/failed-start-$(basename $LOG_FILE)
+    done
+    dmesg 2> /dev/null | tail -n 300 > $RINKHALS_ROOT/logs/failed-start-dmesg.log
+
+    sync
 }
 
 cd $RINKHALS_ROOT
