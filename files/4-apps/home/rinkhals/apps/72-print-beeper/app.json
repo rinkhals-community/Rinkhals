@@ -1,0 +1,6 @@
+{
+  "$version": "1",
+  "name": "Print Beeper",
+  "description": "Sound alerts on print completion, pause or error.",
+  "version": "1.0"
+}
