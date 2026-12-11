@@ -2121,6 +2121,62 @@ class MmuEjectUnloadGateTests(AsyncControllerTestBase):
 
         self.assertEqual(self.events, ["UNWIND_ALL_FILAMENT"])
 
+    # MMU_UNLOAD GATE=n follows the same rule as eject: only the loaded gate
+    # needs the nozzle hot, and only unloading it leaves the MMU unloaded.
+
+    async def _unload(self, gate: int) -> None:
+        await self.module.MmuAcePatcher._on_gcode_mmu_unload(
+            self.patcher, {"GATE": str(gate), "LENGTH": "40"}, None)
+        await self.loop.drain()
+
+    async def test_unloading_the_loaded_gate_heats_unwinds_and_resets(self):
+        spoolman = self.server.add_spoolman()
+        self._load(1)
+
+        await self._unload(1)
+
+        self.assertEqual(self.events, [
+            ("heat", 1),
+            "UNWIND_FILAMENT ID=0 INDEX=1 LENGTH=40 SPEED=20",
+        ])
+        ace = self.controller.ace
+        self.assertEqual((ace.gate, ace.tool, ace.loaded_gate), (-1, -1, self.module.TOOL_GATE_UNKNOWN))
+        self.assertEqual(ace.filament.pos, self.module.FILAMENT_POS_UNLOADED)
+        self.assertEqual(spoolman.activated, [None])
+
+    async def test_unloading_another_gate_only_unwinds_it(self):
+        spoolman = self.server.add_spoolman()
+        self._load(1)
+
+        await self._unload(2)
+
+        self.assertEqual(self.events, ["UNWIND_FILAMENT ID=0 INDEX=2 LENGTH=40 SPEED=20"])
+        ace = self.controller.ace
+        self.assertEqual((ace.gate, ace.tool, ace.loaded_gate), (1, 1, 1))
+        self.assertEqual(ace.filament.pos, self.module.FILAMENT_POS_LOADED)
+        self.assertEqual(spoolman.activated, [])
+
+    async def test_unloading_a_gate_with_nothing_loaded_does_not_heat(self):
+        await self._unload(2)
+
+        self.assertEqual(self.events, ["UNWIND_FILAMENT ID=0 INDEX=2 LENGTH=40 SPEED=20"])
+
+    async def test_unloading_before_the_hub_reports_heats_but_keeps_state(self):
+        ace = self.controller.ace
+        ace.gate = 2
+        ace.loaded_gate = self.module.TOOL_GATE_UNKNOWN
+        ace.hub_reported_loaded = False
+        ace.filament.pos = self.module.FILAMENT_POS_UNKNOWN
+
+        await self._unload(2)
+
+        self.assertEqual(self.events, [
+            ("heat", 2),
+            "UNWIND_FILAMENT ID=0 INDEX=2 LENGTH=40 SPEED=20",
+        ])
+        self.assertEqual(ace.gate, 2)
+        self.assertEqual(ace.filament.pos, self.module.FILAMENT_POS_UNKNOWN)
+
 
 class MmuAceSpoolPersistenceTests(AsyncControllerTestBase):
     """Assignments survive a Moonraker restart, and are dropped when the evidence
