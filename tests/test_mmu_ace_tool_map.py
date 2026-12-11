@@ -131,6 +131,11 @@ class MmuAceToolMapApplyMapTests(_ToolMapTestBase):
     def test_blank_entries_are_skipped(self):
         self.assertEqual(self._map().apply_map("1,,0", 4), [1, 0, 2, 3])
 
+    def test_a_map_with_no_value_changes_nothing(self):
+        for map_str in ("", None):
+            with self.subTest(map_str):
+                self.assertEqual(self._map(ttg_map=(3, 2, 1, 0)).apply_map(map_str, 4), [3, 2, 1, 0])
+
     def test_an_unknown_map_takes_any_length(self):
         self.assertEqual(TOOL_MAP.MmuAceToolMap().apply_map("1,0", 4), [1, 0])
 

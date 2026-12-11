@@ -4938,6 +4938,14 @@ class MmuAceTtgMapCommandTests(_TtgMapPatcherBase):
                 await self._ttg(patcher, args)
                 self.assertEqual((updates, responses), ([], [expected]))
 
+    async def test_map_with_no_value_keeps_the_map_instead_of_throwing(self):
+        # MAP= with nothing after it reaches the handler as None.
+        for value in ("", None):
+            with self.subTest(value):
+                patcher, updates, responses = self._patcher()
+                await self._ttg(patcher, {"MAP": value})
+                self.assertEqual((updates, responses), ([[0, 1, 2, 3]], []))
+
     async def test_an_unknown_map_is_shown_as_such(self):
         patcher, _, responses = self._patcher()
         patcher.ace.ttg_map = []
