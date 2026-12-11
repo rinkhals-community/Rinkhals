@@ -6,9 +6,29 @@ The handlers keep the console prefix, the reset cooldown and the status pushes;
 a refusal here is a ValueError whose text is the rest of the console line.
 """
 
+import json
 import logging
+import time
 
-from typing import List, Optional, Sequence
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Sequence
+
+GcodeArgs = Dict[str, Optional[str]]
+Delegate = Callable[[], Awaitable[Any]]
+
+
+def gcode_int_arg(args: GcodeArgs, name: str, default: Optional[int] = None) -> int:
+    """An integer G-code argument. A missing or unparsable value gives the
+    default; without one it raises ValueError with the console wording."""
+    if name in args and args[name] is not None:
+        try:
+            return int(args[name])
+        except ValueError:
+            if default is not None:
+                return default
+            raise ValueError(f"Invalid integer for {name}: {args[name]}")
+    if default is not None:
+        return default
+    raise ValueError(f"Required parameter {name} not found")
 
 
 class MmuAceToolMap:
@@ -162,3 +182,168 @@ class MmuAceToolMap:
         group = self.endless_spool_groups[gate]
         return [backup for backup, backup_group in enumerate(self.endless_spool_groups)
                 if backup != gate and backup_group == group and group > 0]
+
+
+class MmuAceToolMapCommands:
+    """MMU_TTG_MAP, MMU_REMAP_TTG and MMU_ENDLESS_SPOOL: the console side of
+    MmuAceToolMap. Each answer keeps its command's console prefix.
+
+    Everything it needs is a callback, looked up on each command:
+    tool_map() the map to change; num_gates() how many gates the ACE has;
+    refuse(command) answers and returns True when external spool mode leaves
+    nothing to map; respond(message) answers on the console; map_changed(map)
+    stores a new map and pushes status; groups_changed() pushes status after
+    an endless-spool edit; query_objects(objects) asks GoKlipper.
+    """
+
+    # Fluidd re-sends its old MAP right after a RESET; ignore MAP this long.
+    RESET_COOLDOWN_S = 2.0
+
+    def __init__(self,
+                 tool_map: Callable[[], MmuAceToolMap],
+                 num_gates: Callable[[], int],
+                 refuse: Callable[[str], Awaitable[bool]],
+                 respond: Callable[[str], Awaitable[None]],
+                 map_changed: Callable[[List[int]], None],
+                 groups_changed: Callable[[], None],
+                 query_objects: Callable[[dict], Awaitable[Any]],
+                 clock: Callable[[], float] = time.time) -> None:
+        self._tool_map = tool_map
+        self._num_gates = num_gates
+        self._refuse = refuse
+        self._respond = respond
+        self._map_changed = map_changed
+        self._groups_changed = groups_changed
+        self._query_objects = query_objects
+        self._clock = clock
+        # When MMU_TTG_MAP RESET=1 last ran; 0 means never.
+        self.last_reset_time = 0.0
+
+    # Wiring
+
+    def gcode_handlers(self) -> Dict[str, Callable[[GcodeArgs, Delegate], Awaitable[Any]]]:
+        return {
+            "MMU_TTG_MAP": self.on_gcode_mmu_ttg_map,
+            "MMU_REMAP_TTG": self.on_gcode_mmu_remap_ttg,
+            "MMU_ENDLESS_SPOOL": self.on_gcode_mmu_endless_spool,
+        }
+
+    # G-code commands
+
+    async def on_gcode_mmu_ttg_map(self, args: GcodeArgs, delegate: Optional[Delegate]) -> None:
+        """MMU_TTG_MAP [RESET=1] [MAP=g0,g1,...]; with neither, shows the map."""
+        logging.debug(f"handle mmu_ttg_map: {json.dumps(args)}")
+        if await self._refuse("MMU_TTG_MAP"):
+            return None
+
+        if gcode_int_arg(args, "RESET", default=0) == 1:
+            # Reset to default: Tool 0 -> Gate 0, Tool 1 -> Gate 1, etc.
+            ttg_map = MmuAceToolMap.default_map(self._num_gates())
+            logging.info(f"MMU_TTG_MAP: Reset to default {ttg_map}")
+            self._map_changed(ttg_map)
+            self.last_reset_time = self._clock()
+            await self._note_map_applies_next_print()
+            return None
+
+        # No MAP: show the current map, as Happy Hare does, instead of failing
+        # on the missing argument.
+        if "MAP" not in args:
+            mapping = self._tool_map().describe()
+            await self._respond(f"MMU_TTG_MAP: {mapping or 'tool map not known yet'}")
+            return None
+
+        since_reset = self._clock() - self.last_reset_time
+        if since_reset < self.RESET_COOLDOWN_S:
+            logging.info(f"MMU_TTG_MAP: Ignoring MAP update within {self.RESET_COOLDOWN_S}s "
+                         f"cooldown after RESET (elapsed: {since_reset:.2f}s)")
+            return None
+
+        try:
+            ttg_map = self._tool_map().apply_map(args["MAP"], self._num_gates())
+        except ValueError as e:
+            await self._respond(f"MMU_TTG_MAP: {e}")
+            return None
+        self._map_changed(ttg_map)
+        await self._note_map_applies_next_print()
+        return None
+
+    # Triggered when a gate is picked in Mainsail's Tool Mapping dialog (#239)
+    async def on_gcode_mmu_remap_ttg(self, args: GcodeArgs, delegate: Optional[Delegate]) -> None:
+        """MMU_REMAP_TTG TOOL=<t> GATE=<g> maps one tool. In Happy Hare,
+        MMU_TTG_MAP is an alias of this command, so without TOOL/GATE it takes
+        RESET and MAP the same way."""
+        if await self._refuse("MMU_REMAP_TTG"):
+            return None
+        if "TOOL" not in args and "GATE" not in args:
+            return await self.on_gcode_mmu_ttg_map(args, delegate)
+
+        try:
+            tool = gcode_int_arg(args, "TOOL")
+            gate = gcode_int_arg(args, "GATE")
+        except ValueError as e:
+            await self._respond(f"MMU_REMAP_TTG: {e}. The tool map was not changed.")
+            return None
+
+        # No reset cooldown here: it guards against Fluidd re-sending its old
+        # MAP after a RESET, not against a gate the user just picked.
+        try:
+            ttg_map = self._tool_map().remap(tool, gate, self._num_gates())
+        except ValueError as e:
+            await self._respond(f"MMU_REMAP_TTG: {e}")
+            return None
+        logging.info(f"MMU_REMAP_TTG: tool {tool} -> gate {gate}, map {ttg_map}")
+        self._map_changed(ttg_map)
+        await self._note_map_applies_next_print()
+        return None
+
+    # Triggered on ToolToGate edit in ui
+    async def on_gcode_mmu_endless_spool(self, args: GcodeArgs, delegate: Optional[Delegate]) -> None:
+        """MMU_ENDLESS_SPOOL GROUPS="g0,g1,..." | RESET=1 (Happy Hare compatible)."""
+        if await self._refuse("MMU_ENDLESS_SPOOL"):
+            return None
+        logging.debug(f"handle _on_gcode_mmu_endless_spool: {json.dumps(args)}")
+        tool_map = self._tool_map()
+        num_gates = self._num_gates()
+
+        # Mainsail's Tool Mapping Reset sends this alongside MMU_TTG_MAP RESET=1
+        # (#239). Every gate in one group is what Rinkhals reports by default.
+        if gcode_int_arg(args, "RESET", default=0) == 1:
+            tool_map.reset_endless_groups(num_gates)
+            self._groups_changed()
+            logging.info(f"Endless spool groups reset: {tool_map.endless_spool_groups}")
+            return None
+
+        if "GROUPS" not in args:
+            await self._respond(
+                'MMU_ENDLESS_SPOOL: give GROUPS="g0,g1,..." (one group per gate) or RESET=1.'
+            )
+            return None
+
+        groups_str = args["GROUPS"] or ""
+        logging.debug(f"handle _on_gcode_mmu_endless_spool groups_str: {groups_str}")
+
+        try:
+            tool_map.set_endless_groups(groups_str, num_gates)
+        except ValueError as e:
+            await self._respond(f"MMU_ENDLESS_SPOOL: {e}")
+            return None
+        self._groups_changed()  # Debounced
+        logging.info(f"Endless spool groups updated: {tool_map.endless_spool_groups}")
+        return None
+
+    async def _note_map_applies_next_print(self) -> None:
+        """The tool-to-gate map reaches GoKlipper once, at print start (see
+        patch_print_data). Changing it while a print is running only changes
+        Rinkhals' own state, which the API then reports as if it had applied.
+        Say so in the console instead of letting it look applied (#131)."""
+        try:
+            result = await self._query_objects({"print_stats": ["state"]})
+            state = str(((result or {}).get("print_stats") or {}).get("state", "") or "").lower()
+        except Exception as e:
+            logging.debug(f"MMU_TTG_MAP: could not read print state: {e}")
+            return
+        if state in ("printing", "paused"):
+            await self._respond(
+                "MMU_TTG_MAP: the new tool map applies from the next print. "
+                "The print that is running keeps the gate mapping it started with."
+            )

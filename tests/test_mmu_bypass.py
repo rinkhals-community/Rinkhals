@@ -355,9 +355,9 @@ class MmuAceExternalSpoolCommandTests(unittest.IsolatedAsyncioTestCase):
             (p._on_gcode_mmu_gate_map, {"GATE": "0", "SPOOLID": "5"}),
             (p._on_gcode_mmu_gate_map, {"MAP": "{0: {'spool_id': 5}}"}),
             (p._on_gcode_mmu_set_spool, {"GATE": "0", "SPOOLID": "5"}),
-            (p._on_gcode_mmu_ttg_map, {"MAP": "1,0,2,3"}),
-            (p._on_gcode_mmu_remap_ttg, {"TOOL": "0", "GATE": "1"}),
-            (p._on_gcode_mmu_endless_spool, {"GROUPS": "0,0,1,1"}),
+            (p.tool_map_commands.on_gcode_mmu_ttg_map, {"MAP": "1,0,2,3"}),
+            (p.tool_map_commands.on_gcode_mmu_remap_ttg, {"TOOL": "0", "GATE": "1"}),
+            (p.tool_map_commands.on_gcode_mmu_endless_spool, {"GROUPS": "0,0,1,1"}),
         ]
         for handler, args in cases:
             with self.subTest(handler=handler.__name__, args=args):

@@ -4868,7 +4868,6 @@ class _TtgMapPatcherBase(unittest.IsolatedAsyncioTestCase):
     def _patcher(self, state="standby"):
         m = self.module
         patcher = m.MmuAcePatcher.__new__(m.MmuAcePatcher)
-        patcher._last_ttg_reset_time = 0.0
         patcher.ace = make_fake_ace(m, [object()] * 4)
         updates, responses = [], []
 
@@ -4897,7 +4896,7 @@ class MmuAceTtgMapCommandTests(_TtgMapPatcherBase):
     (issue #131)."""
 
     async def _ttg(self, patcher, args):
-        return await self.module.MmuAcePatcher._on_gcode_mmu_ttg_map(patcher, args, None)
+        return await patcher.tool_map_commands.on_gcode_mmu_ttg_map(args, None)
 
     async def test_a_partial_map_sets_the_first_tools_and_keeps_the_rest(self):
         # What the #131 reporter typed on a four-gate ACE.
@@ -4963,7 +4962,7 @@ class MmuAceRemapTtgCommandTests(_TtgMapPatcherBase):
     forwarded to GoKlipper and lost."""
 
     async def _remap(self, patcher, args):
-        return await self.module.MmuAcePatcher._on_gcode_mmu_remap_ttg(patcher, args, None)
+        return await patcher.tool_map_commands.on_gcode_mmu_remap_ttg(args, None)
 
     async def test_picking_a_gate_maps_only_that_tool(self):
         # Exactly what Mainsail sends.
@@ -4994,7 +4993,7 @@ class MmuAceRemapTtgCommandTests(_TtgMapPatcherBase):
         # The reset cooldown is there for Fluidd re-sending its old MAP, not
         # for a gate the user just picked.
         patcher, updates, _ = self._patcher()
-        patcher._last_ttg_reset_time = time.time()
+        patcher.tool_map_commands.last_reset_time = time.time()
         await self._remap(patcher, {"TOOL": "0", "GATE": "2"})
         self.assertEqual(updates, [[2, 1, 2, 3]])
 
@@ -5025,7 +5024,7 @@ class MmuAceRemapTtgCommandTests(_TtgMapPatcherBase):
         await self._remap(patcher, {"RESET": "1"})
         self.assertEqual(updates, [[0, 1, 2, 3]])
 
-        patcher._last_ttg_reset_time = 0.0
+        patcher.tool_map_commands.last_reset_time = 0.0
         await self._remap(patcher, {"MAP": "1,0"})
         self.assertEqual(updates[-1], [1, 0, 2, 3])
 
@@ -5083,9 +5082,10 @@ class MmuAceGcodeHandlerTableTests(unittest.TestCase):
         patcher = self.module.MmuAcePatcher.__new__(self.module.MmuAcePatcher)
         handlers = patcher._gcode_handlers()
 
-        self.assertEqual(handlers["MMU_REMAP_TTG"], patcher._on_gcode_mmu_remap_ttg)
-        self.assertEqual(handlers["MMU_TTG_MAP"], patcher._on_gcode_mmu_ttg_map)
-        self.assertEqual(handlers["MMU_ENDLESS_SPOOL"], patcher._on_gcode_mmu_endless_spool)
+        commands = patcher.tool_map_commands
+        self.assertEqual(handlers["MMU_REMAP_TTG"], commands.on_gcode_mmu_remap_ttg)
+        self.assertEqual(handlers["MMU_TTG_MAP"], commands.on_gcode_mmu_ttg_map)
+        self.assertEqual(handlers["MMU_ENDLESS_SPOOL"], commands.on_gcode_mmu_endless_spool)
         self.assertEqual(handlers["MMU_GATE_MAP"], patcher._on_gcode_mmu_gate_map)
 
 
@@ -5114,7 +5114,7 @@ class MmuAceEndlessSpoolCommandTests(unittest.IsolatedAsyncioTestCase):
         return patcher, pushes, responses
 
     async def _endless(self, patcher, args):
-        return await self.module.MmuAcePatcher._on_gcode_mmu_endless_spool(patcher, args, None)
+        return await patcher.tool_map_commands.on_gcode_mmu_endless_spool(args, None)
 
     async def test_reset_puts_every_gate_back_in_one_group(self):
         patcher, pushes, _ = self._patcher([0, 1, 2, 3])
