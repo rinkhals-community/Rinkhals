@@ -129,6 +129,9 @@ class SpoolmanClient:
     PAGE_SIZE = 200
     # Refuse rather than page forever if Spoolman ignores limit/offset.
     MAX_PAGES = 200
+    # A failed naming lookup is asked about again this long after retry_s, so
+    # the spool is due when the timer fires.
+    SPOOL_INFO_RETRY_MARGIN_S = 1.0
 
     def __init__(self, server,
                  spawn: Optional[Callable[[Coroutine[Any, Any, None]], Any]] = None,
@@ -152,6 +155,8 @@ class SpoolmanClient:
         self._spool_info_inflight: Set[int] = set()
         # Rate-limits a lookup that failed or found nothing.
         self._spool_info_failed_at: Dict[int, float] = {}
+        # Spools whose failed lookup has a timer to ask again.
+        self._spool_info_retrying: Set[int] = set()
         # What the last request that reached the network showed. A lookup can
         # return without asking (cache hit, nothing to ask), which must not be
         # taken for Spoolman having come back.
@@ -262,8 +267,8 @@ class SpoolmanClient:
 
         A spool gone from Spoolman is dropped and not asked about again for
         spool_info_timing.retry_s. An outage rests the same way but keeps what was
-        known. When something is known afterwards, on_spool_info is told.
-        Never raises.
+        known, and is asked about again once that time has passed. When
+        something is known afterwards, on_spool_info is told. Never raises.
         """
         self._spool_info_inflight.add(spool_id)
         try:
@@ -275,15 +280,36 @@ class SpoolmanClient:
             self._spool_info_failed_at[spool_id] = time.monotonic()
             logging.info(f"Spoolman spool {spool_id}: details unavailable ({e}); "
                          "showing what the tag says")
+            self._schedule_spool_info_retry(spool_id)
         except Exception as e:
             self._spool_info_failed_at[spool_id] = time.monotonic()
             logging.warning(f"[mmu_ace] Spoolman details for spool {spool_id} failed: {e}")
+            self._schedule_spool_info_retry(spool_id)
         finally:
             self._spool_info_inflight.discard(spool_id)
         info = self.spool_info.get(spool_id)
         if info is not None and self._on_spool_info is not None:
             self._on_spool_info(spool_id)
         return info
+
+    def _schedule_spool_info_retry(self, spool_id: int) -> None:
+        """Ask about a spool again once retry_s has passed, one timer per spool.
+        Nothing else would: a lookup is otherwise only started by a gate
+        rebuild, and an idle ACE sends no hub update to cause one. A timer, not
+        a sleeping task, so nothing waits on it."""
+        if (self._spawn is None or self.spool_info_timing is None
+                or spool_id in self._spool_info_retrying):
+            return
+        self._spool_info_retrying.add(spool_id)
+        self.server.get_event_loop().delay_callback(
+            self.spool_info_timing.retry_s + self.SPOOL_INFO_RETRY_MARGIN_S,
+            self._retry_spool_info, spool_id)
+
+    def _retry_spool_info(self, spool_id: int) -> None:
+        """Timer: ask again if still due. A failure sets the next timer, so it
+        keeps going while Spoolman is down and stops once it answers."""
+        self._spool_info_retrying.discard(spool_id)
+        self.ensure_spool_info(spool_id)
 
     async def _get(self, path: str, params: QueryParams) -> list:
         """One GET of a list against Spoolman.
