@@ -362,8 +362,8 @@ def _named_spool(spool_id: int, vendor: Optional[str] = "Prusament",
 
 
 class SpoolmanClientSpoolInfoTests(_ClientTestBase):
-    """What Spoolman says a spool is called, cached by spool ID. The client
-    starts no task: the caller asks whether a lookup is due and runs it."""
+    """What Spoolman says a spool is called, cached by spool ID. Lookups run
+    on the caller's spawn, refreshed on the caller's timing."""
 
     def setUp(self):
         super().setUp()
@@ -372,8 +372,9 @@ class SpoolmanClientSpoolInfoTests(_ClientTestBase):
         self.http.set_spools([_named_spool(7), _named_spool(8, vendor=None, name=" ")])
         self.spawned: list = []
         self.named: list = []
-        self.client = CLIENT.SpoolmanClient(self.server, spawn=self.spawned.append,
-                                            on_spool_info=self.named.append)
+        self.client = CLIENT.SpoolmanClient(
+            self.server, spawn=self.spawned.append, on_spool_info=self.named.append,
+            spool_info_timing=CLIENT.SpoolInfoTiming(ttl_s=300.0, retry_s=30.0))
 
     async def _run_spawned(self) -> None:
         while self.spawned:
@@ -417,7 +418,7 @@ class SpoolmanClientSpoolInfoTests(_ClientTestBase):
 
         self.assertEqual((info.vendor, info.name), ("Prusament", "PLA Galaxy Black"))
         self.assertFalse(self.client.spool_info_due(7))
-        self._age(self.client.SPOOL_INFO_TTL_S)
+        self._age(self.client.spool_info_timing.ttl_s)
         self.assertTrue(self.client.spool_info_due(7))
 
     async def test_a_lookup_in_flight_is_not_due_again(self):
@@ -435,14 +436,14 @@ class SpoolmanClientSpoolInfoTests(_ClientTestBase):
 
     async def test_a_spool_gone_from_spoolman_is_dropped_and_rests(self):
         await self.client.refresh_spool_info(7)
-        self._age(self.client.SPOOL_INFO_TTL_S)
+        self._age(self.client.spool_info_timing.ttl_s)
         self.http.set_spools([])
 
         self.assertIsNone(await self.client.refresh_spool_info(7))
 
         self.assertNotIn(7, self.client.spool_info)
         self.assertFalse(self.client.spool_info_due(7))
-        self._age(self.client.SPOOL_INFO_RETRY_S)
+        self._age(self.client.spool_info_timing.retry_s)
         self.assertTrue(self.client.spool_info_due(7))
 
     async def test_ensure_starts_one_lookup_and_reports_it(self):
@@ -464,6 +465,19 @@ class SpoolmanClientSpoolInfoTests(_ClientTestBase):
 
         self.assertEqual(self.named, [])
 
+    def test_without_timing_no_lookup_is_due(self):
+        client = CLIENT.SpoolmanClient(self.server, spawn=self.spawned.append)
+        self.assertFalse(client.spool_info_due(7))
+        client.ensure_spool_info(7)
+        self.assertEqual(self.spawned, [])
+
+    def test_the_callers_timing_decides_when_an_answer_is_stale(self):
+        self.client.spool_info[7] = CLIENT.SpoolInfo("Prusament", "PLA", fetched=0.0)
+        with mock.patch.object(CLIENT.time, "monotonic", return_value=299.0):
+            self.assertFalse(self.client.spool_info_due(7))
+        with mock.patch.object(CLIENT.time, "monotonic", return_value=300.0):
+            self.assertTrue(self.client.spool_info_due(7))
+
     def test_without_spawn_no_lookup_is_started(self):
         client = CLIENT.SpoolmanClient(self.server)
         client.ensure_spool_info(7)
@@ -471,7 +485,7 @@ class SpoolmanClientSpoolInfoTests(_ClientTestBase):
 
     async def test_an_outage_rests_and_keeps_what_was_known(self):
         await self.client.refresh_spool_info(7)
-        self._age(self.client.SPOOL_INFO_TTL_S)
+        self._age(self.client.spool_info_timing.ttl_s)
         self.http.fail = True
 
         with self.assertLogs(level=logging.INFO) as logs:

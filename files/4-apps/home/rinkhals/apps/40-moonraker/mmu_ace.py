@@ -43,7 +43,8 @@ from .mmu_bypass import EXTRUDER_HINT, GATE_EDIT_HINT, NO_FILAMENT, FilamentInfo
 from .mmu_ace_spool_store import MmuAceSpoolStore
 from .mmu_ace_sku import SkuFormat, SkuIdSetting, parse_sku_id_formats
 from .mmu_ace_spool_matcher import MmuAceSpoolMatcher, SpoolAutoMatch
-from .mmu_ace_spoolman_client import SpoolInfo, SpoolmanClient, SpoolmanUnavailable, filament_name
+from .mmu_ace_spoolman_client import (SpoolInfo, SpoolInfoTiming, SpoolmanClient,
+                                      SpoolmanUnavailable, filament_name)
 from .mmu_ace_tool_map import MmuAceToolMap, MmuAceToolMapCommands, gcode_int_arg
 from .mmu_ace_dryer import DEFAULT_DRYER_DURATION, MmuAceDryer, MmuDryerState, dryer_status_from_unit
 
@@ -630,6 +631,12 @@ class MmuAceController:
 
     printer: PrinterController
 
+    # How long what Spoolman said about a spool is trusted before it is asked again
+    # (a rename or recolour there reaches the gate within this), and how long a
+    # lookup that failed or found no such spool is left alone. The retry applies
+    # to the external spool's lookup too.
+    SPOOL_INFO_TTL_S = 600.0
+    SPOOL_INFO_RETRY_S = 60.0
 
     def __init__(self, server: Server, host: str | None,
                  spool_forget_after: float = MmuAceSpoolStore.DEFAULT_FORGET_AFTER_S,
@@ -667,6 +674,8 @@ class MmuAceController:
             server,
             spawn=lambda coro: self._spawn(coro),
             on_spool_info=lambda spool_id: self._on_spool_info(spool_id),
+            spool_info_timing=SpoolInfoTiming(ttl_s=self.SPOOL_INFO_TTL_S,
+                                              retry_s=self.SPOOL_INFO_RETRY_S),
         )
         self._matcher = MmuAceSpoolMatcher(self.spoolman, auto_match_mode, sku_spool_id,
                                            self.sku_format)
@@ -739,7 +748,7 @@ class MmuAceController:
             spawn=lambda coro: self._spawn(coro),
             push_status=lambda: self._handle_status_update(force=True),
             reset_status_cache=lambda: self._on_ace_disabled and self._on_ace_disabled(),
-            retry_s=SpoolmanClient.SPOOL_INFO_RETRY_S,
+            retry_s=self.SPOOL_INFO_RETRY_S,
         )
 
         # Start periodic cache cleanup task (runs every 60 seconds)

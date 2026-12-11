@@ -3054,7 +3054,7 @@ class MmuAceSpoolmanFillsWhatTheParseMissesTests(MatcherTestBase):
         await self._bind()
         self.spoolman.http_client.fail = False
         for spool_id in self.controller.spoolman._spool_info_failed_at:
-            self.controller.spoolman._spool_info_failed_at[spool_id] -= self.controller.spoolman.SPOOL_INFO_RETRY_S
+            self.controller.spoolman._spool_info_failed_at[spool_id] -= self.controller.SPOOL_INFO_RETRY_S
 
         await self._rebuild()
 
@@ -3064,7 +3064,7 @@ class MmuAceSpoolmanFillsWhatTheParseMissesTests(MatcherTestBase):
         await self._bind()
         self.spoolman.set_details(7, name="PLA Galaxy Black", vendor="Renamed Co")
         for info in self.controller.spoolman.spool_info.values():
-            info.fetched -= self.controller.spoolman.SPOOL_INFO_TTL_S
+            info.fetched -= self.controller.SPOOL_INFO_TTL_S
 
         # The first rebuild asks again, the next one shows the answer.
         await self._rebuild()

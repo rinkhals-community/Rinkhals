@@ -38,6 +38,15 @@ class SpoolInfo:
         return cls(vendor=vendor or None, name=name or None, fetched=time.monotonic())
 
 
+@dataclass(frozen=True)
+class SpoolInfoTiming:
+    """How the caller wants spool naming refreshed: how long an answer is
+    trusted before Spoolman is asked again, and how long a lookup that failed
+    or found no such spool is left alone."""
+    ttl_s: float
+    retry_s: float
+
+
 def filament_name(vendor: str, name: str) -> str:
     """Vendor and Spoolman's filament name, without repeating the vendor."""
     if vendor and not name.casefold().startswith(vendor.casefold()):
@@ -120,16 +129,15 @@ class SpoolmanClient:
     PAGE_SIZE = 200
     # Refuse rather than page forever if Spoolman ignores limit/offset.
     MAX_PAGES = 200
-    # How long what Spoolman calls a spool is trusted before it is asked again
-    # (a rename there reaches the gate within this), and how long a lookup that
-    # failed or found no such spool is left alone.
-    SPOOL_INFO_TTL_S = 600.0
-    SPOOL_INFO_RETRY_S = 60.0
 
     def __init__(self, server,
                  spawn: Optional[Callable[[Coroutine[Any, Any, None]], Any]] = None,
-                 on_spool_info: Optional[Callable[[int], None]] = None):
+                 on_spool_info: Optional[Callable[[int], None]] = None,
+                 spool_info_timing: Optional[SpoolInfoTiming] = None):
         self.server = server
+        # The caller's refresh policy for spool naming; without it no naming
+        # lookup is ever due (clients built for the matcher alone).
+        self.spool_info_timing = spool_info_timing
         # Runs a naming lookup in the background; without it none is started.
         self._spawn = spawn
         # Told the spool ID once a naming lookup leaves something to show.
@@ -227,17 +235,19 @@ class SpoolmanClient:
 
     def spool_info_due(self, spool_id: int) -> bool:
         """Whether to ask Spoolman what this spool is called: no fresh answer,
-        no lookup running, and no recent failure. Never without [spoolman]."""
-        if not self.configured:
+        no lookup running, and no recent failure. Never without [spoolman] or
+        without spool_info_timing."""
+        timing = self.spool_info_timing
+        if timing is None or not self.configured:
             return False
         now = time.monotonic()
         info = self.spool_info.get(spool_id)
-        if info and now - info.fetched < self.SPOOL_INFO_TTL_S:
+        if info and now - info.fetched < timing.ttl_s:
             return False
         if spool_id in self._spool_info_inflight:
             return False
         failed_at = self._spool_info_failed_at.get(spool_id)
-        return failed_at is None or now - failed_at >= self.SPOOL_INFO_RETRY_S
+        return failed_at is None or now - failed_at >= timing.retry_s
 
     def ensure_spool_info(self, spool_id: int) -> None:
         """Start a naming lookup for this spool in the background, if one is due.
@@ -251,7 +261,7 @@ class SpoolmanClient:
         """Ask Spoolman what this spool is called; the naming known afterwards.
 
         A spool gone from Spoolman is dropped and not asked about again for
-        SPOOL_INFO_RETRY_S. An outage rests the same way but keeps what was
+        spool_info_timing.retry_s. An outage rests the same way but keeps what was
         known. When something is known afterwards, on_spool_info is told.
         Never raises.
         """
