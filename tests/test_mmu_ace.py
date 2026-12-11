@@ -18,6 +18,7 @@ from mmu_ace_fakes import (  # noqa: F401  (re-exported: test_mmu_bypass imports
     DummyKlippyConnection,
     DummyFuture,
     DummyDatabase,
+    make_fake_ace,
     DummyHttpResponse,
     DummyHttpClient,
     DummySpoolman,
@@ -4678,12 +4679,10 @@ class MmuAceUnmappedToolTests(unittest.TestCase):
         ]
         patcher = m.MmuAcePatcher.__new__(m.MmuAcePatcher)
         patcher.server = DummyServer()
-        patcher.ace = types.SimpleNamespace(
+        patcher.ace = make_fake_ace(
+            m, gates,
+            ttg_map=ttg_map,
             enabled=True,
-            units=[types.SimpleNamespace(gates=gates)],
-            tools=[types.SimpleNamespace() for _ in loaded],
-            ttg_map=list(ttg_map),
-            endless_spool_groups=[0] * len(loaded),
             gate=m.TOOL_GATE_UNKNOWN,
             loaded_gate=0,  # something is loaded, so the auto-feed path is skipped
         )
@@ -4747,12 +4746,9 @@ class MmuAceAutoFeedSelectionTests(unittest.TestCase):
         ]
         patcher = m.MmuAcePatcher.__new__(m.MmuAcePatcher)
         patcher.server = DummyServer()
-        patcher.ace = types.SimpleNamespace(
+        patcher.ace = make_fake_ace(
+            m, gates,
             enabled=True,
-            units=[types.SimpleNamespace(gates=gates)],
-            tools=[types.SimpleNamespace() for _ in gates],
-            ttg_map=[0, 1, 2, 3],
-            endless_spool_groups=[0] * 4,
             gate=m.TOOL_GATE_UNKNOWN if color_match_gate is None else color_match_gate,
             loaded_gate=m.TOOL_GATE_UNKNOWN,  # nothing loaded going into the print
         )
@@ -4836,10 +4832,7 @@ class _TtgMapPatcherBase(unittest.IsolatedAsyncioTestCase):
         m = self.module
         patcher = m.MmuAcePatcher.__new__(m.MmuAcePatcher)
         patcher._last_ttg_reset_time = 0.0
-        patcher.ace = types.SimpleNamespace(
-            units=[types.SimpleNamespace(gates=[object()] * 4)],
-            ttg_map=[0, 1, 2, 3],
-        )
+        patcher.ace = make_fake_ace(m, [object()] * 4)
         updates, responses = [], []
 
         async def query_objects(objects):
@@ -5011,9 +5004,8 @@ class MmuAceEndlessSpoolCommandTests(unittest.IsolatedAsyncioTestCase):
 
     def _patcher(self, groups):
         patcher = self.module.MmuAcePatcher.__new__(self.module.MmuAcePatcher)
-        patcher.ace = types.SimpleNamespace(
-            units=[types.SimpleNamespace(gates=[object()] * 4)],
-            endless_spool_groups=list(groups),
+        patcher.ace = make_fake_ace(
+            self.module, [object()] * 4, endless_spool_groups=groups,
         )
         pushes, responses = [], []
         patcher.ace_controller = types.SimpleNamespace(

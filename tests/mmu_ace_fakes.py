@@ -6,6 +6,7 @@ import sys
 import types
 import urllib.parse
 from pathlib import Path
+from typing import Any, Optional, Sequence
 
 
 MODULE_PATH = (
@@ -417,3 +418,30 @@ class CollectingEventLoop:
     async def drain(self):
         while self.coros:
             await self.coros.pop(0)
+
+
+def make_fake_ace(
+    module: types.ModuleType,
+    gates: Sequence[Any],
+    *,
+    ttg_map: Optional[Sequence[int]] = None,
+    endless_spool_groups: Optional[Sequence[int]] = None,
+    **attrs: Any,
+) -> Any:
+    """A real ``MmuAce`` with one unit holding ``gates`` and one tool per gate.
+
+    Defaults to the identity tool map and no endless-spool groups. Every list
+    is a fresh copy: ``MmuAce`` keeps ``ttg_map`` and ``endless_spool_groups``
+    as class-level lists, so sharing them would leak state between tests.
+    ``attrs`` set any other field (``enabled``, ``gate``, ``loaded_gate``...).
+    """
+    ace = module.MmuAce()
+    ace.units = [types.SimpleNamespace(gates=list(gates))]
+    ace.tools = [types.SimpleNamespace() for _ in gates]
+    ace.ttg_map = list(range(len(gates)) if ttg_map is None else ttg_map)
+    ace.endless_spool_groups = list(
+        [0] * len(gates) if endless_spool_groups is None else endless_spool_groups
+    )
+    for name, value in attrs.items():
+        setattr(ace, name, value)
+    return ace
