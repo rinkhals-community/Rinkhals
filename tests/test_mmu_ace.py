@@ -1127,6 +1127,43 @@ class MmuAceSpoolActivationTests(AsyncControllerTestBase):
 
         self.assertEqual(spoolman.activated, [24])
 
+    async def test_feed_switch_clears_a_synchronous_component_at_once(self):
+        spoolman = self.server.add_spoolman()
+
+        self.controller._deactivate_spoolman()
+
+        self.assertEqual((spoolman.activated, self.loop.coros), ([None], []))
+
+    async def test_feed_switch_awaits_an_awaitable_component_in_the_background(self):
+        spoolman = self.server.add_spoolman(awaitable=True)
+        awaited: list = []
+
+        class Recorded:
+            def __await__(self):
+                awaited.append(True)
+                yield from ()
+
+        recorded_set = spoolman.set_active_spool
+
+        def set_active_spool(spool_id):
+            recorded_set(spool_id)
+            return Recorded()
+
+        spoolman.set_active_spool = set_active_spool
+
+        self.controller._deactivate_spoolman()
+        # Called at once; only the wait is left to the spawned task.
+        self.assertEqual((spoolman.activated, awaited), ([None], []))
+
+        await self.loop.drain()
+
+        self.assertEqual(awaited, [True])
+
+    def test_feed_switch_without_the_spoolman_component_does_nothing(self):
+        self.controller._deactivate_spoolman()
+
+        self.assertEqual(self.loop.coros, [])
+
     async def test_is_a_no_op_without_the_spoolman_component(self):
         self.controller._manual_spool_overrides[1] = 24
 
