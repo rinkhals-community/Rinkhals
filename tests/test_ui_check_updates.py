@@ -33,6 +33,7 @@ class FakeMqttClient:
     reply = None
     raw_reply = None
     refuse = False
+    hang_on_stop = False
     instances = []
 
     def __init__(self, *args, **kwargs):
@@ -42,6 +43,7 @@ class FakeMqttClient:
         self.loop_running = False
         self.disconnected = False
         self.stop_forever = threading.Event()
+        self.dns_answered = threading.Event()
         FakeMqttClient.instances.append(self)
 
     def username_pw_set(self, username, password):
@@ -75,6 +77,11 @@ class FakeMqttClient:
         threading.Thread(target=self._run_broker, daemon=True).start()
 
     def loop_stop(self):
+        # paho joins its loop thread with no timeout: a loop stuck in a DNS
+        # lookup holds loop_stop() until the lookup gives up, and
+        # disconnect() doesn't end the lookup
+        if self.hang_on_stop:
+            self.dns_answered.wait(WAIT)
         self.loop_running = False
 
 
@@ -99,6 +106,7 @@ class LatestUpdateTests(unittest.TestCase):
         FakeMqttClient.reply = None
         FakeMqttClient.raw_reply = None
         FakeMqttClient.refuse = False
+        FakeMqttClient.hang_on_stop = False
         FakeMqttClient.instances = []
 
         # No config files off the printer: skip __init__ and give it what it reads
@@ -110,6 +118,7 @@ class LatestUpdateTests(unittest.TestCase):
             mock.patch.object(self.program, 'get_firmware_version', lambda: '2.5.3.5', create=True),
             mock.patch.object(self.program, 'get_cloud_mqtt_credentials', lambda: ('user', 'password'), create=True),
             mock.patch.object(check_updates, 'MQTT_TIMEOUT_SECONDS', 0.3, create=True),
+            mock.patch.object(check_updates, 'MQTT_STOP_GRACE_SECONDS', 0.1, create=True),
         ):
             patcher.start()
             self.addCleanup(patcher.stop)
@@ -122,6 +131,7 @@ class LatestUpdateTests(unittest.TestCase):
         thread.join(2)
         for client in FakeMqttClient.instances:
             self.addCleanup(client.stop_forever.set)
+            self.addCleanup(client.dns_answered.set)
         self.assertFalse(thread.is_alive(), 'check still waiting on the broker')
         return outcome['result']
 
@@ -157,6 +167,14 @@ class LatestUpdateTests(unittest.TestCase):
 
         self.assertIsNone(result)
         self.assertTrue(error.startswith('Invalid Anycubic OTA response'), error)
+
+    def test_loop_that_wont_stop_still_ends_the_check(self):
+        FakeMqttClient.hang_on_stop = True
+
+        result, error = self.get_latest_update()
+
+        self.assertIsNone(result)
+        self.assertEqual(error, 'Timed out waiting for Anycubic OTA response')
 
     def test_connects_on_the_loop_thread(self):
         # A blocking connect() would hang before the timeout starts

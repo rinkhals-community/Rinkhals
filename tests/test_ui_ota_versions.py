@@ -55,6 +55,7 @@ class FakeObj:
         self.text = None
         self.disabled = False
         self.rotations = []
+        self.callbacks = []
         self.width = 26
         self.height = 26
         if parent is not None:
@@ -81,6 +82,16 @@ class FakeObj:
 
     def get_checked(self):
         return False
+
+    def add_event_cb(self, callback, code, user_data):
+        self.callbacks.append(callback)
+
+    def clear_event_cb(self):
+        self.callbacks.clear()
+
+    def click(self):
+        for callback in list(self.callbacks):
+            callback(None)
 
     def __getattr__(self, name):
         return lambda *args, **kwargs: None
@@ -335,6 +346,76 @@ class RinkhalsVersionListTests(OtaScreenTestCase):
         self.assertEqual([c.text for c in screen.panel_versions.children], ['Failed to load, tap refresh to try again'])
 
 
+class NetworkDown:
+    """Stands in for `requests`: every request fails like a printer with no network."""
+
+    def __init__(self, status_code=None):
+        self.status_code = status_code
+
+    def get(self, *args, **kwargs):
+        if self.status_code is None:
+            raise ConnectionError('Name or service not known')
+        return mock.Mock(status_code=self.status_code, text='', json=lambda: {})
+
+
+def printer(model_code='KS1'):
+    info = common.PrinterInfo()
+    info.model_code = model_code
+    return info
+
+
+class NetworkFailureTests(OtaScreenTestCase):
+    """The real fetchers run; only `requests` fails, as in LAN mode (#287)."""
+
+    def setUp(self):
+        super().setUp()
+        patcher = mock.patch.object(common.PrinterInfo, 'get', lambda: printer())
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def show(self, requests, show):
+        with mock.patch.dict(sys.modules, {'requests': requests}), \
+                mock.patch('logging.exception'), mock.patch('logging.error'), mock.patch('logging.warning'):
+            show()
+            self.join_refreshes()
+
+    def messages(self, screen):
+        return [c.text for c in screen.panel_versions.children]
+
+    def test_rinkhals_list_says_failed_with_no_network(self):
+        for requests in (NetworkDown(), NetworkDown(status_code=403)):
+            with self.subTest(status_code=requests.status_code):
+                self.show(requests, lambda: self.app.show_ota_rinkhals(True))
+
+                self.assertEqual(self.messages(self.app.screen_ota_rinkhals), ['Failed to load, tap refresh to try again'])
+
+    def test_rinkhals_list_still_shows_the_current_version_with_no_network(self):
+        with mock.patch.object(common.Rinkhals, 'get_current_version', lambda: rinkhals_version('20261101_01')):
+            self.show(NetworkDown(), lambda: self.app.show_ota_rinkhals(True))
+
+        screen = self.app.screen_ota_rinkhals
+        self.assertEqual(self.row_texts(screen), ['20261101_01'])
+        self.assertEqual(self.messages(screen)[-1], 'Failed to load, tap refresh to try again')
+
+    def test_firmware_list_keeps_anycubics_latest_when_the_manifest_fails(self):
+        with mock.patch.object(common.Firmware, 'get_latest_version', lambda: firmware_version('2.5.4.0')), \
+                mock.patch.object(common.Firmware, 'get_current_version', lambda: '2.5.3.5'):
+            self.show(NetworkDown(status_code=503), self.app.show_ota_firmware)
+
+        screen = self.app.screen_ota_firmware
+        self.assertEqual(self.row_texts(screen), ['2.5.4.0', '2.5.3.5'])
+        self.assertEqual(self.messages(screen)[-1], 'Failed to load, tap refresh to try again')
+
+    def test_firmware_list_says_failed_when_the_manifest_cant_be_fetched(self):
+        # The Anycubic check (MQTT) is a separate path; here it found nothing
+        for requests in (NetworkDown(), NetworkDown(status_code=503)):
+            with self.subTest(status_code=requests.status_code), \
+                    mock.patch.object(common.Firmware, 'get_latest_version', lambda: None):
+                self.show(requests, self.app.show_ota_firmware)
+
+                self.assertEqual(self.messages(self.app.screen_ota_firmware), ['Failed to load, tap refresh to try again'])
+
+
 class FirmwareVersionListTests(OtaScreenTestCase):
     def test_overlapping_refreshes_list_each_version_once(self):
         fetch = BlockingFetch([firmware_version('1.2.3'), firmware_version('1.2.2')])
@@ -425,6 +506,52 @@ class InstallAndUpdatesScreenTests(OtaScreenTestCase):
             # Let the hung check finish while the fetches are still patched
             hung.set()
             time.sleep(0.2)
+
+    def test_tapping_refresh_checks_the_firmware_once(self):
+        # Build the real screen, so the tap goes through its own handler
+        self.app.root_screen = FakeObj()
+        self.app.screen_main = FakeObj()
+        self.app.screen_current = None
+        self.app.screen_info = mock.Mock(width=800, height=480)
+        self.app.cache_rinkhals_latest = None
+        self.app.cache_firmware_latest = None
+        firmware_latest = BlockingFetch(None)
+        firmware_latest.release.set()
+        widget = lambda parent=None, *args, **kwargs: FakeObj(parent)
+        with mock.patch.object(lvr, 'panel', widget), mock.patch.object(lvr, 'title_bar', widget), \
+                mock.patch.object(lvr, 'title', widget), mock.patch.object(lvr, 'label', widget), \
+                mock.patch.object(lvr, 'button', widget), mock.patch.object(lvr, 'button_icon', widget), \
+                mock.patch.object(lvr, 'busy_icon', lambda button: lvr.BusyIcon(button, FakeSpinner())), \
+                mock.patch.object(common.Rinkhals, 'get_latest_version', lambda: None), \
+                mock.patch.object(common.Firmware, 'get_latest_version', firmware_latest):
+            self.app.layout_ota()
+            self.app.screen_ota.icon_refresh.click()
+            self.join_refreshes()
+
+        self.assertEqual(firmware_latest.calls, 1)
+
+    def show_ota_with(self, requests):
+        with mock.patch.dict(sys.modules, {'requests': requests}), \
+                mock.patch.object(common.PrinterInfo, 'get', lambda: printer()), \
+                mock.patch.object(common.Firmware, 'get_latest_version', lambda: None), \
+                mock.patch('logging.error'), mock.patch('threading.excepthook'):
+            self.app.show_ota(True)
+            self.join_refreshes()
+
+    def test_no_network_shows_latest_rinkhals_as_error_like_anycubic(self):
+        screen = self.app.screen_ota
+        self.show_ota_with(NetworkDown())
+
+        self.assertEqual(screen.label_rinkhals_latest_value.text, 'Error')
+        self.assertEqual(screen.label_firmware_latest_value.text, 'Error')
+        self.assertFalse(screen.button_rinkhals_refresh.disabled)
+
+    def test_no_release_for_this_model_shows_latest_rinkhals_as_unknown(self):
+        # GitHub answers, but no release has an update for this printer
+        no_releases = mock.Mock(get=lambda *a, **k: mock.Mock(status_code=200, json=lambda: []))
+        self.show_ota_with(no_releases)
+
+        self.assertEqual(self.app.screen_ota.label_rinkhals_latest_value.text, '?')
 
     def test_failed_check_still_frees_the_icon_and_its_button(self):
         # Fails at the first step, so everything after it is skipped too
