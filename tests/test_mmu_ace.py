@@ -1652,9 +1652,10 @@ class MmuEjectUnloadGateTests(AsyncControllerTestBase):
         self.patcher.ace_controller = self.controller
         self.patcher.ace = self.controller.ace
         self.events: list[object] = []
+        self.responses: list[str] = []
 
         async def send_response(message: str) -> None:
-            return None
+            self.responses.append(message)
 
         async def ensure_temp(gate: int) -> bool:
             self.events.append(("heat", gate))
@@ -1699,22 +1700,34 @@ class MmuEjectUnloadGateTests(AsyncControllerTestBase):
         self.assertEqual(ace.filament.pos, self.module.FILAMENT_POS_UNLOADED)
         self.assertEqual(spoolman.activated, [None])
 
-    async def test_ejecting_another_gate_only_unwinds_it(self):
+    # GoKlipper's UNWIND_FILAMENT only unwinds the filament in the extruder.
+    # Any other gate fails with "unknown filament in extruder" and leaves
+    # print_stats in "error" until the next print, so refuse it here.
+
+    async def test_ejecting_another_gate_is_refused(self):
         spoolman = self.server.add_spoolman()
         self._load(1)
 
         await self._eject(2)
 
-        self.assertEqual(self.events, ["UNWIND_FILAMENT ID=0 INDEX=2 LENGTH=30 SPEED=20"])
+        self.assertEqual(self.events, [])
+        self.assertEqual(self.responses, [
+            "MMU_EJECT: gate 2 is not in the extruder (gate 1 is). "
+            "GoKlipper can only unwind the loaded gate."
+        ])
         ace = self.controller.ace
         self.assertEqual((ace.gate, ace.tool, ace.loaded_gate), (1, 1, 1))
         self.assertEqual(ace.filament.pos, self.module.FILAMENT_POS_LOADED)
         self.assertEqual(spoolman.activated, [])
 
-    async def test_ejecting_with_nothing_loaded_does_not_heat(self):
+    async def test_ejecting_with_nothing_loaded_is_refused(self):
         await self._eject(2)
 
-        self.assertEqual(self.events, ["UNWIND_FILAMENT ID=0 INDEX=2 LENGTH=30 SPEED=20"])
+        self.assertEqual(self.events, [])
+        self.assertEqual(self.responses, [
+            "MMU_EJECT: gate 2 is not in the extruder (no gate is). "
+            "GoKlipper can only unwind the loaded gate."
+        ])
 
     async def test_ejecting_before_the_hub_reports_heats_but_keeps_state(self):
         # Just after a restart the hub has not said what is loaded: any gate may
@@ -1794,22 +1807,30 @@ class MmuEjectUnloadGateTests(AsyncControllerTestBase):
         self.assertEqual(ace.filament.pos, self.module.FILAMENT_POS_UNLOADED)
         self.assertEqual(spoolman.activated, [None])
 
-    async def test_unloading_another_gate_only_unwinds_it(self):
+    async def test_unloading_another_gate_is_refused(self):
         spoolman = self.server.add_spoolman()
         self._load(1)
 
         await self._unload(2)
 
-        self.assertEqual(self.events, ["UNWIND_FILAMENT ID=0 INDEX=2 LENGTH=40 SPEED=20"])
+        self.assertEqual(self.events, [])
+        self.assertEqual(self.responses, [
+            "MMU_UNLOAD: gate 2 is not in the extruder (gate 1 is). "
+            "GoKlipper can only unwind the loaded gate."
+        ])
         ace = self.controller.ace
         self.assertEqual((ace.gate, ace.tool, ace.loaded_gate), (1, 1, 1))
         self.assertEqual(ace.filament.pos, self.module.FILAMENT_POS_LOADED)
         self.assertEqual(spoolman.activated, [])
 
-    async def test_unloading_a_gate_with_nothing_loaded_does_not_heat(self):
+    async def test_unloading_a_gate_with_nothing_loaded_is_refused(self):
         await self._unload(2)
 
-        self.assertEqual(self.events, ["UNWIND_FILAMENT ID=0 INDEX=2 LENGTH=40 SPEED=20"])
+        self.assertEqual(self.events, [])
+        self.assertEqual(self.responses, [
+            "MMU_UNLOAD: gate 2 is not in the extruder (no gate is). "
+            "GoKlipper can only unwind the loaded gate."
+        ])
 
     async def test_unloading_before_the_hub_reports_heats_but_keeps_state(self):
         ace = self.controller.ace

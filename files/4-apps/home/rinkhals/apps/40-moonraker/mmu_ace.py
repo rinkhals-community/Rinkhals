@@ -2986,7 +2986,8 @@ class MmuAcePatcher:
 
         Uses GoKlipper's UNWIND_FILAMENT or UNWIND_ALL_FILAMENT G-code command internally.
         Heats the extruder and resets the MMU state only when the unloaded gate is
-        the one loaded in the extruder; any other gate is just unwound.
+        the one loaded in the extruder. Any other gate is refused, as GoKlipper
+        cannot unwind it.
         If GATE not specified, unloads the loaded gate; only when no gate is known
         to be loaded does it fall back to UNWIND_ALL_FILAMENT (all gates).
         """
@@ -3125,6 +3126,9 @@ class MmuAcePatcher:
         is_loaded = gate == self.ace.loaded_gate
         hub_unknown = (self.ace.loaded_gate == TOOL_GATE_UNKNOWN
                        and not self.ace.hub_reported_loaded)
+        if not (is_loaded or hub_unknown):
+            await self._refuse_unwind_of_unloaded_gate("MMU_UNLOAD", gate)
+            return None
 
         # Ensure extruder is heated to gate-specific temperature
         if (is_loaded or hub_unknown) and not await self._ensure_extruder_temp(gate):
@@ -3196,12 +3200,25 @@ class MmuAcePatcher:
             return None
         return await self._on_gcode_mmu_load({"GATE": str(gate)}, delegate)
 
+    async def _refuse_unwind_of_unloaded_gate(self, command: str, gate: int) -> None:
+        """GoKlipper's UNWIND_FILAMENT only unwinds the filament in the
+        extruder. For any other gate it fails with "unknown filament in
+        extruder", and that failure leaves print_stats in "error". Fluidd 1.38
+        offers Eject on every gate, so say why here and send nothing."""
+        loaded = self.ace.loaded_gate
+        where = f"gate {loaded} is" if loaded >= 0 else "no gate is"
+        message = (f"{command}: gate {gate} is not in the extruder ({where}). "
+                   "GoKlipper can only unwind the loaded gate.")
+        logging.info(message)
+        await self._send_gcode_response(message)
+
     async def _on_gcode_mmu_eject(self, args: dict[str, str | None], delegate):
         """Manual eject filament: MMU_EJECT GATE=0 [LENGTH=500] [SPEED=20]
 
         Uses GoKlipper's UNWIND_FILAMENT G-code command internally with longer distance.
         Heats the extruder and resets the MMU state only when the ejected gate is
-        the one loaded in the extruder; any other gate is just unwound.
+        the one loaded in the extruder. Any other gate is refused, as GoKlipper
+        cannot unwind it.
         """
         if await self._refuse_on_external_spool("MMU_EJECT"):
             return None
@@ -3223,6 +3240,9 @@ class MmuAcePatcher:
         is_loaded = gate == self.ace.loaded_gate
         hub_unknown = (self.ace.loaded_gate == TOOL_GATE_UNKNOWN
                        and not self.ace.hub_reported_loaded)
+        if not (is_loaded or hub_unknown):
+            await self._refuse_unwind_of_unloaded_gate("MMU_EJECT", gate)
+            return None
 
         # Ensure extruder is heated to minimum temperature for retraction
         if (is_loaded or hub_unknown) and not await self._ensure_extruder_temp(gate):
