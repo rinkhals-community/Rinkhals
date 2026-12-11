@@ -2636,7 +2636,7 @@ class MatcherTestBase(AsyncControllerTestBase):
 
     def _expire_catalogue(self):
         """What 60 seconds of wall clock would do to the cached query results."""
-        self.controller._matcher._cache.clear()
+        self.controller.spoolman.clear_cache()
 
 
 class MmuAceAutoMatchTests(MatcherTestBase):
@@ -3244,13 +3244,13 @@ class MmuAceSkuSpoolIdTests(MatcherTestBase):
         self.assertEqual(self._by_id_requests(), [])
 
     def test_an_unknown_format_falls_back_to_off(self):
-        matcher = self.module.MmuAceSpoolMatcher(self.server, "off", "bogus")
+        matcher = self.module.MmuAceSpoolMatcher(self.module.SpoolmanClient(self.server), "off", "bogus")
 
         self.assertEqual(matcher.sku_spool_id, frozenset())
         self.assertFalse(matcher.sku_spool_id_enabled)
 
     def test_the_setting_is_read_as_a_set_of_formats(self):
-        matcher = self.module.MmuAceSpoolMatcher(self.server, "off", "openspool, SpoolKid_AC")
+        matcher = self.module.MmuAceSpoolMatcher(self.module.SpoolmanClient(self.server), "off", "openspool, SpoolKid_AC")
 
         self.assertEqual(matcher.sku_spool_id, frozenset({"openspool", "spoolkid_ac"}))
         self.assertTrue(matcher.sku_spool_id_enabled)
@@ -3260,7 +3260,7 @@ class MmuAceSkuSpoolIdTests(MatcherTestBase):
         for raw, expected in (("latest", mode.LATEST), ("unique", mode.UNIQUE),
                               ("off", mode.OFF), ("bogus", mode.OFF)):
             with self.subTest(raw=raw):
-                matcher = self.module.MmuAceSpoolMatcher(self.server, raw)
+                matcher = self.module.MmuAceSpoolMatcher(self.module.SpoolmanClient(self.server), raw)
                 self.assertIs(matcher.mode, expected)
         self.assertEqual(self.module.MmuAceSpoolMatcher.MODES, tuple(mode))
 
@@ -3524,12 +3524,12 @@ class MmuAceSkuSpoolIdTests(MatcherTestBase):
         self.assertEqual(self.controller._parked, {})
 
     async def test_get_spool_raises_on_an_outage_and_returns_none_on_404(self):
-        matcher = self.controller._matcher
+        client = self.controller.spoolman
 
-        self.assertIsNone(await matcher.get_spool(999))
+        self.assertIsNone(await client.get_spool(999))
         self.spoolman.http_client.fail = True
         with self.assertRaises(self.module.SpoolmanUnavailable):
-            await matcher.get_spool(24)
+            await client.get_spool(24)
 
     # --- interaction with everything else --------------------------------------
 
@@ -3631,7 +3631,7 @@ class MmuAceSkuSpoolIdTests(MatcherTestBase):
         self.assertNotIn(0, self._overrides())
 
         self.spoolman.set_catalogue((24, "PETG", "FCF6F6", None), (25, "PETG", "FCF6F6", None))
-        self.controller._matcher._cache.clear()
+        self.controller.spoolman.clear_cache()
         self.controller._parked[0].until = 0
         await self._rebuild(self._hub(colour=(252, 246, 246)))
 
@@ -4430,7 +4430,7 @@ class MmuAceFilamentFirstLookupTests(MatcherTestBase):
         self.controller._manual_spool_overrides.clear()
         self.controller._auto_match_seen.clear()
         self.controller._spool_store.entries.clear()
-        self.controller._matcher._cache.clear()
+        self.controller.spoolman.clear_cache()
 
     async def test_a_partial_or_near_miss_hit_is_refused(self):
         for label, catalogue, gate in self.REFUSALS:

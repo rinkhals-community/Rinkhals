@@ -43,7 +43,8 @@ from ..common import WebRequest, APITransport, RequestType
 from .mmu_bypass import EXTRUDER_HINT, GATE_EDIT_HINT, NO_FILAMENT, FilamentInfo, MmuBypass, MmuBypassCommands, SpoolSource
 from .mmu_ace_spool_store import MmuAceSpoolStore
 from .mmu_ace_sku import SkuFormat, SkuIdSetting, parse_sku_id_formats
-from .mmu_ace_spool_matcher import MmuAceSpoolMatcher, SpoolAutoMatch, SpoolmanUnavailable
+from .mmu_ace_spool_matcher import MmuAceSpoolMatcher, SpoolAutoMatch
+from .mmu_ace_spoolman_client import SpoolmanClient, SpoolmanUnavailable
 from .mmu_ace_dryer import DEFAULT_DRYER_DURATION, MmuAceDryer, MmuDryerState, dryer_status_from_unit
 
 if TYPE_CHECKING:
@@ -641,9 +642,11 @@ class MmuAceController:
         # The SKU format, with the user's vendor codes; shared with the matcher so
         # the gate display and the spool ID read agree on what a SKU is.
         self.sku_format = SkuFormat(vendor_prefixes)
-        self._matcher = MmuAceSpoolMatcher(server, auto_match_mode, sku_spool_id,
+        # Every request to Spoolman goes through this one client.
+        self.spoolman = SpoolmanClient(server)
+        self.spoolman.on_spool = self._note_spoolman_spool
+        self._matcher = MmuAceSpoolMatcher(self.spoolman, auto_match_mode, sku_spool_id,
                                            self.sku_format)
-        self._matcher.on_spool = self._note_spoolman_spool
         self._auto_match_inflight: set = set()
         # The spool each gate was last matched against, so a gate is only asked
         # about when what is in it changes. See _maybe_auto_match.
@@ -824,7 +827,7 @@ class MmuAceController:
     async def _fetch_filament(self, spool_id: int) -> Optional[FilamentInfo]:
         """A Spoolman spool as a FilamentInfo, named the way the ACE gates are;
         None when Spoolman has no such spool."""
-        spool = await self._matcher.get_spool(spool_id)
+        spool = await self.spoolman.get_spool(spool_id)
         if spool is None:
             return None
         return FilamentInfo.from_spool(spool, self._read_spoolman_info, self._spoolman_filament_name)
@@ -2129,7 +2132,7 @@ class MmuAceController:
     def _note_spoolman_answered(self):
         # Only what a request showed: a lookup can return without asking anything
         # (no material, a cached answer), which says nothing about an outage.
-        if not self._matcher.reachable:
+        if not self.spoolman.reachable:
             return
         if not self._spoolman_reachable:
             logging.info("[mmu_ace] auto-match: Spoolman is reachable again")
@@ -2355,7 +2358,7 @@ class MmuAceController:
     async def _fetch_spoolman_info(self, spool_id: int):
         """Ask Spoolman about one spool, then redraw every gate holding it."""
         try:
-            spool = await self._matcher.get_spool(spool_id)
+            spool = await self.spoolman.get_spool(spool_id)
             if spool is None:
                 # Gone from Spoolman: back to the parse, and do not ask every poll.
                 self._spool_info.pop(spool_id, None)
