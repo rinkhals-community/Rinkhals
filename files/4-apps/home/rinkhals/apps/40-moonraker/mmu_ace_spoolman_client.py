@@ -13,9 +13,59 @@ import logging
 import time
 
 from collections import OrderedDict
+from dataclasses import dataclass
 
-from typing import Any, Awaitable, Callable, Optional
+from typing import Any, Awaitable, Callable, ClassVar, Optional, Tuple
 from urllib.parse import quote
+
+# A query's filters as Spoolman reads them: (name, value) pairs, in order.
+QueryParams = Tuple[Tuple[str, str], ...]
+
+
+@dataclass(frozen=True)
+class FilamentQuery:
+    """The /v1/filament filters mmu_ace searches by. Unset filters are not sent.
+
+    Spoolman answers an unknown filter with the unfiltered list, so a typo in a
+    free-form dict would silently match everything; a field that does not exist
+    here is a TypeError instead.
+    """
+    PATH: ClassVar[str] = "/v1/filament"
+
+    article_number: Optional[str] = None
+    material: Optional[str] = None
+    color_hex: Optional[str] = None
+    # 0 asks for the exact colour; it is sent, unlike an unset filter.
+    color_similarity_threshold: Optional[float] = None
+
+    def params(self) -> QueryParams:
+        pairs = (
+            ("article_number", self.article_number),
+            ("material", self.material),
+            ("color_hex", self.color_hex),
+            ("color_similarity_threshold",
+             None if self.color_similarity_threshold is None
+             else f"{self.color_similarity_threshold:g}"),
+        )
+        return tuple((name, value) for name, value in pairs if value is not None)
+
+
+@dataclass(frozen=True)
+class SpoolQuery:
+    """The /v1/spool filters mmu_ace searches by. Unset filters are not sent."""
+    PATH: ClassVar[str] = "/v1/spool"
+
+    # Spools of any of these filaments; Spoolman takes them comma-separated.
+    filament_ids: Tuple[int, ...] = ()
+    allow_archived: Optional[bool] = None
+
+    def params(self) -> QueryParams:
+        pairs: list = []
+        if self.filament_ids:
+            pairs.append(("filament.id", ",".join(str(int(i)) for i in self.filament_ids)))
+        if self.allow_archived is not None:
+            pairs.append(("allow_archived", "true" if self.allow_archived else "false"))
+        return tuple(pairs)
 
 
 class SpoolmanUnavailable(Exception):
@@ -48,7 +98,7 @@ class SpoolmanClient:
         self.server = server
         # Short-lived per-query cache. Four gates rebuilt together usually ask
         # overlapping questions, and the answers cannot change that fast.
-        self._cache: "OrderedDict[tuple, tuple]" = OrderedDict()
+        self._cache: "OrderedDict[Tuple[str, QueryParams], Tuple[float, list]]" = OrderedDict()
         # Told of every spool fetched by ID, so what verifying a tag's spool had to
         # read is not read a second time to describe it.
         self.on_spool: Optional[Callable[[dict], Any]] = None
@@ -131,8 +181,8 @@ class SpoolmanClient:
             self.on_spool(body)
         return body
 
-    async def _get(self, path: str, params: dict) -> list:
-        """One GET against Spoolman.
+    async def _get(self, path: str, params: QueryParams) -> list:
+        """One GET of a list against Spoolman.
 
         Raises SpoolmanUnavailable rather than returning empty, so a failed
         lookup is never mistaken for an empty inventory.
@@ -143,7 +193,7 @@ class SpoolmanClient:
         """
         spoolman = self._spoolman()
 
-        key = (path, tuple(sorted(params.items())))
+        key = (path, params)
         cached = self._cache.get(key)
         now = time.monotonic()
         if cached is not None and now - cached[0] < self.CACHE_S:
@@ -151,8 +201,9 @@ class SpoolmanClient:
 
         # Commas are legal unencoded in a query value and Spoolman takes id
         # lists that way, so leave them readable in the logs.
-        query = "&".join(f"{k}={quote(str(v), safe=',')}" for k, v in params.items())
-        url = f"{spoolman.spoolman_url}{path}" + (f"?{query}" if query else "")
+        query_string = "&".join(f"{name}={quote(value, safe=',')}"
+                                for name, value in params)
+        url = f"{spoolman.spoolman_url}{path}?{query_string}"
         try:
             response = await spoolman.http_client.get(
                 url, connect_timeout=2., request_timeout=4.
@@ -174,7 +225,7 @@ class SpoolmanClient:
             self._cache.popitem(last=False)
         return rows
 
-    async def collect_spools(self, params: dict, keep: Callable[[dict], bool]) -> list:
+    async def collect_spools(self, query: SpoolQuery, keep: Callable[[dict], bool]) -> list:
         """Page through /v1/spool, keeping only what `keep` accepts.
 
         Whatever the library holds, one page is the most JSON alive at once and
@@ -182,8 +233,8 @@ class SpoolmanClient:
         """
         found: list = []
         for page in range(self.MAX_PAGES):
-            rows = await self._get("/v1/spool", dict(
-                params, limit=self.PAGE_SIZE, offset=page * self.PAGE_SIZE))
+            rows = await self._get(query.PATH, query.params() + (
+                ("limit", str(self.PAGE_SIZE)), ("offset", str(page * self.PAGE_SIZE))))
             found.extend(spool for spool in rows if keep(spool))
             if len(rows) < self.PAGE_SIZE:
                 return found
@@ -191,15 +242,15 @@ class SpoolmanClient:
                         f"{self.MAX_PAGES} pages")
         return found
 
-    async def get_filaments(self, params: dict) -> list:
+    async def get_filaments(self, query: FilamentQuery) -> list:
         """Filaments matching a query, capped so one request stays bounded.
 
         A backstop rather than a paging scheme: these queries are narrow enough
         that hitting the cap means something unexpected, and stopping short can
         only cost a match, never cause a wrong one.
         """
-        rows = await self._get("/v1/filament", dict(params, limit=self.PAGE_SIZE))
+        rows = await self._get(query.PATH, query.params() + (("limit", str(self.PAGE_SIZE)),))
         if len(rows) >= self.PAGE_SIZE:
             logging.warning(f"[mmu_ace] auto-match: Spoolman returned {len(rows)} filaments for "
-                            f"{params}; only the first {self.PAGE_SIZE} were considered")
+                            f"{query}; only the first {self.PAGE_SIZE} were considered")
         return rows

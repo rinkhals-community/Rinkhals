@@ -98,8 +98,8 @@ class SpoolmanClientConfiguredTests(_ClientTestBase):
         calls = {
             "set_active_spool": lambda: self.client.set_active_spool(3),
             "get_spool": lambda: self.client.get_spool(3),
-            "get_filaments": lambda: self.client.get_filaments({"material": "PLA"}),
-            "collect_spools": lambda: self.client.collect_spools({}, lambda spool: True),
+            "get_filaments": lambda: self.client.get_filaments(CLIENT.FilamentQuery(material="PLA")),
+            "collect_spools": lambda: self.client.collect_spools(CLIENT.SpoolQuery(), lambda spool: True),
         }
         for name, call in calls.items():
             with self.subTest(name), self.assertRaises(CLIENT.SpoolmanUnavailable):
@@ -274,21 +274,45 @@ class SpoolmanClientQueryTests(_ClientTestBase):
         self.client.on_spool = self.seen.append
 
     async def test_filaments_are_asked_with_the_page_limit(self):
-        rows = await self.client.get_filaments({"material": "PETG"})
+        rows = await self.client.get_filaments(CLIENT.FilamentQuery(material="PETG"))
 
         self.assertEqual([row["id"] for row in rows], [2])
         self.assertEqual(self.http.requested, [f"{BASE_URL}/v1/filament?material=PETG&limit=200"])
 
-    async def test_query_values_are_encoded_but_commas_stay_readable(self):
-        await self.client.collect_spools({"filament.id": "1,3", "note": "PLA+ X"}, lambda spool: True)
+    async def test_spool_queries_list_filament_ids_with_readable_commas(self):
+        await self.client.collect_spools(
+            CLIENT.SpoolQuery(filament_ids=(1, 3), allow_archived=False), lambda spool: True)
 
         self.assertEqual(
             self.http.requested,
-            [f"{BASE_URL}/v1/spool?filament.id=1,3&note=PLA%2B%20X&limit=200&offset=0"],
+            [f"{BASE_URL}/v1/spool?filament.id=1,3&allow_archived=false&limit=200&offset=0"],
         )
 
+    async def test_filament_query_values_are_encoded(self):
+        await self.client.get_filaments(CLIENT.FilamentQuery(article_number="PLA+ X"))
+
+        self.assertEqual(
+            self.http.requested,
+            [f"{BASE_URL}/v1/filament?article_number=PLA%2B%20X&limit=200"],
+        )
+
+    async def test_a_zero_threshold_is_sent(self):
+        await self.client.get_filaments(CLIENT.FilamentQuery(
+            material="PLA", color_hex="FF0000", color_similarity_threshold=0))
+
+        self.assertEqual(
+            self.http.requested,
+            [f"{BASE_URL}/v1/filament?material=PLA&color_hex=FF0000"
+             "&color_similarity_threshold=0&limit=200"],
+        )
+
+    async def test_an_empty_query_sends_only_the_page(self):
+        await self.client.collect_spools(CLIENT.SpoolQuery(), lambda spool: True)
+
+        self.assertEqual(self.http.requested, [f"{BASE_URL}/v1/spool?limit=200&offset=0"])
+
     async def test_spools_on_a_list_are_not_reported_as_fetched(self):
-        await self.client.collect_spools({}, lambda spool: True)
+        await self.client.collect_spools(CLIENT.SpoolQuery(), lambda spool: True)
 
         self.assertEqual(self.seen, [])
 
@@ -296,31 +320,50 @@ class SpoolmanClientQueryTests(_ClientTestBase):
         self._serve(self.spoolman, DummyHttpResponse([], 500))
 
         with self.assertRaises(CLIENT.SpoolmanUnavailable):
-            await self.client.get_filaments({"material": "PLA"})
+            await self.client.get_filaments(CLIENT.FilamentQuery(material="PLA"))
         self.assertFalse(self.client.reachable)
 
     async def test_an_answer_that_is_not_a_list_raises(self):
         self._serve(self.spoolman, DummyHttpResponse({"id": 1}))
 
         with self.assertRaises(CLIENT.SpoolmanUnavailable):
-            await self.client.collect_spools({}, lambda spool: True)
+            await self.client.collect_spools(CLIENT.SpoolQuery(), lambda spool: True)
         self.assertFalse(self.client.reachable)
 
     async def test_a_transport_failure_raises_unavailable(self):
         self.http.fail = True
 
         with self.assertRaises(CLIENT.SpoolmanUnavailable):
-            await self.client.get_filaments({"material": "PLA"})
+            await self.client.get_filaments(CLIENT.FilamentQuery(material="PLA"))
         self.assertFalse(self.client.reachable)
 
     async def test_filaments_past_the_cap_are_dropped_with_a_warning(self):
         self.client.PAGE_SIZE = 2
 
         with self.assertLogs(level=logging.WARNING) as logs:
-            rows = await self.client.get_filaments({})
+            rows = await self.client.get_filaments(CLIENT.FilamentQuery())
 
         self.assertEqual(len(rows), 2)
         self.assertIn("only the first 2 were considered", "\n".join(logs.output))
+
+
+@unittest.skipIf(CLIENT is None, MISSING_REASON)
+class SpoolmanQueryModelTests(unittest.TestCase):
+    def test_a_filter_spoolman_is_not_asked_for_is_refused(self):
+        with self.assertRaises(TypeError):
+            CLIENT.FilamentQuery(note="x")
+        with self.assertRaises(TypeError):
+            CLIENT.SpoolQuery(material="PLA")
+
+    def test_queries_are_frozen_and_hashable(self):
+        query = CLIENT.FilamentQuery(material="PLA")
+        with self.assertRaises(AttributeError):
+            query.material = "PETG"
+        self.assertEqual(hash(query), hash(CLIENT.FilamentQuery(material="PLA")))
+
+    def test_unset_filters_are_left_out(self):
+        self.assertEqual(CLIENT.FilamentQuery(material="PLA").params(), (("material", "PLA"),))
+        self.assertEqual(CLIENT.SpoolQuery().params(), ())
 
 
 class SpoolmanClientPagingTests(_ClientTestBase):
@@ -336,7 +379,7 @@ class SpoolmanClientPagingTests(_ClientTestBase):
 
     async def test_pages_until_a_short_page_keeping_what_is_wanted(self):
         found = await self.client.collect_spools(
-            {}, lambda spool: spool["filament"]["material"] == "PLA")
+            CLIENT.SpoolQuery(), lambda spool: spool["filament"]["material"] == "PLA")
 
         self.assertEqual([spool["id"] for spool in found], [2, 4])
         self.assertEqual(self._offsets(), ["0", "2", "4"])
@@ -344,7 +387,7 @@ class SpoolmanClientPagingTests(_ClientTestBase):
     async def test_a_full_last_page_costs_one_empty_request(self):
         self.http.set_spools([_spool(1), _spool(2), _spool(3), _spool(4)])
 
-        found = await self.client.collect_spools({}, lambda spool: True)
+        found = await self.client.collect_spools(CLIENT.SpoolQuery(), lambda spool: True)
 
         self.assertEqual(len(found), 4)
         self.assertEqual(self._offsets(), ["0", "2", "4"])
@@ -353,7 +396,7 @@ class SpoolmanClientPagingTests(_ClientTestBase):
         self.client.MAX_PAGES = 2
 
         with self.assertLogs(level=logging.WARNING) as logs:
-            found = await self.client.collect_spools({}, lambda spool: True)
+            found = await self.client.collect_spools(CLIENT.SpoolQuery(), lambda spool: True)
 
         self.assertEqual(len(found), 4)
         self.assertEqual(self._offsets(), ["0", "2"])
@@ -372,7 +415,7 @@ class SpoolmanClientCacheTests(_ClientTestBase):
         self.addCleanup(clock.stop)
 
     async def _ask(self, material: str = "PLA") -> list:
-        return await self.client.get_filaments({"material": material})
+        return await self.client.get_filaments(CLIENT.FilamentQuery(material=material))
 
     async def test_the_same_query_within_a_minute_is_answered_from_the_cache(self):
         first = await self._ask()

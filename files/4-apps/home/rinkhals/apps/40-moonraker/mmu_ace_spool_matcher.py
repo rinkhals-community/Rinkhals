@@ -12,7 +12,7 @@ from typing import Optional
 
 from .mmu_ace_sku import NON_IDENTIFYING_SKUS, SkuFormat, SkuIdSetting, parse_sku_id_formats
 # SpoolmanUnavailable is re-exported: callers catch it from here and from mmu_ace.
-from .mmu_ace_spoolman_client import SpoolmanClient, SpoolmanUnavailable  # noqa: F401
+from .mmu_ace_spoolman_client import FilamentQuery, SpoolQuery, SpoolmanClient, SpoolmanUnavailable  # noqa: F401
 
 
 class SpoolAutoMatch(StrEnum):
@@ -222,12 +222,12 @@ class MmuAceSpoolMatcher:
         filament.id takes a comma-separated list, so N filaments cost one request
         rather than N. Archived spools are retired on purpose, so they are left out.
         """
-        ids = [f.get("id") for f in filaments if f.get("id")]
+        ids = tuple(int(f["id"]) for f in filaments if f.get("id"))
         if not ids:
             return []
         wanted = {str(i) for i in ids}
         return await self.client.collect_spools(
-            {"filament.id": ",".join(str(i) for i in ids), "allow_archived": "false"},
+            SpoolQuery(filament_ids=ids, allow_archived=False),
             lambda s: str((s.get("filament") or {}).get("id")) in wanted
             and not s.get("archived"))
 
@@ -239,7 +239,7 @@ class MmuAceSpoolMatcher:
         """
         if not sku or sku.upper() in self.NON_IDENTIFYING_SKUS:
             return []
-        rows = await self.client.get_filaments({"article_number": sku})
+        rows = await self.client.get_filaments(FilamentQuery(article_number=sku))
         exact = [f for f in rows if (f.get("article_number") or "").strip() == sku]
         return await self._spools_of(exact)
 
@@ -250,11 +250,8 @@ class MmuAceSpoolMatcher:
         though it is not on /spool. Asking for threshold 0 keeps the result
         small; the exact re-check below is what makes it right.
         """
-        rows = await self.client.get_filaments({
-            "material": material,
-            "color_hex": colour,
-            "color_similarity_threshold": 0,
-        })
+        rows = await self.client.get_filaments(FilamentQuery(
+            material=material, color_hex=colour, color_similarity_threshold=0))
         exact = [f for f in rows
                  if (f.get("material") or "").strip().upper() == material
                  and (f.get("color_hex") or "").strip().upper()[:6] == colour]
