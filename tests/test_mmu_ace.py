@@ -3041,20 +3041,20 @@ class MmuAceSpoolmanFillsWhatTheParseMissesTests(MatcherTestBase):
     async def test_no_spoolman_component_means_no_lookup_and_no_retry_state(self):
         await self._bind()
         self.server._components.pop("spoolman")
-        self.controller._spool_info.clear()
+        self.controller.spoolman.spool_info.clear()
 
         await self._rebuild()
 
-        self.assertEqual(self.controller._spool_info_failed_at, {})
-        self.assertEqual(self.controller._spool_info_inflight, set())
+        self.assertEqual(self.controller.spoolman._spool_info_failed_at, {})
+        self.assertEqual(self.controller.spoolman._spool_info_inflight, set())
         self.assertEqual(self._gate0().vendor, "")
 
     async def test_a_failed_lookup_is_retried_after_a_while(self):
         self.spoolman.http_client.fail = True
         await self._bind()
         self.spoolman.http_client.fail = False
-        for spool_id in self.controller._spool_info_failed_at:
-            self.controller._spool_info_failed_at[spool_id] -= self.controller.SPOOL_INFO_RETRY_S
+        for spool_id in self.controller.spoolman._spool_info_failed_at:
+            self.controller.spoolman._spool_info_failed_at[spool_id] -= self.controller.spoolman.SPOOL_INFO_RETRY_S
 
         await self._rebuild()
 
@@ -3063,8 +3063,8 @@ class MmuAceSpoolmanFillsWhatTheParseMissesTests(MatcherTestBase):
     async def test_the_details_are_refreshed_after_a_while(self):
         await self._bind()
         self.spoolman.set_details(7, name="PLA Galaxy Black", vendor="Renamed Co")
-        for info in self.controller._spool_info.values():
-            info["fetched"] -= self.controller.SPOOL_INFO_TTL_S
+        for info in self.controller.spoolman.spool_info.values():
+            info.fetched -= self.controller.spoolman.SPOOL_INFO_TTL_S
 
         # The first rebuild asks again, the next one shows the answer.
         await self._rebuild()

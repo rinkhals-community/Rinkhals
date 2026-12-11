@@ -43,7 +43,7 @@ from .mmu_bypass import EXTRUDER_HINT, GATE_EDIT_HINT, NO_FILAMENT, FilamentInfo
 from .mmu_ace_spool_store import MmuAceSpoolStore
 from .mmu_ace_sku import SkuFormat, SkuIdSetting, parse_sku_id_formats
 from .mmu_ace_spool_matcher import MmuAceSpoolMatcher, SpoolAutoMatch
-from .mmu_ace_spoolman_client import SpoolmanClient, SpoolmanUnavailable
+from .mmu_ace_spoolman_client import SpoolInfo, SpoolmanClient, SpoolmanUnavailable, filament_name
 from .mmu_ace_tool_map import MmuAceToolMap, MmuAceToolMapCommands, gcode_int_arg
 from .mmu_ace_dryer import DEFAULT_DRYER_DURATION, MmuAceDryer, MmuDryerState, dryer_status_from_unit
 
@@ -663,8 +663,11 @@ class MmuAceController:
         # the gate display and the spool ID read agree on what a SKU is.
         self.sku_format = SkuFormat(vendor_prefixes)
         # Every request to Spoolman goes through this one client.
-        self.spoolman = SpoolmanClient(server)
-        self.spoolman.on_spool = self._note_spoolman_spool
+        self.spoolman = SpoolmanClient(
+            server,
+            spawn=lambda coro: self._spawn(coro),
+            on_spool_info=lambda spool_id: self._on_spool_info(spool_id),
+        )
         self._matcher = MmuAceSpoolMatcher(self.spoolman, auto_match_mode, sku_spool_id,
                                            self.sku_format)
         self._auto_match_inflight: set = set()
@@ -690,14 +693,6 @@ class MmuAceController:
         self._sleep = asyncio.sleep
         # Set by close() at Moonraker shutdown: nothing new is started after it.
         self._closed = False
-
-        # What Spoolman says about each spool a gate is bound to, by spool ID:
-        # vendor and filament name, which fill in what the SKU parse could not name
-        # (see _apply_spoolman_info). _spool_info_failed_at rate-limits a lookup
-        # that failed or found nothing, so a gate cannot cost a request per poll.
-        self._spool_info: dict = {}
-        self._spool_info_inflight: set = set()
-        self._spool_info_failed_at: dict = {}
 
         # Strong references to fire-and-forget tasks: asyncio keeps only a weak
         # one, so a task nobody holds can be collected part-way through. That bit
@@ -744,7 +739,7 @@ class MmuAceController:
             spawn=lambda coro: self._spawn(coro),
             push_status=lambda: self._handle_status_update(force=True),
             reset_status_cache=lambda: self._on_ace_disabled and self._on_ace_disabled(),
-            retry_s=self.SPOOL_INFO_RETRY_S,
+            retry_s=SpoolmanClient.SPOOL_INFO_RETRY_S,
         )
 
         # Start periodic cache cleanup task (runs every 60 seconds)
@@ -848,7 +843,7 @@ class MmuAceController:
         spool = await self.spoolman.get_spool(spool_id)
         if spool is None:
             return None
-        return FilamentInfo.from_spool(spool, self._read_spoolman_info, self._spoolman_filament_name)
+        return FilamentInfo.from_spool(spool, SpoolInfo.from_spool, filament_name)
 
     def _handle_status_update(self, force: bool = False, throttle: bool = False):
         """Send status update notification with debouncing or throttling.
@@ -2295,35 +2290,6 @@ class MmuAceController:
                     self._sync_spool_store(gate_index, gate_lookup[1], gate_lookup[1].sku)
 
 
-    # How long what Spoolman said about a spool is trusted before it is asked again
-    # (a rename or recolour there reaches the gate within this), and how long a
-    # lookup that failed or found no such spool is left alone.
-    SPOOL_INFO_TTL_S = 600.0
-    SPOOL_INFO_RETRY_S = 60.0
-
-    @staticmethod
-    def _read_spoolman_info(spool: dict) -> dict:
-        """The naming fields of a Spoolman spool; empty ones are None."""
-        filament = spool.get("filament") or {}
-        vendor = ((filament.get("vendor") or {}).get("name") or "").strip()
-        name = (filament.get("name") or "").strip()
-        return {"vendor": vendor or None, "name": name or None,
-                "fetched": time.monotonic()}
-
-    @staticmethod
-    def _spoolman_filament_name(vendor: str, name: str) -> str:
-        """Vendor and Spoolman's filament name, without repeating the vendor."""
-        if vendor and not name.casefold().startswith(vendor.casefold()):
-            return f"{vendor} {name}"
-        return name
-
-    def _note_spoolman_spool(self, spool: dict):
-        """Keep what a spool fetched for any reason says about itself."""
-        spool_id = spool.get("id")
-        if isinstance(spool_id, int) and spool_id > 0:
-            self._spool_info[spool_id] = self._read_spoolman_info(spool)
-            self._spool_info_failed_at.pop(spool_id, None)
-
     def _apply_spoolman_info(self, gate):
         """Fill in what the SKU parse could not name from the bound Spoolman spool.
 
@@ -2337,54 +2303,23 @@ class MmuAceController:
         spool_id = gate.spool_id
         if spool_id <= 0:
             return
-        info = self._spool_info.get(spool_id)
+        info = self.spoolman.spool_info.get(spool_id)
         if info:
             named_by_parse = bool(gate.vendor and gate.series)
-            if not gate.vendor and info["vendor"]:
-                gate.vendor = info["vendor"]
-            if not named_by_parse and info["name"]:
-                gate.filament_name = self._spoolman_filament_name(gate.vendor, info["name"])
-        self._ensure_spoolman_info(spool_id)
+            if not gate.vendor and info.vendor:
+                gate.vendor = info.vendor
+            if not named_by_parse and info.name:
+                gate.filament_name = filament_name(gate.vendor, info.name)
+        self.spoolman.ensure_spool_info(spool_id)
 
-    def _ensure_spoolman_info(self, spool_id: int):
-        if not self.spoolman.configured:
-            return
-        now = time.monotonic()
-        info = self._spool_info.get(spool_id)
-        if info and now - info["fetched"] < self.SPOOL_INFO_TTL_S:
-            return
-        if spool_id in self._spool_info_inflight:
-            return
-        failed_at = self._spool_info_failed_at.get(spool_id)
-        if failed_at is not None and now - failed_at < self.SPOOL_INFO_RETRY_S:
-            return
-        self._spool_info_inflight.add(spool_id)
-        self._spawn(self._fetch_spoolman_info(spool_id))
+    def _on_spool_info(self, spool_id: int):
+        """Spoolman named a spool: redraw every gate holding it."""
+        for unit in self.ace.units:
+            for gate in unit.gates:
+                if gate.spool_id == spool_id:
+                    self._apply_spoolman_info(gate)
+        self._handle_status_update(force=True)
 
-    async def _fetch_spoolman_info(self, spool_id: int):
-        """Ask Spoolman about one spool, then redraw every gate holding it."""
-        try:
-            spool = await self.spoolman.get_spool(spool_id)
-            if spool is None:
-                # Gone from Spoolman: back to the parse, and do not ask every poll.
-                self._spool_info.pop(spool_id, None)
-                self._spool_info_failed_at[spool_id] = time.monotonic()
-        except SpoolmanUnavailable as e:
-            self._spool_info_failed_at[spool_id] = time.monotonic()
-            logging.info(f"Spoolman spool {spool_id}: details unavailable ({e}); "
-                         "showing what the tag says")
-        except Exception as e:
-            self._spool_info_failed_at[spool_id] = time.monotonic()
-            logging.warning(f"[mmu_ace] Spoolman details for spool {spool_id} failed: {e}")
-        finally:
-            self._spool_info_inflight.discard(spool_id)
-
-        if spool_id in self._spool_info:
-            for unit in self.ace.units:
-                for gate in unit.gates:
-                    if gate.spool_id == spool_id:
-                        self._apply_spoolman_info(gate)
-            self._handle_status_update(force=True)
 
     def spool_display(self, gate) -> tuple:
         """(vendor, filament name) the Spoolman proxy reports for a gate's spool."""
@@ -2395,13 +2330,13 @@ class MmuAceController:
             parts.append(sku_info.get("color_name"))
         name = " ".join([p for p in parts if p])
 
-        info = self._spool_info.get(gate.spool_id) if gate.spool_id > 0 else None
+        info = self.spoolman.spool_info.get(gate.spool_id) if gate.spool_id > 0 else None
         if info:
             named_by_parse = bool(sku_info.get("vendor") and sku_info.get("series"))
-            if vendor in ("", "Unknown") and info["vendor"]:
-                vendor = info["vendor"]
-            if not named_by_parse and info["name"]:
-                name = self._spoolman_filament_name(vendor, info["name"])
+            if vendor in ("", "Unknown") and info.vendor:
+                vendor = info.vendor
+            if not named_by_parse and info.name:
+                name = filament_name(vendor, info.name)
         return vendor, name
 
     def _deactivate_if_loaded(self, gate_index: int):

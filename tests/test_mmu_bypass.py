@@ -576,7 +576,7 @@ class MmuAceBypassFilamentTests(ExternalSpoolControllerCase):
         # Within the retry window nothing is asked; after it, the next update retries.
         await self._update(filament_present=0)
         self.assertEqual(self.spawned, [])
-        self.controller.bypass._spool_failed_at -= self.controller.SPOOL_INFO_RETRY_S
+        self.controller.bypass._spool_failed_at -= self.controller.spoolman.SPOOL_INFO_RETRY_S
         await self._update(filament_present=1)
         await self._run_spawned()
 

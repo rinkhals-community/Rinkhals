@@ -80,7 +80,6 @@ class SpoolmanClientShapeTests(_ClientTestBase):
 
     def test_reachable_until_a_request_says_otherwise(self):
         self.assertTrue(self.client.reachable)
-        self.assertIsNone(self.client.on_spool)
 
 
 class SpoolmanClientConfiguredTests(_ClientTestBase):
@@ -204,8 +203,6 @@ class SpoolmanClientGetSpoolTests(_ClientTestBase):
         super().setUp()
         self.spoolman = self._add_spoolman()
         self.spoolman.http_client.set_spools([_spool(7), _spool(8, archived=True)])
-        self.seen: list = []
-        self.client.on_spool = self.seen.append
 
     async def test_asks_the_by_id_route(self):
         spool = await self.client.get_spool(7)
@@ -221,7 +218,7 @@ class SpoolmanClientGetSpoolTests(_ClientTestBase):
 
         self.assertIsNone(await self.client.get_spool(99))
         self.assertTrue(self.client.reachable)
-        self.assertEqual(self.seen, [])
+        self.assertEqual(self.client.spool_info, {})
 
     async def test_an_error_status_raises_and_marks_unreachable(self):
         self.spoolman.http_client.spool_status = 500
@@ -252,11 +249,6 @@ class SpoolmanClientGetSpoolTests(_ClientTestBase):
 
         self.assertTrue(self.client.reachable)
 
-    async def test_every_fetched_spool_is_reported(self):
-        await self.client.get_spool(7)
-
-        self.assertEqual([spool["id"] for spool in self.seen], [7])
-
     async def test_spools_by_id_are_not_cached(self):
         await self.client.get_spool(7)
         await self.client.get_spool(7)
@@ -270,8 +262,6 @@ class SpoolmanClientQueryTests(_ClientTestBase):
         self.spoolman = self._add_spoolman()
         self.http = self.spoolman.http_client
         self.http.set_spools([_spool(1), _spool(2, "PETG"), _spool(3)])
-        self.seen: list = []
-        self.client.on_spool = self.seen.append
 
     async def test_filaments_are_asked_with_the_page_limit(self):
         rows = await self.client.get_filaments(CLIENT.FilamentQuery(material="PETG"))
@@ -310,11 +300,6 @@ class SpoolmanClientQueryTests(_ClientTestBase):
         await self.client.collect_spools(CLIENT.SpoolQuery(), lambda spool: True)
 
         self.assertEqual(self.http.requested, [f"{BASE_URL}/v1/spool?limit=200&offset=0"])
-
-    async def test_spools_on_a_list_are_not_reported_as_fetched(self):
-        await self.client.collect_spools(CLIENT.SpoolQuery(), lambda spool: True)
-
-        self.assertEqual(self.seen, [])
 
     async def test_an_error_status_raises_and_marks_unreachable(self):
         self._serve(self.spoolman, DummyHttpResponse([], 500))
@@ -366,7 +351,6 @@ class SpoolmanQueryModelTests(unittest.TestCase):
         self.assertEqual(CLIENT.SpoolQuery().params(), ())
 
 
-HAS_SPOOL_INFO = CLIENT is not None and hasattr(CLIENT.SpoolmanClient, "refresh_spool_info")
 
 
 def _named_spool(spool_id: int, vendor: Optional[str] = "Prusament",
@@ -377,7 +361,6 @@ def _named_spool(spool_id: int, vendor: Optional[str] = "Prusament",
     return spool
 
 
-@unittest.skipUnless(HAS_SPOOL_INFO, "SpoolmanClient has no spool naming cache yet")
 class SpoolmanClientSpoolInfoTests(_ClientTestBase):
     """What Spoolman says a spool is called, cached by spool ID. The client
     starts no task: the caller asks whether a lookup is due and runs it."""
@@ -387,6 +370,14 @@ class SpoolmanClientSpoolInfoTests(_ClientTestBase):
         self.spoolman = self._add_spoolman()
         self.http = self.spoolman.http_client
         self.http.set_spools([_named_spool(7), _named_spool(8, vendor=None, name=" ")])
+        self.spawned: list = []
+        self.named: list = []
+        self.client = CLIENT.SpoolmanClient(self.server, spawn=self.spawned.append,
+                                            on_spool_info=self.named.append)
+
+    async def _run_spawned(self) -> None:
+        while self.spawned:
+            await self.spawned.pop(0)
 
     def _age(self, seconds: float) -> None:
         for info in self.client.spool_info.values():
@@ -453,6 +444,30 @@ class SpoolmanClientSpoolInfoTests(_ClientTestBase):
         self.assertFalse(self.client.spool_info_due(7))
         self._age(self.client.SPOOL_INFO_RETRY_S)
         self.assertTrue(self.client.spool_info_due(7))
+
+    async def test_ensure_starts_one_lookup_and_reports_it(self):
+        self.client.ensure_spool_info(7)
+        self.client.ensure_spool_info(7)   # in flight: not started twice
+        self.assertEqual(len(self.spawned), 1)
+
+        await self._run_spawned()
+
+        self.assertEqual(self.named, [7])
+        self.client.ensure_spool_info(7)   # fresh now
+        self.assertEqual(self.spawned, [])
+
+    async def test_a_spool_gone_from_spoolman_is_not_reported(self):
+        self.http.set_spools([])
+
+        self.client.ensure_spool_info(7)
+        await self._run_spawned()
+
+        self.assertEqual(self.named, [])
+
+    def test_without_spawn_no_lookup_is_started(self):
+        client = CLIENT.SpoolmanClient(self.server)
+        client.ensure_spool_info(7)
+        self.assertEqual(client._spool_info_inflight, set())
 
     async def test_an_outage_rests_and_keeps_what_was_known(self):
         await self.client.refresh_spool_info(7)

@@ -2,10 +2,13 @@
 
 Split out of the spool matcher so it holds policy only (which spool fits a
 gate) while this owns transport: the URL, status handling, the query cache,
-paging, and whether Spoolman answered last time.
+paging, and whether Spoolman answered last time. It also keeps what Spoolman
+calls each spool (SpoolInfo), which mmu_ace uses to name a gate the SKU parse
+could not.
 
-No tasks and no event loop: every call is a plain awaitable, and the caller
-decides when to make it.
+No event loop of its own: every call is a plain awaitable, and the caller
+decides when to make it. The one background job, a spool naming lookup, is
+handed to the caller's spawn.
 """
 
 import inspect
@@ -15,8 +18,32 @@ import time
 from collections import OrderedDict
 from dataclasses import dataclass
 
-from typing import Any, Awaitable, Callable, ClassVar, Optional, Tuple
+from typing import Any, Awaitable, Callable, ClassVar, Coroutine, Dict, Optional, Set, Tuple
 from urllib.parse import quote
+
+@dataclass
+class SpoolInfo:
+    """What Spoolman calls one spool; empty fields are None."""
+    vendor: Optional[str]
+    name: Optional[str]
+    # time.monotonic() when Spoolman said so.
+    fetched: float
+
+    @classmethod
+    def from_spool(cls, spool: dict) -> "SpoolInfo":
+        """The naming fields of a Spoolman spool (its raw JSON)."""
+        filament = spool.get("filament") or {}
+        vendor = ((filament.get("vendor") or {}).get("name") or "").strip()
+        name = (filament.get("name") or "").strip()
+        return cls(vendor=vendor or None, name=name or None, fetched=time.monotonic())
+
+
+def filament_name(vendor: str, name: str) -> str:
+    """Vendor and Spoolman's filament name, without repeating the vendor."""
+    if vendor and not name.casefold().startswith(vendor.casefold()):
+        return f"{vendor} {name}"
+    return name
+
 
 # A query's filters as Spoolman reads them: (name, value) pairs, in order.
 QueryParams = Tuple[Tuple[str, str], ...]
@@ -93,15 +120,30 @@ class SpoolmanClient:
     PAGE_SIZE = 200
     # Refuse rather than page forever if Spoolman ignores limit/offset.
     MAX_PAGES = 200
+    # How long what Spoolman calls a spool is trusted before it is asked again
+    # (a rename there reaches the gate within this), and how long a lookup that
+    # failed or found no such spool is left alone.
+    SPOOL_INFO_TTL_S = 600.0
+    SPOOL_INFO_RETRY_S = 60.0
 
-    def __init__(self, server):
+    def __init__(self, server,
+                 spawn: Optional[Callable[[Coroutine[Any, Any, None]], Any]] = None,
+                 on_spool_info: Optional[Callable[[int], None]] = None):
         self.server = server
+        # Runs a naming lookup in the background; without it none is started.
+        self._spawn = spawn
+        # Told the spool ID once a naming lookup leaves something to show.
+        self._on_spool_info = on_spool_info
         # Short-lived per-query cache. Four gates rebuilt together usually ask
         # overlapping questions, and the answers cannot change that fast.
         self._cache: "OrderedDict[Tuple[str, QueryParams], Tuple[float, list]]" = OrderedDict()
-        # Told of every spool fetched by ID, so what verifying a tag's spool had to
-        # read is not read a second time to describe it.
-        self.on_spool: Optional[Callable[[dict], Any]] = None
+        # What Spoolman calls each spool, by spool ID. Every spool fetched by ID
+        # lands here, so what verifying a tag's spool had to read is not read a
+        # second time to name it.
+        self.spool_info: Dict[int, SpoolInfo] = {}
+        self._spool_info_inflight: Set[int] = set()
+        # Rate-limits a lookup that failed or found nothing.
+        self._spool_info_failed_at: Dict[int, float] = {}
         # What the last request that reached the network showed. A lookup can
         # return without asking (cache hit, nothing to ask), which must not be
         # taken for Spoolman having come back.
@@ -177,9 +219,61 @@ class SpoolmanClient:
             self.reachable = False
             raise SpoolmanUnavailable(f"{path}: {e}") from e
         self.reachable = True
-        if self.on_spool is not None:
-            self.on_spool(body)
+        spool_id = body.get("id")
+        if isinstance(spool_id, int) and spool_id > 0:
+            self.spool_info[spool_id] = SpoolInfo.from_spool(body)
+            self._spool_info_failed_at.pop(spool_id, None)
         return body
+
+    def spool_info_due(self, spool_id: int) -> bool:
+        """Whether to ask Spoolman what this spool is called: no fresh answer,
+        no lookup running, and no recent failure. Never without [spoolman]."""
+        if not self.configured:
+            return False
+        now = time.monotonic()
+        info = self.spool_info.get(spool_id)
+        if info and now - info.fetched < self.SPOOL_INFO_TTL_S:
+            return False
+        if spool_id in self._spool_info_inflight:
+            return False
+        failed_at = self._spool_info_failed_at.get(spool_id)
+        return failed_at is None or now - failed_at >= self.SPOOL_INFO_RETRY_S
+
+    def ensure_spool_info(self, spool_id: int) -> None:
+        """Start a naming lookup for this spool in the background, if one is due.
+        Marked in flight at once, so asking again before it runs starts none."""
+        if self._spawn is None or not self.spool_info_due(spool_id):
+            return
+        self._spool_info_inflight.add(spool_id)
+        self._spawn(self.refresh_spool_info(spool_id))
+
+    async def refresh_spool_info(self, spool_id: int) -> Optional[SpoolInfo]:
+        """Ask Spoolman what this spool is called; the naming known afterwards.
+
+        A spool gone from Spoolman is dropped and not asked about again for
+        SPOOL_INFO_RETRY_S. An outage rests the same way but keeps what was
+        known. When something is known afterwards, on_spool_info is told.
+        Never raises.
+        """
+        self._spool_info_inflight.add(spool_id)
+        try:
+            if await self.get_spool(spool_id) is None:
+                # Gone from Spoolman: back to the parse, and do not ask every poll.
+                self.spool_info.pop(spool_id, None)
+                self._spool_info_failed_at[spool_id] = time.monotonic()
+        except SpoolmanUnavailable as e:
+            self._spool_info_failed_at[spool_id] = time.monotonic()
+            logging.info(f"Spoolman spool {spool_id}: details unavailable ({e}); "
+                         "showing what the tag says")
+        except Exception as e:
+            self._spool_info_failed_at[spool_id] = time.monotonic()
+            logging.warning(f"[mmu_ace] Spoolman details for spool {spool_id} failed: {e}")
+        finally:
+            self._spool_info_inflight.discard(spool_id)
+        info = self.spool_info.get(spool_id)
+        if info is not None and self._on_spool_info is not None:
+            self._on_spool_info(spool_id)
+        return info
 
     async def _get(self, path: str, params: QueryParams) -> list:
         """One GET of a list against Spoolman.
