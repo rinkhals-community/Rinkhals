@@ -433,6 +433,9 @@ class MmuAce:
 
         self.tools = []
         self.tool_map = MmuAceToolMap()
+        # Per instance: the class-level default is one object every MmuAce
+        # would share, and its pos is written in place.
+        self.filament = MmuAceFilament()
 
     # The tool map owns these; kept as attributes for every reader and writer.
     @property
