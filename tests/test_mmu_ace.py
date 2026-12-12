@@ -3427,36 +3427,28 @@ class MmuAceSkuSpoolIdTests(MatcherTestBase):
         await self._rebuild()
         self.assertEqual(self._overrides().get(0), 24)
 
-    async def test_a_transport_error_is_retried(self):
-        self.spoolman.http_client.fail = True
+    async def _no_answer_is_retried(self, outage):
+        """outage(True) makes Spoolman give no answer, outage(False) ends it."""
+        outage(True)
         await self._rebuild()
 
         self.assertNotIn(0, self._overrides())
         self.assertEqual(self.controller._parked[0].reason, "unreachable",
-                         "an outage must be retried, not count as having considered the spool")
+                         "no answer must be retried, not count as having considered the spool")
 
-        self.spoolman.http_client.fail = False
+        outage(False)
         self.controller._parked[0].until = 0
         await self._rebuild()
 
         self.assertEqual(self._overrides().get(0), 24)
+
+    async def test_a_transport_error_is_retried(self):
+        await self._no_answer_is_retried(
+            lambda down: setattr(self.spoolman.http_client, "fail", down))
 
     async def test_a_server_error_is_retried_not_treated_as_missing(self):
-        self.spoolman.http_client.spool_status = 500
-        await self._rebuild()
-
-        self.assertEqual(self.controller._parked[0].reason, "unreachable",
-                         "a 500 is no answer, not a refusal")
-
-        self.spoolman.http_client.spool_status = None
-        self.controller._parked[0].until = 0
-        await self._rebuild()
-
-        self.assertEqual(self._overrides().get(0), 24)
-
-    def _skip_without_when_back(self):
-        if not hasattr(self.controller.spoolman, "when_back"):
-            self.skipTest("SpoolmanClient does not tell waiters when Spoolman is back yet")
+        await self._no_answer_is_retried(
+            lambda down: setattr(self.spoolman.http_client, "spool_status", 500 if down else None))
 
     @property
     def _probe_timers(self) -> list:
@@ -3470,34 +3462,30 @@ class MmuAceSkuSpoolIdTests(MatcherTestBase):
             callback()
         await self.loop.drain()
 
-    async def test_an_outage_is_retried_when_spoolman_reconnects(self):
+    async def _outage_is_retried_once_back(self, back):
         # An idle printer sends no hub updates, so the retry cannot wait for
-        # one; nor for the park to run out, when Spoolman is back sooner.
-        self._skip_without_when_back()
+        # one; nor for a deadline, when Spoolman is back sooner.
         self.spoolman.http_client.fail = True
         await self._rebuild()   # the only hub update
         self.assertNotIn(0, self._overrides())
-
-        self.spoolman.http_client.fail = False
-        self.controller.spoolman.on_spoolman_status_changed(True)
-        await self.loop.drain()
-
-        self.assertEqual(self._overrides().get(0), 24)
-
-    async def test_an_outage_is_retried_once_a_probe_is_answered(self):
-        self._skip_without_when_back()
-        self.spoolman.http_client.fail = True
-        await self._rebuild()   # the only hub update
         self.assertEqual([delay for delay, _ in self._probe_timers],
                          [self.controller.SPOOLMAN_RETRY_S])
 
         self.spoolman.http_client.fail = False
-        await self._fire_probe()
+        await back()
 
         self.assertEqual(self._overrides().get(0), 24)
 
+    async def test_an_outage_is_retried_when_spoolman_reconnects(self):
+        async def reconnect():
+            self.controller.spoolman.on_spoolman_status_changed(True)
+            await self.loop.drain()
+        await self._outage_is_retried_once_back(reconnect)
+
+    async def test_an_outage_is_retried_once_a_probe_is_answered(self):
+        await self._outage_is_retried_once_back(self._fire_probe)
+
     async def test_one_probe_however_many_gates_fail(self):
-        self._skip_without_when_back()
         self.spoolman.http_client.fail = True
         waits = []
 
@@ -3518,7 +3506,6 @@ class MmuAceSkuSpoolIdTests(MatcherTestBase):
 
     async def test_a_reconnect_leaves_a_refused_tag_to_its_timer(self):
         # A refusal fixed in Spoolman sends no event; reconnecting fixes nothing.
-        self._skip_without_when_back()
         self.spoolman.set_catalogue((24, "PLA", "FCF6F6", None))
         await self._rebuild()
         requests = len(self._by_id_requests())
@@ -3588,7 +3575,6 @@ class MmuAceSkuSpoolIdTests(MatcherTestBase):
         self.assertAlmostEqual(waits[-1], 30.0, delta=1)
 
     async def test_an_outage_does_not_wake_the_refusal_timer(self):
-        self._skip_without_when_back()
         self.spoolman.set_catalogue((24, "PLA", "FCF6F6", None))
         waits = []
 
