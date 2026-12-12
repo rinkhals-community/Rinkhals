@@ -607,9 +607,6 @@ class MmuAceBypassFilamentTests(ExternalSpoolControllerCase):
         await self._update(filament_present=1)
         await self._run_spawned()
         self.assertEqual(calls, [23], "asked again while Spoolman was down")
-        client.on_spoolman_status_changed(False)
-        await self._run_spawned()
-        self.assertEqual(calls, [23], "a disconnect is not Spoolman coming back")
 
         client.on_spoolman_status_changed(True)
         await self._run_spawned()

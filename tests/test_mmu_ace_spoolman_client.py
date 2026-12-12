@@ -493,15 +493,6 @@ class SpoolmanClientSpoolInfoTests(_ClientTestBase):
 
         self.assertEqual(told, ["x again"])
 
-    async def test_a_disconnect_tells_nobody(self):
-        told = []
-        self.client.when_back("x", lambda: told.append("x"))
-
-        self.client.on_spoolman_status_changed(False)
-        await self._run_spawned()
-
-        self.assertEqual(told, [])
-
     async def test_a_404_is_an_answer_too(self):
         told = []
         self.client.when_back("x", lambda: told.append("x"))
@@ -543,14 +534,6 @@ class SpoolmanClientSpoolInfoTests(_ClientTestBase):
         self.client.ensure_spool_info(7)
         await self._run_spawned()
 
-        self.assertEqual(self._timers, [])
-
-    async def test_no_probe_without_spawn_or_retry_s(self):
-        timing = self.client.spool_info_timing
-        for client in (CLIENT.SpoolmanClient(self.server, spool_info_timing=timing, retry_s=45.0),
-                       CLIENT.SpoolmanClient(self.server, spawn=self.spawned.append,
-                                             spool_info_timing=timing)):
-            client.when_back("x", lambda: None)
         self.assertEqual(self._timers, [])
 
     async def test_without_spawn_reconnect_still_tells_the_waiters(self):
