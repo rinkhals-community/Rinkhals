@@ -3049,14 +3049,20 @@ class MmuAceSpoolmanFillsWhatTheParseMissesTests(MatcherTestBase):
         self.assertEqual(self.controller.spoolman._spool_info_inflight, set())
         self.assertEqual(self._gate0().vendor, "")
 
-    async def test_a_failed_lookup_is_retried_after_a_while(self):
+    async def test_a_failed_lookup_waits_for_spoolman_to_be_back(self):
+        # While Spoolman is down a rebuild asks nothing, even once the lookup is
+        # due again: the client's probe is the one request per retry period.
         self.spoolman.http_client.fail = True
         await self._bind()
-        self.spoolman.http_client.fail = False
         for spool_id in self.controller.spoolman._spool_info_failed_at:
             self.controller.spoolman._spool_info_failed_at[spool_id] -= self.controller.SPOOL_INFO_RETRY_S
-
+        requests = len(self._urls())
         await self._rebuild()
+        self.assertEqual(len(self._urls()), requests)
+
+        self.spoolman.http_client.fail = False
+        self.controller.spoolman.on_spoolman_status_changed(True)
+        await self.loop.drain()
 
         self.assertEqual(self._gate0().vendor, "Prusament")
 
@@ -3605,7 +3611,7 @@ class MmuAceSkuSpoolIdTests(MatcherTestBase):
                 await self._rebuild()
 
         self.assertEqual(len(self._by_id_requests()), 1,
-                         "each retry is a timed-out request; wait SPOOLMAN_RETRY_S")
+                         "each retry is a timed-out request; wait for the client to see Spoolman back")
         self.assertEqual(len([m for m in logs.output if "could not reach Spoolman" in m]), 1)
 
     async def test_no_spoolman_section_is_logged_once_and_nothing_is_attempted(self):
