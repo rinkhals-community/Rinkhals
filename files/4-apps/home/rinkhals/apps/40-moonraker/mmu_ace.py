@@ -700,9 +700,6 @@ class MmuAceController:
         # for a rebuild, or it costs a timed-out request and a log line per
         # gate per hub poll.
         self._parked: dict[int, _ParkedGate] = {}
-        # Whether the last auto-match attempt reached Spoolman, so an outage is
-        # logged when it starts rather than on every retry.
-        self._spoolman_reachable = True
         self._spoolman_missing_logged = False
         # The one timer that wakes for the earliest _parked deadline, and that
         # deadline; see _recheck_parked. _sleep is asyncio.sleep, held here so
@@ -2170,24 +2167,11 @@ class MmuAceController:
         parked = self._parked.get(gate_index)
         return parked is not None and time.monotonic() >= parked.until
 
-    def _note_spoolman_answered(self):
-        # Only what a request showed: a lookup can return without asking anything
-        # (no material, a cached answer), which says nothing about an outage.
-        if not self.spoolman.reachable:
-            return
-        if not self._spoolman_reachable:
-            logging.info("[mmu_ace] auto-match: Spoolman is reachable again")
-        self._spoolman_reachable = True
-
-    def _note_spoolman_unavailable(self, gate_index: int, error: Exception):
+    def _note_spoolman_unavailable(self, gate_index: int):
         """Park a gate whose lookup got no answer until the client sees Spoolman
-        back, logging the outage once."""
+        back. The client logs the outage."""
         self._park(gate_index, ParkReason.UNREACHABLE, math.inf)
         self.spoolman.when_back(SpoolmanWaiter.AUTO_MATCH, self._recheck_unreachable)
-        if self._spoolman_reachable:
-            self._spoolman_reachable = False
-            logging.info(f"Gate {gate_index}: auto-match could not reach Spoolman ({error}); "
-                         f"retrying every {self.SPOOLMAN_RETRY_S:.0f}s")
 
     def _gate_still_holding(self, gate_index: int, identity: tuple):
         """The gate as it is now if it still holds what `identity` describes, else None.
@@ -2266,7 +2250,6 @@ class MmuAceController:
             # have been fixed meanwhile. The matcher only runs for a tag with no ID.
             if self._matcher.spool_id_from_sku(gate.sku) is not None:
                 spool_id = await self._matcher.spool_from_sku(gate, gate_index)
-                self._note_spoolman_answered()
                 gate = self._gate_still_holding(gate_index, identity)
                 if gate is None:
                     stale = True
@@ -2296,7 +2279,6 @@ class MmuAceController:
             if not self._matcher.enabled:
                 return
             spool_id = await self._matcher.match(gate, gate_index)
-            self._note_spoolman_answered()
             if self._gate_still_holding(gate_index, identity) is None:
                 stale = True
                 return
@@ -2310,13 +2292,13 @@ class MmuAceController:
                                 "but another gate already claims it - leaving unassigned")
                 return
             self.set_manual_spool_id(gate_index, spool_id)
-        except SpoolmanUnavailable as e:
+        except SpoolmanUnavailable:
             # Not an answer, so it must not count as one: retry once Spoolman is
             # back, or an outage - most likely at boot - would leave
             # the gate unmatched until it is physically changed or Moonraker
             # restarts. Not on every rebuild, which would be a timed-out request
             # and a log line per gate per hub poll for as long as it lasts.
-            self._note_spoolman_unavailable(gate_index, e)
+            self._note_spoolman_unavailable(gate_index)
         except Exception as e:
             logging.warning(f"[mmu_ace] Auto-match failed on gate {gate_index}: {e}")
             self._auto_match_seen.pop(gate_index, None)
