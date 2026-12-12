@@ -361,8 +361,9 @@ def _named_spool(spool_id: int, vendor: Optional[str] = "Prusament",
     return spool
 
 
-HAS_SPOOL_INFO_RETRY = CLIENT is not None and hasattr(CLIENT.SpoolmanClient, "_retry_spool_info")
-skip_without_retry = unittest.skipUnless(HAS_SPOOL_INFO_RETRY, "SpoolmanClient does not retry a failed naming lookup yet")
+HAS_WHEN_BACK = CLIENT is not None and hasattr(CLIENT.SpoolmanClient, "when_back")
+skip_without_when_back = unittest.skipUnless(
+    HAS_WHEN_BACK, "SpoolmanClient does not tell waiters when Spoolman is back yet")
 
 
 class SpoolmanClientSpoolInfoTests(_ClientTestBase):
@@ -378,7 +379,8 @@ class SpoolmanClientSpoolInfoTests(_ClientTestBase):
         self.named: list = []
         self.client = CLIENT.SpoolmanClient(
             self.server, spawn=self.spawned.append, on_spool_info=self.named.append,
-            spool_info_timing=CLIENT.SpoolInfoTiming(ttl_s=300.0, retry_s=30.0))
+            spool_info_timing=CLIENT.SpoolInfoTiming(ttl_s=300.0, retry_s=30.0),
+            **({"retry_s": 45.0} if HAS_WHEN_BACK else {}))
 
     def tearDown(self):
         # A retry left waiting by a test is never run.
@@ -395,79 +397,174 @@ class SpoolmanClientSpoolInfoTests(_ClientTestBase):
         return self.server.get_event_loop().timers
 
     def _fire_timers(self) -> None:
-        """Each timer set so far fires, as if its delay had passed."""
+        """Each timer set so far fires. Nothing is aged: what a timer starts
+        must not depend on rate limits having run out meanwhile."""
         timers = list(self._timers)
         self._timers.clear()
-        for delay, callback in timers:
-            self._age(delay)
+        for _delay, callback in timers:
             callback()
 
-    @skip_without_retry
-    async def test_an_outage_is_asked_about_again_after_retry_s(self):
-        # An idle ACE rebuilds no gate, so nothing else would ask again.
+    @skip_without_when_back
+    async def test_a_failed_lookup_is_asked_again_when_spoolman_reconnects(self):
+        # No aging: the reconnect comes sooner than retry_s, and must not be
+        # held back by the failed lookup's rate limit.
         self.http.fail = True
         self.client.ensure_spool_info(7)
-        await self.spawned.pop(0)
-        self.assertEqual(len(self._timers), 1)
-        self.assertGreater(self._timers[0][0], self.client.spool_info_timing.retry_s)
+        await self._run_spawned()
+
+        self.http.fail = False
+        self.client.on_spoolman_status_changed(True)
+        await self._run_spawned()
+
+        self.assertEqual(self.named, [7])
+
+    @skip_without_when_back
+    async def test_a_failed_lookup_is_asked_again_once_a_probe_is_answered(self):
+        self.http.fail = True
+        self.client.ensure_spool_info(7)
+        await self._run_spawned()
+        self.assertEqual([delay for delay, _ in self._timers], [45.0])
 
         self.http.fail = False
         self._fire_timers()
         await self._run_spawned()
 
         self.assertEqual(self.named, [7])
-        self.assertEqual(self._timers, [])
+        self.assertTrue(any(url.endswith("/v1/health") for url in self.http.requested))
+        self.assertEqual(self._timers, [], "nobody is waiting, so no probe")
 
-    @skip_without_retry
-    async def test_the_retry_keeps_going_while_spoolman_is_down(self):
+    @skip_without_when_back
+    async def test_the_probe_keeps_going_while_spoolman_is_down(self):
         self.http.fail = True
         self.client.ensure_spool_info(7)
-        await self.spawned.pop(0)
+        await self._run_spawned()
 
         self._fire_timers()
-        with self.assertLogs(level=logging.INFO):
-            await self._run_spawned()
+        await self._run_spawned()
 
         self.assertEqual(len(self._timers), 1)
         self.assertEqual(self.named, [])
+        self.assertFalse(self.client.reachable)
 
-    @skip_without_retry
-    async def test_failures_do_not_stack_retries(self):
+    @skip_without_when_back
+    async def test_one_request_per_retry_period_however_many_wait(self):
         self.http.fail = True
-        await self.client.refresh_spool_info(7)
-        await self.client.refresh_spool_info(7)
-
+        with self.assertLogs(level=logging.INFO):
+            await self.client.refresh_spool_info(7)
+            await self.client.refresh_spool_info(8)
+        self.client.when_back("other", lambda: None)
         self.assertEqual(len(self._timers), 1)
 
-    @skip_without_retry
+        # While down, a lookup that comes due waits for the probe instead.
+        self.client._spool_info_failed_at.clear()
+        self.client.ensure_spool_info(7)
+        self.client.ensure_spool_info(9)
+        before = len(self.http.requested)
+        self._fire_timers()
+        await self._run_spawned()
+
+        self.assertEqual(len(self.http.requested) - before, 1)
+        self.assertEqual(len(self._timers), 1)
+
+    @skip_without_when_back
+    async def test_waiters_are_told_once(self):
+        told = []
+        self.client.when_back("x", lambda: told.append("x"))
+        self.client.when_back("x", lambda: told.append("x again"))
+
+        self.client.on_spoolman_status_changed(True)
+        await self._run_spawned()
+        self.client.on_spoolman_status_changed(True)
+        await self._run_spawned()
+
+        self.assertEqual(told, ["x again"])
+
+    @skip_without_when_back
+    async def test_a_disconnect_tells_nobody(self):
+        told = []
+        self.client.when_back("x", lambda: told.append("x"))
+
+        self.client.on_spoolman_status_changed(False)
+        await self._run_spawned()
+
+        self.assertEqual(told, [])
+
+    @skip_without_when_back
+    async def test_a_request_answered_meanwhile_tells_the_waiters(self):
+        self.http.fail = True
+        await self.client.refresh_spool_info(7)
+        self.http.fail = False
+
+        await self.client.get_spool(8)
+        await self._run_spawned()
+
+        self.assertIn(7, self.named)
+
+    @skip_without_when_back
+    async def test_a_404_is_an_answer_too(self):
+        told = []
+        self.client.when_back("x", lambda: told.append("x"))
+
+        self.assertIsNone(await self.client.get_spool(99))
+        await self._run_spawned()
+
+        self.assertEqual(told, ["x"])
+
+    @skip_without_when_back
+    async def test_a_waiter_that_raises_does_not_stop_the_others(self):
+        told = []
+
+        def broken():
+            raise RuntimeError("boom")
+        self.client.when_back("a", broken)
+        self.client.when_back("b", lambda: told.append("b"))
+
+        with self.assertLogs(level=logging.WARNING):
+            self.client.on_spoolman_status_changed(True)
+            await self._run_spawned()
+
+        self.assertEqual(told, ["b"])
+
+    @skip_without_when_back
     async def test_a_spool_named_meanwhile_is_not_asked_again(self):
         self.http.fail = True
         await self.client.refresh_spool_info(7)
         self.http.fail = False
         await self.client.refresh_spool_info(7)
+        await self._run_spawned()
         requests = len(self.http.requested)
 
-        self._fire_timers()
+        self.client.on_spoolman_status_changed(True)
+        await self._run_spawned()
 
-        self.assertEqual(self.spawned, [])
         self.assertEqual(len(self.http.requested), requests)
 
-    @skip_without_retry
-    async def test_a_spool_gone_from_spoolman_is_not_retried(self):
+    @skip_without_when_back
+    async def test_a_spool_gone_from_spoolman_is_not_waited_on(self):
         self.http.set_spools([])
         self.client.ensure_spool_info(7)
-        await self.spawned.pop(0)
+        await self._run_spawned()
 
         self.assertEqual(self._timers, [])
 
-    @skip_without_retry
-    async def test_without_spawn_a_failure_starts_no_retry(self):
-        client = CLIENT.SpoolmanClient(
-            self.server, spool_info_timing=self.client.spool_info_timing)
-        self.http.fail = True
-
-        self.assertIsNone(await client.refresh_spool_info(7))
+    @skip_without_when_back
+    async def test_no_probe_without_spawn_or_retry_s(self):
+        timing = self.client.spool_info_timing
+        for client in (CLIENT.SpoolmanClient(self.server, spool_info_timing=timing, retry_s=45.0),
+                       CLIENT.SpoolmanClient(self.server, spawn=self.spawned.append,
+                                             spool_info_timing=timing)):
+            client.when_back("x", lambda: None)
         self.assertEqual(self._timers, [])
+
+    @skip_without_when_back
+    async def test_without_spawn_reconnect_still_tells_the_waiters(self):
+        client = CLIENT.SpoolmanClient(self.server)
+        told = []
+        client.when_back("x", lambda: told.append("x"))
+
+        client.on_spoolman_status_changed(True)
+
+        self.assertEqual(told, ["x"])
 
     def _age(self, seconds: float) -> None:
         for info in self.client.spool_info.values():
