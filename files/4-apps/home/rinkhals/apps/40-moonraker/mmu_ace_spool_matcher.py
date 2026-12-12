@@ -6,15 +6,13 @@ decides the answer and hands it back rather than applying it.
 """
 
 import logging
-import time
 from enum import StrEnum
 
-from collections import OrderedDict
-
 from typing import Optional
-from urllib.parse import quote
 
 from .mmu_ace_sku import NON_IDENTIFYING_SKUS, SkuFormat, SkuIdSetting, parse_sku_id_formats
+# SpoolmanUnavailable is re-exported: callers catch it from here and from mmu_ace.
+from .mmu_ace_spoolman_client import FilamentQuery, SpoolQuery, SpoolmanClient, SpoolmanUnavailable  # noqa: F401
 
 
 class SpoolAutoMatch(StrEnum):
@@ -31,15 +29,6 @@ class SpoolAutoMatch(StrEnum):
             return cls(str(raw).strip().lower())
         except ValueError:
             return cls.OFF
-
-
-class SpoolmanUnavailable(Exception):
-    """Spoolman could not be reached or answered unusably.
-
-    Distinct from "nothing matched": the caller must retry a gate that hit this,
-    or one outage - most likely at boot, before Spoolman is up - would leave the
-    gate marked as already considered and never matched again.
-    """
 
 
 class MmuAceSpoolMatcher:
@@ -71,35 +60,20 @@ class MmuAceSpoolMatcher:
     """
 
     MODES = tuple(SpoolAutoMatch)
-    CACHE_S = 60.0
-    # Spools per request. Bounds the JSON held at once: a library of any size is
-    # walked a page at a time and only the matches are kept.
-    PAGE_SIZE = 200
-    # Refuse rather than page forever if Spoolman ignores limit/offset.
-    MAX_PAGES = 200
-    # Cached query responses kept at once; bounds memory as well as staleness.
-    CACHE_ENTRIES = 16
+    # How many spools or filaments one request asks for; the client owns it.
+    PAGE_SIZE = SpoolmanClient.PAGE_SIZE
     NON_IDENTIFYING_SKUS = NON_IDENTIFYING_SKUS
 
-    def __init__(self, server, mode: str = SpoolAutoMatch.OFF, sku_spool_id=SkuIdSetting.OFF,
+    def __init__(self, client: SpoolmanClient, mode: str = SpoolAutoMatch.OFF, sku_spool_id=SkuIdSetting.OFF,
                  sku_format: Optional[SkuFormat] = None):
-        self.server = server
+        # Asks Spoolman; this decides what the answers mean.
+        self.client = client
         # What a SKU says is the format's business; this only decides what to do with it.
         self.sku_format = sku_format if sku_format is not None else SkuFormat()
         self.mode = SpoolAutoMatch.parse(mode)
         # The SKU formats read as a spool ID: a setting string ("openspool,
         # spoolkid_ac", "all", "off") or a collection of format names.
         self.sku_spool_id: frozenset = parse_sku_id_formats(sku_spool_id)
-        # Short-lived per-query cache. Four gates rebuilt together usually ask
-        # overlapping questions, and the answers cannot change that fast.
-        self._cache: "OrderedDict[tuple, tuple]" = OrderedDict()
-        # Told of every spool fetched by ID, so what verifying a tag's spool had to
-        # read is not read a second time to describe it.
-        self.on_spool = None
-        # What the last request that reached the network showed. A lookup can
-        # return without asking (cache hit, nothing to ask), which must not be
-        # taken for Spoolman having come back.
-        self.reachable = True
 
     @property
     def enabled(self) -> bool:
@@ -145,7 +119,7 @@ class MmuAceSpoolMatcher:
                          "but the gate has no material to check it against - not binding")
             return None
 
-        spool = await self.get_spool(spool_id)
+        spool = await self.client.get_spool(spool_id)
         if spool is None:
             logging.info(f"Gate {gate_index}: {named}, "
                          "which does not exist - not binding")
@@ -213,108 +187,6 @@ class MmuAceSpoolMatcher:
                      f"by {described}")
         return spool_id
 
-    def _spoolman(self):
-        spoolman = self.server.lookup_component("spoolman", None)
-        if spoolman is None:
-            raise SpoolmanUnavailable("no spoolman component")
-        return spoolman
-
-    async def get_spool(self, spool_id: int) -> Optional[dict]:
-        """One spool by ID, or None if Spoolman says there is no such spool.
-
-        Not /v1/spool?id=N: an unrecognised filter is answered with the unfiltered
-        list, which would make any ID look like it exists. The by-ID route answers
-        a dict, and its 404 is a definite "no" - unlike every other failure, which
-        raises SpoolmanUnavailable so the caller retries.
-
-        Uncached: it is asked once per change of the spool in a gate, and an
-        archived or deleted spool should not stay bindable for a minute.
-        """
-        spoolman = self._spoolman()
-        path = f"/v1/spool/{int(spool_id)}"
-        try:
-            response = await spoolman.http_client.get(
-                f"{spoolman.spoolman_url}{path}", connect_timeout=2., request_timeout=4.
-            )
-            if response.status_code == 404:
-                self.reachable = True
-                return None
-            if response.has_error():
-                raise SpoolmanUnavailable(f"error response from {path}")
-            body = response.json()
-            if not isinstance(body, dict):
-                raise SpoolmanUnavailable(f"{path} did not return a spool")
-        except SpoolmanUnavailable:
-            self.reachable = False
-            raise
-        except Exception as e:
-            self.reachable = False
-            raise SpoolmanUnavailable(f"{path}: {e}") from e
-        self.reachable = True
-        if self.on_spool is not None:
-            self.on_spool(body)
-        return body
-
-    async def _get(self, path: str, params: dict) -> list:
-        """One GET against Spoolman.
-
-        Raises SpoolmanUnavailable rather than returning empty, so a failed
-        lookup is never mistaken for an empty inventory.
-
-        Moonraker's spoolman component keeps no catalogue of its own and exposes
-        no fetch, so this goes over its configured URL with its http client -
-        which also means no second place to configure the Spoolman address.
-        """
-        spoolman = self._spoolman()
-
-        key = (path, tuple(sorted(params.items())))
-        cached = self._cache.get(key)
-        now = time.monotonic()
-        if cached is not None and now - cached[0] < self.CACHE_S:
-            return cached[1]
-
-        # Commas are legal unencoded in a query value and Spoolman takes id
-        # lists that way, so leave them readable in the logs.
-        query = "&".join(f"{k}={quote(str(v), safe=',')}" for k, v in params.items())
-        url = f"{spoolman.spoolman_url}{path}" + (f"?{query}" if query else "")
-        try:
-            response = await spoolman.http_client.get(
-                url, connect_timeout=2., request_timeout=4.
-            )
-            if response.has_error():
-                raise SpoolmanUnavailable(f"error response from {path}")
-            rows = response.json()
-            if not isinstance(rows, list):
-                raise SpoolmanUnavailable(f"{path} did not return a list")
-        except SpoolmanUnavailable:
-            self.reachable = False
-            raise
-        except Exception as e:
-            self.reachable = False
-            raise SpoolmanUnavailable(f"{path}: {e}") from e
-        self.reachable = True
-        self._cache[key] = (now, rows)
-        while len(self._cache) > self.CACHE_ENTRIES:
-            self._cache.popitem(last=False)
-        return rows
-
-    async def _collect(self, params: dict, keep) -> list:
-        """Page through /v1/spool, keeping only what `keep` accepts.
-
-        Whatever the library holds, one page is the most JSON alive at once and
-        only candidates are retained.
-        """
-        found: list = []
-        for page in range(self.MAX_PAGES):
-            rows = await self._get("/v1/spool", dict(
-                params, limit=self.PAGE_SIZE, offset=page * self.PAGE_SIZE))
-            found.extend(spool for spool in rows if keep(spool))
-            if len(rows) < self.PAGE_SIZE:
-                return found
-        logging.warning("[mmu_ace] auto-match stopped reading the Spoolman catalogue after "
-                        f"{self.MAX_PAGES} pages")
-        return found
-
     @staticmethod
     def identity(gate, sku: str) -> tuple:
         """Everything a match depends on, for telling one spool from the next.
@@ -344,31 +216,18 @@ class MmuAceSpoolMatcher:
             return None
         return material.upper(), "{:02X}{:02X}{:02X}".format(*colour[:3])
 
-    async def _get_filaments(self, params: dict) -> list:
-        """Filaments matching a query, capped so one request stays bounded.
-
-        A backstop rather than a paging scheme: these queries are narrow enough
-        that hitting the cap means something unexpected, and stopping short can
-        only cost a match, never cause a wrong one.
-        """
-        rows = await self._get("/v1/filament", dict(params, limit=self.PAGE_SIZE))
-        if len(rows) >= self.PAGE_SIZE:
-            logging.warning(f"[mmu_ace] auto-match: Spoolman returned {len(rows)} filaments for "
-                            f"{params}; only the first {self.PAGE_SIZE} were considered")
-        return rows
-
     async def _spools_of(self, filaments: list) -> list:
         """Every spool belonging to these filaments, in one query where possible.
 
         filament.id takes a comma-separated list, so N filaments cost one request
         rather than N. Archived spools are retired on purpose, so they are left out.
         """
-        ids = [f.get("id") for f in filaments if f.get("id")]
+        ids = tuple(int(f["id"]) for f in filaments if f.get("id"))
         if not ids:
             return []
         wanted = {str(i) for i in ids}
-        return await self._collect(
-            {"filament.id": ",".join(str(i) for i in ids), "allow_archived": "false"},
+        return await self.client.collect_spools(
+            SpoolQuery(filament_ids=ids, allow_archived=False),
             lambda s: str((s.get("filament") or {}).get("id")) in wanted
             and not s.get("archived"))
 
@@ -380,7 +239,7 @@ class MmuAceSpoolMatcher:
         """
         if not sku or sku.upper() in self.NON_IDENTIFYING_SKUS:
             return []
-        rows = await self._get_filaments({"article_number": sku})
+        rows = await self.client.get_filaments(FilamentQuery(article_number=sku))
         exact = [f for f in rows if (f.get("article_number") or "").strip() == sku]
         return await self._spools_of(exact)
 
@@ -391,11 +250,8 @@ class MmuAceSpoolMatcher:
         though it is not on /spool. Asking for threshold 0 keeps the result
         small; the exact re-check below is what makes it right.
         """
-        rows = await self._get_filaments({
-            "material": material,
-            "color_hex": colour,
-            "color_similarity_threshold": 0,
-        })
+        rows = await self.client.get_filaments(FilamentQuery(
+            material=material, color_hex=colour, color_similarity_threshold=0))
         exact = [f for f in rows
                  if (f.get("material") or "").strip().upper() == material
                  and (f.get("color_hex") or "").strip().upper()[:6] == colour]

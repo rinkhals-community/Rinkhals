@@ -88,7 +88,7 @@ class ExternalSpoolControllerCase(unittest.IsolatedAsyncioTestCase):
 
         async def get_spool(spool_id):
             return self.spools.get(spool_id)
-        self.controller._matcher.get_spool = get_spool
+        self.controller.spoolman.get_spool = get_spool
 
     def _record_spawn(self, coro):
         self.started.append(coro.__name__)
@@ -355,9 +355,9 @@ class MmuAceExternalSpoolCommandTests(unittest.IsolatedAsyncioTestCase):
             (p._on_gcode_mmu_gate_map, {"GATE": "0", "SPOOLID": "5"}),
             (p._on_gcode_mmu_gate_map, {"MAP": "{0: {'spool_id': 5}}"}),
             (p._on_gcode_mmu_set_spool, {"GATE": "0", "SPOOLID": "5"}),
-            (p._on_gcode_mmu_ttg_map, {"MAP": "1,0,2,3"}),
-            (p._on_gcode_mmu_remap_ttg, {"TOOL": "0", "GATE": "1"}),
-            (p._on_gcode_mmu_endless_spool, {"GROUPS": "0,0,1,1"}),
+            (p.tool_map_commands.on_gcode_mmu_ttg_map, {"MAP": "1,0,2,3"}),
+            (p.tool_map_commands.on_gcode_mmu_remap_ttg, {"TOOL": "0", "GATE": "1"}),
+            (p.tool_map_commands.on_gcode_mmu_endless_spool, {"GROUPS": "0,0,1,1"}),
         ]
         for handler, args in cases:
             with self.subTest(handler=handler.__name__, args=args):
@@ -566,7 +566,7 @@ class MmuAceBypassFilamentTests(ExternalSpoolControllerCase):
             if len(calls) == 1:
                 raise MODULE.SpoolmanUnavailable("down")
             return _spool(23)
-        self.controller._matcher.get_spool = flaky
+        self.controller.spoolman.get_spool = flaky
 
         await self._update(ext_spool=1, filament_present=1)
         await self._run_spawned()
@@ -595,7 +595,7 @@ class MmuAceBypassFilamentTests(ExternalSpoolControllerCase):
             if len(calls) == 1:
                 raise MODULE.SpoolmanUnavailable("down")
             return _spool(23)
-        self.controller._matcher.get_spool = down_then_up
+        self.controller.spoolman.get_spool = down_then_up
         await self._update(ext_spool=1, filament_present=1)
         await self._run_spawned()
 

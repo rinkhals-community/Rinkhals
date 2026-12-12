@@ -1,371 +1,36 @@
 import asyncio
 import copy
-import importlib.util
 import logging
 import re
-import sys
 import time
 import types
 import unittest
-import urllib.parse
-from pathlib import Path
 from unittest import mock
 
-MODULE_PATH = (
-    Path(__file__).resolve().parents[1]
-    / "files/4-apps/home/rinkhals/apps/40-moonraker/mmu_ace.py"
+from mmu_ace_fakes import (  # noqa: F401  (re-exported: test_mmu_bypass imports from here)
+    MODULE_PATH,
+    MODULE_NAME,
+    SIBLING_MODULES,
+    COMMON_NAME,
+    DummyTask,
+    DummyEventLoop,
+    DummyKlippyApis,
+    DummyKlippyConnection,
+    DummyFuture,
+    DummyDatabase,
+    make_fake_ace,
+    DummyHttpResponse,
+    DummyHttpClient,
+    DummySpoolman,
+    _MISSING,
+    DummyServer,
+    _ensure_package,
+    load_mmu_ace_module,
+    _HUB_MIXED_SLOTS,
+    build_mixed_hub,
+    PendingTask,
+    CollectingEventLoop,
 )
-MODULE_NAME = "testsupport.moonraker.components.mmu_ace"
-# mmu_ace imports these as package siblings, so they must exist under those
-# names before mmu_ace itself is executed.
-SIBLING_MODULES = ("mmu_ace_spool_store", "mmu_ace_sku", "mmu_ace_spool_matcher", "mmu_ace_dryer")
-COMMON_NAME = "testsupport.moonraker.common"
-SIBLING_MODULES += ("mmu_bypass",)
-
-
-class DummyTask:
-    def __init__(self, coro):
-        self._coro = coro
-        coro.close()
-
-    def cancel(self):
-        return None
-
-    def done(self):
-        return True
-
-    def add_done_callback(self, cb):
-        cb(self)
-
-
-class DummyEventLoop:
-    def create_task(self, coro):
-        return DummyTask(coro)
-
-
-class DummyKlippyApis:
-    async def query_objects(self, *args, **kwargs):
-        return {}
-
-
-class DummyKlippyConnection:
-    async def request(self, *args, **kwargs):
-        return {}
-
-
-class DummyFuture:
-    """Awaitable stand-in for the Future Moonraker's database methods return.
-
-    Safe to drop un-awaited: mmu_ace awaits get_item() but deliberately does not
-    await insert_item(), and a bare coroutine would raise "never awaited" warnings.
-    """
-
-    def __init__(self, result=None):
-        self._result = result
-
-    def __await__(self):
-        yield from ()
-        return self._result
-
-
-class DummyDatabase:
-    """Minimal stand-in for Moonraker's database component.
-
-    Mirrors the parts mmu_ace uses, including register_local_namespace() raising
-    on a repeat registration - that is real Moonraker behaviour and the reason the
-    call must not sit anywhere reinit() can reach.
-    """
-
-    def __init__(self):
-        self.namespaces: dict = {}
-        self.registered: list = []
-
-    def register_local_namespace(self, namespace, forbidden=False, parse_keys=False):
-        if namespace in self.registered:
-            raise RuntimeError(f"Namespace '{namespace}' already registered")
-        self.registered.append(namespace)
-        self.namespaces.setdefault(namespace, {})
-        return None
-
-    def insert_item(self, namespace, key, value):
-        self.namespaces.setdefault(namespace, {})[key] = value
-        return DummyFuture(None)
-
-    def get_item(self, namespace, key=None, default=None):
-        entries = self.namespaces.get(namespace, {})
-        if key is None:
-            return DummyFuture(dict(entries))
-        return DummyFuture(entries.get(key, default))
-
-    def delete_item(self, namespace, key):
-        self.namespaces.get(namespace, {}).pop(key, None)
-        return DummyFuture(None)
-
-
-class DummyHttpResponse:
-    def __init__(self, payload, status_code=200):
-        self._payload = payload
-        self.status_code = status_code
-
-    def has_error(self):
-        return self.status_code >= 400
-
-    def json(self):
-        return self._payload
-
-
-class DummyHttpClient:
-    """Stands in for Moonraker's http_client, serving a fake Spoolman.
-
-    Filter behaviour is copied from a real Spoolman 0.22 instance rather than
-    guessed: filament.material, filament.id and article_number narrow the result,
-    limit/offset page it, and an unrecognised filter - filament.color_hex being
-    the one that matters here - is **silently ignored and the full list comes
-    back with HTTP 200**. That last part is why the matcher has to re-check every
-    field client-side, so the fake has to reproduce it.
-    """
-
-    IGNORED_FILTERS = ("filament.color_hex", "color_hex")
-
-    def __init__(self):
-        self.spools: list = []
-        self.requested: list = []
-        self.fail = False
-        # Status served for GET /v1/spool/<id> in place of the spool, if set.
-        self.spool_status = None
-
-    # --- inventory -----------------------------------------------------------
-
-    def set_spools(self, spools):
-        self.spools = spools
-
-    # --- the fake server -----------------------------------------------------
-
-    @staticmethod
-    def _page(rows, params):
-        offset = int(params.get("offset", 0))
-        rows = rows[offset:]
-        if "limit" in params:
-            rows = rows[: int(params["limit"])]
-        return rows
-
-    @staticmethod
-    def _colour_close(a, b, threshold):
-        a, b = (a or "").strip().upper()[:6], (b or "").strip().upper()[:6]
-        if len(a) < 6 or len(b) < 6:
-            return False
-        if threshold <= 0:
-            return a == b
-        try:
-            dist = sum(abs(int(a[i:i + 2], 16) - int(b[i:i + 2], 16)) for i in (0, 2, 4))
-        except ValueError:
-            return False
-        return dist / (255 * 3) * 100 <= threshold
-
-    def _filaments(self):
-        seen, out = set(), []
-        for spool in self.spools:
-            f = spool.get("filament") or {}
-            if f.get("id") not in seen:
-                seen.add(f.get("id"))
-                out.append(f)
-        return out
-
-    async def get(self, url, **kwargs):
-        self.requested.append(url)
-        if self.fail:
-            raise RuntimeError("spoolman unreachable")
-
-        path, _, query = url.partition("?")
-        params = dict(urllib.parse.parse_qsl(query))
-
-        if path.endswith("/v1/filament"):
-            rows = self._filaments()
-            wanted = params.get("article_number")
-            if wanted is not None:
-                # Partial and case-insensitive, like the real thing.
-                rows = [f for f in rows
-                        if wanted.upper() in (f.get("article_number") or "").upper()]
-            material = params.get("material")
-            if material is not None:
-                rows = [f for f in rows
-                        if material.upper() in (f.get("material") or "").upper()]
-            colour = params.get("color_hex")
-            if colour is not None:
-                # The real API defaults to a FUZZY threshold (~20); only an
-                # explicit 0 means exact. Reproduced so a missing threshold shows
-                # up as extra candidates here too, not just on real hardware.
-                threshold = float(params.get("color_similarity_threshold", 20))
-                rows = [f for f in rows
-                        if self._colour_close((f.get("color_hex") or ""), colour, threshold)]
-            return DummyHttpResponse(self._page(rows, params))
-
-        by_id = re.search(r"/v1/spool/(\d+)$", path)
-        if by_id is not None:
-            # The by-ID route answers a dict, and 404 for a spool that is not there
-            # (archived ones are still served, as on the real thing).
-            if self.spool_status is not None:
-                return DummyHttpResponse({}, self.spool_status)
-            for spool in self.spools:
-                if spool.get("id") == int(by_id.group(1)):
-                    return DummyHttpResponse(spool)
-            return DummyHttpResponse({"message": "No spool"}, 404)
-
-        rows = list(self.spools)
-        material = params.get("filament.material")
-        if material is not None:
-            # Case-insensitive, verified against a real Spoolman: PETG, petg and
-            # PeTg all return the same 13 rows.
-            rows = [s for s in rows
-                    if ((s.get("filament") or {}).get("material") or "").upper()
-                    == material.upper()]
-        filament_id = params.get("filament.id")
-        if filament_id is not None:
-            wanted = {x.strip() for x in str(filament_id).split(",")}
-            rows = [s for s in rows
-                    if str((s.get("filament") or {}).get("id")) in wanted]
-        if params.get("allow_archived", "false").lower() != "true":
-            rows = [s for s in rows if not s.get("archived")]
-        # Anything in IGNORED_FILTERS is deliberately not applied.
-        return DummyHttpResponse(self._page(rows, params))
-
-    # --- assertions ----------------------------------------------------------
-
-    def unfiltered_spool_requests(self):
-        """Requests that would pull the whole inventory in one response."""
-        out = []
-        for url in self.requested:
-            path, _, query = url.partition("?")
-            if not path.endswith("/v1/spool"):
-                continue
-            params = dict(urllib.parse.parse_qsl(query))
-            if not any(k in params for k in ("filament.material", "filament.id")):
-                out.append(url)
-        return out
-
-
-class DummySpoolman:
-    """Records which spool IDs reach Moonraker's spoolman component.
-
-    set_active_spool is synchronous at the pinned Moonraker commit; mmu_ace guards
-    with inspect.isawaitable, so tests cover both shapes. spoolman_url and
-    http_client mirror the real component, which is how spools are looked up.
-    """
-
-    def __init__(self, awaitable=False):
-        self.activated: list = []
-        self._awaitable = awaitable
-        self.spoolman_url = "http://spoolman.test/api"
-        self.http_client = DummyHttpClient()
-
-    def set_active_spool(self, spool_id):
-        self.activated.append(spool_id)
-        # As Moonraker's component: the active spool is what was last set.
-        self.spool_id = spool_id
-        return DummyFuture(None) if self._awaitable else None
-
-    def set_catalogue(self, *spools):
-        """spools: (id, material, color_hex, last_used[, article_number]) tuples.
-
-        The filament id defaults to the spool id, which is enough to tell
-        filaments apart; pass spools sharing one filament explicitly if needed.
-        """
-        payload = []
-        for entry in spools:
-            i, mat, col, lu = entry[:4]
-            article = entry[4] if len(entry) > 4 else None
-            payload.append({
-                "id": i, "last_used": lu,
-                "filament": {"id": i, "material": mat, "color_hex": col,
-                             "article_number": article, "name": f"spool {i}"},
-            })
-        self.http_client.set_spools(payload)
-
-    def set_details(self, spool_id, name=None, vendor=None, color_hex=None):
-        """Give one catalogue spool the descriptive fields Spoolman holds for it."""
-        for spool in self.http_client.spools:
-            if spool["id"] != spool_id:
-                continue
-            filament = spool["filament"]
-            filament["name"] = name
-            filament["vendor"] = {"id": 1, "name": vendor} if vendor else None
-            if color_hex is not None:
-                filament["color_hex"] = color_hex
-
-
-_MISSING = object()
-
-
-class DummyServer:
-    error = RuntimeError
-
-    def __init__(self):
-        self.events = []
-        self._eventloop = DummyEventLoop()
-        self.database = DummyDatabase()
-        self._components = {
-            "klippy_apis": DummyKlippyApis(),
-            "klippy_connection": DummyKlippyConnection(),
-            "database": self.database,
-        }
-
-    def get_event_loop(self):
-        return self._eventloop
-
-    def lookup_component(self, name, default=_MISSING):
-        """Matches Moonraker: raise when absent unless a default is supplied."""
-        if name in self._components:
-            return self._components[name]
-        if default is _MISSING:
-            raise KeyError(name)
-        return default
-
-    def add_spoolman(self, awaitable=False) -> "DummySpoolman":
-        spoolman = DummySpoolman(awaitable=awaitable)
-        self._components["spoolman"] = spoolman
-        return spoolman
-
-    def send_event(self, name, payload):
-        self.events.append((name, payload))
-
-
-def _ensure_package(name: str):
-    if name not in sys.modules:
-        package = types.ModuleType(name)
-        package.__path__ = []
-        sys.modules[name] = package
-    return sys.modules[name]
-
-
-def load_mmu_ace_module():
-    if MODULE_NAME in sys.modules:
-        return sys.modules[MODULE_NAME]
-
-    _ensure_package("testsupport")
-    _ensure_package("testsupport.moonraker")
-    _ensure_package("testsupport.moonraker.components")
-
-    common_module = types.ModuleType(COMMON_NAME)
-    common_module.WebRequest = type("WebRequest", (), {})
-    common_module.APITransport = type("APITransport", (), {})
-    common_module.RequestType = type("RequestType", (), {})
-    sys.modules[COMMON_NAME] = common_module
-
-    for sibling in SIBLING_MODULES:
-        name = f"testsupport.moonraker.components.{sibling}"
-        sib_spec = importlib.util.spec_from_file_location(
-            name, MODULE_PATH.parent / f"{sibling}.py")
-        sib_module = importlib.util.module_from_spec(sib_spec)
-        sys.modules[name] = sib_module
-        assert sib_spec.loader is not None
-        sib_spec.loader.exec_module(sib_module)
-
-    spec = importlib.util.spec_from_file_location(MODULE_NAME, MODULE_PATH)
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[MODULE_NAME] = module
-    assert spec.loader is not None
-    spec.loader.exec_module(module)
-    return module
 
 
 class MmuAceControllerSyncTests(unittest.TestCase):
@@ -1291,29 +956,6 @@ class MmuAceSpoolOverrideTests(ControllerTestBase):
         self.assertEqual(gates[1].spool_id, 0)
 
 
-_HUB_MIXED_SLOTS = [
-    {"index": 0, "status": "ready", "sku": "", "type": "PETG", "color": [255, 255, 255], "rfid": 1, "source": 2},
-    {"index": 1, "status": "ready", "sku": "AHPLBK-107", "type": "PLA", "color": [10, 10, 10], "rfid": 2, "source": 2},
-    {"index": 2, "status": "empty", "sku": "", "type": "", "color": [0, 0, 0], "rfid": 1, "source": 3},
-    {"index": 3, "status": "empty", "sku": "", "type": "", "color": [0, 0, 0], "rfid": 1, "source": 3},
-]
-
-
-def build_mixed_hub(current_filament=""):
-    """One untagged gate (0), one RFID-locked gate (1), two empty."""
-    return {
-        "current_filament": current_filament,
-        "filament_hubs": [
-            {
-                "id": 0,
-                "status": "ready",
-                "temp": 25,
-                "slots": [dict(slot) for slot in _HUB_MIXED_SLOTS],
-            }
-        ],
-    }
-
-
 class AsyncControllerTestBase(unittest.IsolatedAsyncioTestCase):
     """Async counterpart of ControllerTestBase."""
 
@@ -1412,35 +1054,6 @@ class MmuAceSetManualSpoolIdTests(AsyncControllerTestBase):
         self.assertEqual(self.controller._manual_spool_overrides, {})
 
 
-class PendingTask:
-    """Task stub that keeps its coroutine alive so a test can await it."""
-
-    def cancel(self):
-        return None
-
-    def done(self):
-        return False
-
-    def add_done_callback(self, cb):
-        self._cb = cb
-
-
-class CollectingEventLoop:
-    """Captures coroutines scheduled with create_task instead of discarding them,
-    so tests can drive the fire-and-forget activation path to completion."""
-
-    def __init__(self):
-        self.coros = []
-
-    def create_task(self, coro):
-        self.coros.append(coro)
-        return PendingTask()
-
-    async def drain(self):
-        while self.coros:
-            await self.coros.pop(0)
-
-
 class MmuAceSpoolActivationTests(AsyncControllerTestBase):
     """Moonraker's active spool must follow the gate the ACE reports as loaded, and
     must only ever be given IDs the user actually assigned."""
@@ -1513,6 +1126,43 @@ class MmuAceSpoolActivationTests(AsyncControllerTestBase):
         await self.controller._activate_spoolman_for_gate(1)
 
         self.assertEqual(spoolman.activated, [24])
+
+    async def test_feed_switch_clears_a_synchronous_component_at_once(self):
+        spoolman = self.server.add_spoolman()
+
+        self.controller._deactivate_spoolman()
+
+        self.assertEqual((spoolman.activated, self.loop.coros), ([None], []))
+
+    async def test_feed_switch_awaits_an_awaitable_component_in_the_background(self):
+        spoolman = self.server.add_spoolman(awaitable=True)
+        awaited: list = []
+
+        class Recorded:
+            def __await__(self):
+                awaited.append(True)
+                yield from ()
+
+        recorded_set = spoolman.set_active_spool
+
+        def set_active_spool(spool_id):
+            recorded_set(spool_id)
+            return Recorded()
+
+        spoolman.set_active_spool = set_active_spool
+
+        self.controller._deactivate_spoolman()
+        # Called at once; only the wait is left to the spawned task.
+        self.assertEqual((spoolman.activated, awaited), ([None], []))
+
+        await self.loop.drain()
+
+        self.assertEqual(awaited, [True])
+
+    def test_feed_switch_without_the_spoolman_component_does_nothing(self):
+        self.controller._deactivate_spoolman()
+
+        self.assertEqual(self.loop.coros, [])
 
     async def test_is_a_no_op_without_the_spoolman_component(self):
         self.controller._manual_spool_overrides[1] = 24
@@ -3023,7 +2673,7 @@ class MatcherTestBase(AsyncControllerTestBase):
 
     def _expire_catalogue(self):
         """What 60 seconds of wall clock would do to the cached query results."""
-        self.controller._matcher._cache.clear()
+        self.controller.spoolman.clear_cache()
 
 
 class MmuAceAutoMatchTests(MatcherTestBase):
@@ -3631,13 +3281,13 @@ class MmuAceSkuSpoolIdTests(MatcherTestBase):
         self.assertEqual(self._by_id_requests(), [])
 
     def test_an_unknown_format_falls_back_to_off(self):
-        matcher = self.module.MmuAceSpoolMatcher(self.server, "off", "bogus")
+        matcher = self.module.MmuAceSpoolMatcher(self.module.SpoolmanClient(self.server), "off", "bogus")
 
         self.assertEqual(matcher.sku_spool_id, frozenset())
         self.assertFalse(matcher.sku_spool_id_enabled)
 
     def test_the_setting_is_read_as_a_set_of_formats(self):
-        matcher = self.module.MmuAceSpoolMatcher(self.server, "off", "openspool, SpoolKid_AC")
+        matcher = self.module.MmuAceSpoolMatcher(self.module.SpoolmanClient(self.server), "off", "openspool, SpoolKid_AC")
 
         self.assertEqual(matcher.sku_spool_id, frozenset({"openspool", "spoolkid_ac"}))
         self.assertTrue(matcher.sku_spool_id_enabled)
@@ -3647,7 +3297,7 @@ class MmuAceSkuSpoolIdTests(MatcherTestBase):
         for raw, expected in (("latest", mode.LATEST), ("unique", mode.UNIQUE),
                               ("off", mode.OFF), ("bogus", mode.OFF)):
             with self.subTest(raw=raw):
-                matcher = self.module.MmuAceSpoolMatcher(self.server, raw)
+                matcher = self.module.MmuAceSpoolMatcher(self.module.SpoolmanClient(self.server), raw)
                 self.assertIs(matcher.mode, expected)
         self.assertEqual(self.module.MmuAceSpoolMatcher.MODES, tuple(mode))
 
@@ -3911,12 +3561,12 @@ class MmuAceSkuSpoolIdTests(MatcherTestBase):
         self.assertEqual(self.controller._parked, {})
 
     async def test_get_spool_raises_on_an_outage_and_returns_none_on_404(self):
-        matcher = self.controller._matcher
+        client = self.controller.spoolman
 
-        self.assertIsNone(await matcher.get_spool(999))
+        self.assertIsNone(await client.get_spool(999))
         self.spoolman.http_client.fail = True
         with self.assertRaises(self.module.SpoolmanUnavailable):
-            await matcher.get_spool(24)
+            await client.get_spool(24)
 
     # --- interaction with everything else --------------------------------------
 
@@ -4018,7 +3668,7 @@ class MmuAceSkuSpoolIdTests(MatcherTestBase):
         self.assertNotIn(0, self._overrides())
 
         self.spoolman.set_catalogue((24, "PETG", "FCF6F6", None), (25, "PETG", "FCF6F6", None))
-        self.controller._matcher._cache.clear()
+        self.controller.spoolman.clear_cache()
         self.controller._parked[0].until = 0
         await self._rebuild(self._hub(colour=(252, 246, 246)))
 
@@ -4612,32 +4262,47 @@ class MmuAcePackagingTests(unittest.TestCase):
     boot that never finishes, leaving .disable-rinkhals behind. Cheap to check.
     """
 
+    SCRIPTS = ("moonraker.sh", "app.sh")
+
+    @staticmethod
+    def _sibling_imports(text):
+        return re.findall(r"^from \.(\w+) import", text, re.MULTILINE)
+
     def test_every_sibling_import_is_copied_by_moonraker_sh(self):
         app_dir = MODULE_PATH.parent
         source = MODULE_PATH.read_text(encoding="utf-8-sig")
-        script = (app_dir / "moonraker.sh").read_text()
 
-        def sibling_imports(text):
-            return re.findall(r"^from \.(\w+) import", text, re.MULTILINE)
-
-        siblings = sibling_imports(source)
+        siblings = self._sibling_imports(source)
         self.assertTrue(siblings, "expected mmu_ace.py to import sibling modules")
         # Followed down: a sibling's own sibling imports must be copied too.
         for name in siblings:
             path = app_dir / f"{name}.py"
             if path.is_file():
-                siblings += [n for n in sibling_imports(path.read_text(encoding="utf-8-sig"))
+                siblings += [n for n in self._sibling_imports(path.read_text(encoding="utf-8-sig"))
                              if n not in siblings]
 
-        for name in siblings:
-            with self.subTest(module=name):
-                self.assertTrue(
-                    (app_dir / f"{name}.py").is_file(),
-                    f"{name}.py is imported but does not exist")
-                self.assertIn(
-                    f"components/{name}.py", script,
-                    f"{name}.py is imported (by mmu_ace.py or a sibling) but moonraker.sh "
-                    f"never copies it into Moonraker's components directory")
+        for script_name in self.SCRIPTS:
+            script = (app_dir / script_name).read_text()
+            for name in siblings:
+                with self.subTest(script=script_name, module=name):
+                    self.assertTrue(
+                        (app_dir / f"{name}.py").is_file(),
+                        f"{name}.py is imported but does not exist")
+                    self.assertIn(
+                        f"components/{name}.py", script,
+                        f"{name}.py is imported (by mmu_ace.py or a sibling) but {script_name} "
+                        f"never copies it into Moonraker's components directory")
+
+    def test_every_mmu_module_is_copied_by_both_scripts(self):
+        """Also catches a sibling that is only imported by another sibling."""
+        app_dir = MODULE_PATH.parent
+        modules = sorted(p.stem for p in app_dir.glob("mmu_*.py"))
+        self.assertIn("mmu_ace", modules)
+        for script_name in self.SCRIPTS:
+            script = (app_dir / script_name).read_text()
+            for name in modules:
+                with self.subTest(script=script_name, module=name):
+                    self.assertIn(f"components/{name}.py", script)
 
 
 class MmuAceSpoolmanQueryScalingTests(MatcherTestBase):
@@ -4802,7 +4467,7 @@ class MmuAceFilamentFirstLookupTests(MatcherTestBase):
         self.controller._manual_spool_overrides.clear()
         self.controller._auto_match_seen.clear()
         self.controller._spool_store.entries.clear()
-        self.controller._matcher._cache.clear()
+        self.controller.spoolman.clear_cache()
 
     async def test_a_partial_or_near_miss_hit_is_refused(self):
         for label, catalogue, gate in self.REFUSALS:
@@ -5051,12 +4716,10 @@ class MmuAceUnmappedToolTests(unittest.TestCase):
         ]
         patcher = m.MmuAcePatcher.__new__(m.MmuAcePatcher)
         patcher.server = DummyServer()
-        patcher.ace = types.SimpleNamespace(
+        patcher.ace = make_fake_ace(
+            m, gates,
+            ttg_map=ttg_map,
             enabled=True,
-            units=[types.SimpleNamespace(gates=gates)],
-            tools=[types.SimpleNamespace() for _ in loaded],
-            ttg_map=list(ttg_map),
-            endless_spool_groups=[0] * len(loaded),
             gate=m.TOOL_GATE_UNKNOWN,
             loaded_gate=0,  # something is loaded, so the auto-feed path is skipped
         )
@@ -5120,12 +4783,9 @@ class MmuAceAutoFeedSelectionTests(unittest.TestCase):
         ]
         patcher = m.MmuAcePatcher.__new__(m.MmuAcePatcher)
         patcher.server = DummyServer()
-        patcher.ace = types.SimpleNamespace(
+        patcher.ace = make_fake_ace(
+            m, gates,
             enabled=True,
-            units=[types.SimpleNamespace(gates=gates)],
-            tools=[types.SimpleNamespace() for _ in gates],
-            ttg_map=[0, 1, 2, 3],
-            endless_spool_groups=[0] * 4,
             gate=m.TOOL_GATE_UNKNOWN if color_match_gate is None else color_match_gate,
             loaded_gate=m.TOOL_GATE_UNKNOWN,  # nothing loaded going into the print
         )
@@ -5208,11 +4868,7 @@ class _TtgMapPatcherBase(unittest.IsolatedAsyncioTestCase):
     def _patcher(self, state="standby"):
         m = self.module
         patcher = m.MmuAcePatcher.__new__(m.MmuAcePatcher)
-        patcher._last_ttg_reset_time = 0.0
-        patcher.ace = types.SimpleNamespace(
-            units=[types.SimpleNamespace(gates=[object()] * 4)],
-            ttg_map=[0, 1, 2, 3],
-        )
+        patcher.ace = make_fake_ace(m, [object()] * 4)
         updates, responses = [], []
 
         async def query_objects(objects):
@@ -5240,7 +4896,7 @@ class MmuAceTtgMapCommandTests(_TtgMapPatcherBase):
     (issue #131)."""
 
     async def _ttg(self, patcher, args):
-        return await self.module.MmuAcePatcher._on_gcode_mmu_ttg_map(patcher, args, None)
+        return await patcher.tool_map_commands.on_gcode_mmu_ttg_map(args, None)
 
     async def test_a_partial_map_sets_the_first_tools_and_keeps_the_rest(self):
         # What the #131 reporter typed on a four-gate ACE.
@@ -5265,6 +4921,40 @@ class MmuAceTtgMapCommandTests(_TtgMapPatcherBase):
         await self._ttg(patcher, {"MAP": "0,2,2,3"})
         self.assertEqual(responses, [])
 
+    async def test_exact_responses(self):
+        """What the console shows, byte for byte: the tool map's checks are
+        moving out of this handler and must keep every word (plan A2)."""
+        cases = [
+            ({"MAP": "0,x"}, "MMU_TTG_MAP: MAP=0,x is not a list of gate numbers"),
+            ({"MAP": "0,7,9"},
+             "MMU_TTG_MAP: gate 7, 9 does not exist (gates are 0 to 3). The tool map was not changed."),
+            ({"MAP": "0,1,2,3,0"},
+             "MMU_TTG_MAP: MAP has 5 entries but there are only 4 tools. The tool map was not changed."),
+            ({}, "MMU_TTG_MAP: T0>G0, T1>G1, T2>G2, T3>G3"),
+        ]
+        for args, expected in cases:
+            with self.subTest(args):
+                patcher, updates, responses = self._patcher()
+                await self._ttg(patcher, args)
+                self.assertEqual((updates, responses), ([], [expected]))
+
+    async def test_an_unknown_map_is_shown_as_such(self):
+        patcher, _, responses = self._patcher()
+        patcher.ace.ttg_map = []
+        await self._ttg(patcher, {})
+        self.assertEqual(responses, ["MMU_TTG_MAP: tool map not known yet"])
+
+    async def test_an_unknown_map_takes_a_map_of_any_length(self):
+        patcher, updates, responses = self._patcher()
+        patcher.ace.ttg_map = []
+        await self._ttg(patcher, {"MAP": "1,0"})
+        self.assertEqual((updates, responses), ([[1, 0]], []))
+
+    async def test_a_map_right_after_a_reset_is_ignored(self):
+        patcher, updates, responses = self._patcher()
+        await self._ttg(patcher, {"RESET": "1"})
+        await self._ttg(patcher, {"MAP": "3,2,1,0"})
+        self.assertEqual((updates, responses), ([[0, 1, 2, 3]], []))
 
 class MmuAceRemapTtgCommandTests(_TtgMapPatcherBase):
     """MMU_REMAP_TTG is what Mainsail's Tool Mapping dialog sends when a gate
@@ -5272,7 +4962,7 @@ class MmuAceRemapTtgCommandTests(_TtgMapPatcherBase):
     forwarded to GoKlipper and lost."""
 
     async def _remap(self, patcher, args):
-        return await self.module.MmuAcePatcher._on_gcode_mmu_remap_ttg(patcher, args, None)
+        return await patcher.tool_map_commands.on_gcode_mmu_remap_ttg(args, None)
 
     async def test_picking_a_gate_maps_only_that_tool(self):
         # Exactly what Mainsail sends.
@@ -5303,7 +4993,7 @@ class MmuAceRemapTtgCommandTests(_TtgMapPatcherBase):
         # The reset cooldown is there for Fluidd re-sending its old MAP, not
         # for a gate the user just picked.
         patcher, updates, _ = self._patcher()
-        patcher._last_ttg_reset_time = time.time()
+        patcher.tool_map_commands.last_reset_time = time.time()
         await self._remap(patcher, {"TOOL": "0", "GATE": "2"})
         self.assertEqual(updates, [[2, 1, 2, 3]])
 
@@ -5334,9 +5024,33 @@ class MmuAceRemapTtgCommandTests(_TtgMapPatcherBase):
         await self._remap(patcher, {"RESET": "1"})
         self.assertEqual(updates, [[0, 1, 2, 3]])
 
-        patcher._last_ttg_reset_time = 0.0
+        patcher.tool_map_commands.last_reset_time = 0.0
         await self._remap(patcher, {"MAP": "1,0"})
         self.assertEqual(updates[-1], [1, 0, 2, 3])
+
+    async def test_exact_responses(self):
+        """Byte for byte, as for MMU_TTG_MAP (plan A2)."""
+        cases = [
+            ({"TOOL": "4", "GATE": "0"},
+             "MMU_REMAP_TTG: tool 4 does not exist (tools are 0 to 3). The tool map was not changed."),
+            ({"TOOL": "1", "GATE": "7"},
+             "MMU_REMAP_TTG: gate 7 does not exist (gates are 0 to 3). The tool map was not changed."),
+            ({"TOOL": "9", "GATE": "9"},
+             "MMU_REMAP_TTG: tool 9 does not exist (tools are 0 to 3). The tool map was not changed."),
+        ]
+        for args, expected in cases:
+            with self.subTest(args):
+                patcher, updates, responses = self._patcher()
+                await self._remap(patcher, args)
+                self.assertEqual((updates, responses), ([], [expected]))
+
+    async def test_exact_response_for_an_unknown_map(self):
+        patcher, _, responses = self._patcher()
+        patcher.ace.ttg_map = []
+        await self._remap(patcher, {"TOOL": "0", "GATE": "1"})
+        self.assertEqual(responses, [
+            "MMU_REMAP_TTG: the tool map is not known yet (waiting for the ACE). "
+            "The tool map was not changed."])
 
 
 class MmuSoftwareVarsNameTests(unittest.TestCase):
@@ -5368,9 +5082,10 @@ class MmuAceGcodeHandlerTableTests(unittest.TestCase):
         patcher = self.module.MmuAcePatcher.__new__(self.module.MmuAcePatcher)
         handlers = patcher._gcode_handlers()
 
-        self.assertEqual(handlers["MMU_REMAP_TTG"], patcher._on_gcode_mmu_remap_ttg)
-        self.assertEqual(handlers["MMU_TTG_MAP"], patcher._on_gcode_mmu_ttg_map)
-        self.assertEqual(handlers["MMU_ENDLESS_SPOOL"], patcher._on_gcode_mmu_endless_spool)
+        commands = patcher.tool_map_commands
+        self.assertEqual(handlers["MMU_REMAP_TTG"], commands.on_gcode_mmu_remap_ttg)
+        self.assertEqual(handlers["MMU_TTG_MAP"], commands.on_gcode_mmu_ttg_map)
+        self.assertEqual(handlers["MMU_ENDLESS_SPOOL"], commands.on_gcode_mmu_endless_spool)
         self.assertEqual(handlers["MMU_GATE_MAP"], patcher._on_gcode_mmu_gate_map)
 
 
@@ -5384,9 +5099,8 @@ class MmuAceEndlessSpoolCommandTests(unittest.IsolatedAsyncioTestCase):
 
     def _patcher(self, groups):
         patcher = self.module.MmuAcePatcher.__new__(self.module.MmuAcePatcher)
-        patcher.ace = types.SimpleNamespace(
-            units=[types.SimpleNamespace(gates=[object()] * 4)],
-            endless_spool_groups=list(groups),
+        patcher.ace = make_fake_ace(
+            self.module, [object()] * 4, endless_spool_groups=groups,
         )
         pushes, responses = [], []
         patcher.ace_controller = types.SimpleNamespace(
@@ -5400,7 +5114,7 @@ class MmuAceEndlessSpoolCommandTests(unittest.IsolatedAsyncioTestCase):
         return patcher, pushes, responses
 
     async def _endless(self, patcher, args):
-        return await self.module.MmuAcePatcher._on_gcode_mmu_endless_spool(patcher, args, None)
+        return await patcher.tool_map_commands.on_gcode_mmu_endless_spool(args, None)
 
     async def test_reset_puts_every_gate_back_in_one_group(self):
         patcher, pushes, _ = self._patcher([0, 1, 2, 3])
@@ -5432,6 +5146,29 @@ class MmuAceEndlessSpoolCommandTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(patcher.ace.endless_spool_groups, [0, 1, 0, 1])
         self.assertTrue(any("GROUPS" in r for r in responses))
 
+    async def test_exact_responses(self):
+        """Byte for byte, as for MMU_TTG_MAP (plan A2)."""
+        cases = [
+            ({}, 'MMU_ENDLESS_SPOOL: give GROUPS="g0,g1,..." (one group per gate) or RESET=1.'),
+            ({"GROUPS": "a,0,0,0"},
+             "MMU_ENDLESS_SPOOL: GROUPS=a,0,0,0 is not a list of group numbers. "
+             "The groups were not changed."),
+            ({"GROUPS": "1,1"},
+             "MMU_ENDLESS_SPOOL: GROUPS needs 4 entries, one per gate, got 2. "
+             "The groups were not changed."),
+        ]
+        for args, expected in cases:
+            with self.subTest(args):
+                patcher, pushes, responses = self._patcher([0, 1, 0, 1])
+                await self._endless(patcher, args)
+                self.assertEqual(
+                    (patcher.ace.endless_spool_groups, pushes, responses),
+                    ([0, 1, 0, 1], [], [expected]))
+
+    async def test_blank_entries_are_group_zero(self):
+        patcher, _, _ = self._patcher([1, 1, 1, 1])
+        await self._endless(patcher, {"GROUPS": ",,2,"})
+        self.assertEqual(patcher.ace.endless_spool_groups, [0, 0, 2, 0])
 
 class MmuAceChangeToolTests(unittest.IsolatedAsyncioTestCase):
     """Fluidd 1.38's gate menu sends MMU_CHANGE_TOOL GATE=n ("Change tool").
@@ -6342,3 +6079,71 @@ class MmuAceActiveSpoolIdTests(unittest.IsolatedAsyncioTestCase):
         patcher.ace.units[1].gates[2].spool_id = 42
 
         self.assertEqual(await patcher._handle_get_spool_id(), {"spool_id": 42})
+
+
+class MmuAceTtgMapStatusRebuildTests(unittest.TestCase):
+    """_set_ace_status() rebuilds the tool map on every hub poll. A custom map
+    must survive it while the gates still fit, and fall back to 1:1 when the
+    gate count changes (issue #49)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.module = load_mmu_ace_module()
+
+    def setUp(self):
+        patcher = mock.patch.object(self.module.asyncio, "create_task", lambda coro: DummyTask(coro))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.controller = self.module.MmuAceController(DummyServer(), host=None)
+        self.controller.ace = self.module.MmuAce()
+        self.controller._handle_status_update = lambda *args, **kwargs: None
+        self.controller._set_ace_status(build_mixed_hub())
+
+    def _two_unit_hub(self):
+        hub = build_mixed_hub()
+        second = copy.deepcopy(hub["filament_hubs"][0])
+        second["id"] = 1
+        hub["filament_hubs"].append(second)
+        return hub
+
+    def test_the_default_map_is_one_to_one(self):
+        self.assertEqual(self.controller.ace.ttg_map, [0, 1, 2, 3])
+
+    def test_a_custom_map_survives_the_next_rebuild(self):
+        self.controller.update_ttg_map([3, 2, 1, 0])
+
+        self.controller._set_ace_status(build_mixed_hub())
+
+        self.assertEqual(self.controller.ace.ttg_map, [3, 2, 1, 0])
+
+    def test_a_custom_map_falls_back_to_one_to_one_when_a_unit_is_added(self):
+        self.controller.update_ttg_map([3, 2, 1, 0])
+
+        self.controller._set_ace_status(self._two_unit_hub())
+
+        self.assertEqual(self.controller.ace.ttg_map, list(range(8)))
+
+    def test_a_map_pointing_at_a_missing_gate_falls_back_to_one_to_one(self):
+        self.controller.update_ttg_map([0, 1, 2, 7])
+
+        self.controller._set_ace_status(build_mixed_hub())
+
+        self.assertEqual(self.controller.ace.ttg_map, [0, 1, 2, 3])
+
+
+class MmuAceInstanceStateTests(unittest.TestCase):
+    """Each MmuAce must own its lists: ttg_map and endless_spool_groups used to
+    be class-level lists that two instances shared until something assigned a
+    new list."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.module = load_mmu_ace_module()
+
+    def test_instances_do_not_share_the_tool_map(self):
+        first, second = self.module.MmuAce(), self.module.MmuAce()
+        self.assertIsNot(first.ttg_map, second.ttg_map)
+
+    def test_instances_do_not_share_the_endless_spool_groups(self):
+        first, second = self.module.MmuAce(), self.module.MmuAce()
+        self.assertIsNot(first.endless_spool_groups, second.endless_spool_groups)
