@@ -20,7 +20,7 @@ import functools
 
 from collections import OrderedDict
 from dataclasses import dataclass, asdict
-from enum import Enum
+from enum import Enum, StrEnum
 from types import NoneType
 
 from typing import (
@@ -610,19 +610,25 @@ def get_material_temperature(material: str) -> int:
     }
     return temps.get(material.upper(), 210)
 
+class ParkReason(StrEnum):
+    """Why auto-match is leaving a gate alone; see _ParkedGate."""
+    REFUSED = "refused"
+    UNREACHABLE = "unreachable"
+
+
 @dataclass
 class _ParkedGate:
     """A gate auto-match is leaving alone for now, and why.
 
-    reason is "refused" (Spoolman answered no: missing, archived, wrong
-    material, or another gate holds the spool) or "unreachable" (no answer;
+    reason is REFUSED (Spoolman answered no: missing, archived, wrong
+    material, or another gate holds the spool) or UNREACHABLE (no answer;
     until is math.inf, and the gate waits for Spoolman to be back).
     When another gate holding the spool is the reason, blocker and spool_id
     name it, so the gate is let go as soon as that claim ends rather than when
     the timer runs out - see _release_unblocked_gates.
     """
     until: float
-    reason: str
+    reason: ParkReason
     blocker: Optional[int] = None
     spool_id: Optional[int] = None
 
@@ -2093,7 +2099,7 @@ class MmuAceController:
     # TAG_RECHECK_S: an outage at boot usually ends in seconds.
     SPOOLMAN_RETRY_S = 60.0
 
-    def _park(self, gate_index: int, reason: str, wait_s: float,
+    def _park(self, gate_index: int, reason: ParkReason, wait_s: float,
               blocker: Optional[int] = None, spool_id: Optional[int] = None):
         self._parked[gate_index] = _ParkedGate(time.monotonic() + wait_s, reason,
                                                blocker, spool_id)
@@ -2152,7 +2158,7 @@ class MmuAceController:
         if self._closed:
             return
         for gate_index, parked in list(self._parked.items()):
-            if parked.reason != "unreachable":
+            if parked.reason != ParkReason.UNREACHABLE:
                 continue
             del self._parked[gate_index]
             self._auto_match_seen.pop(gate_index, None)
@@ -2176,7 +2182,7 @@ class MmuAceController:
     def _note_spoolman_unavailable(self, gate_index: int, error: Exception):
         """Park a gate whose lookup got no answer until the client sees Spoolman
         back, logging the outage once."""
-        self._park(gate_index, "unreachable", math.inf)
+        self._park(gate_index, ParkReason.UNREACHABLE, math.inf)
         self.spoolman.when_back(SpoolmanWaiter.AUTO_MATCH, self._recheck_unreachable)
         if self._spoolman_reachable:
             self._spoolman_reachable = False
@@ -2266,7 +2272,7 @@ class MmuAceController:
                     stale = True
                     return
                 if not spool_id:
-                    self._park(gate_index, "refused", self.TAG_RECHECK_S)
+                    self._park(gate_index, ParkReason.REFUSED, self.TAG_RECHECK_S)
                     return
                 holder = next((g for g, s in self._manual_spool_overrides.items()
                                if s == spool_id and g != gate_index
@@ -2274,7 +2280,7 @@ class MmuAceController:
                 if holder is not None:
                     logging.warning(f"Gate {gate_index}: tag names spool {spool_id}, "
                                     f"but gate {holder} still holds it - leaving unassigned")
-                    self._park(gate_index, "refused", self.TAG_RECHECK_S,
+                    self._park(gate_index, ParkReason.REFUSED, self.TAG_RECHECK_S,
                                blocker=holder, spool_id=spool_id)
                     return
                 # Otherwise the roll was moved here, and set_manual_spool_id moves
