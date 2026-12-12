@@ -247,12 +247,13 @@ class SpoolmanClient:
             body = response.json()
             if not isinstance(body, dict):
                 raise SpoolmanUnavailable(f"{path} did not return a spool")
-        except SpoolmanUnavailable:
-            self.reachable = False
+        except SpoolmanUnavailable as e:
+            self._unreachable(e)
             raise
         except Exception as e:
-            self.reachable = False
-            raise SpoolmanUnavailable(f"{path}: {e}") from e
+            unavailable = SpoolmanUnavailable(f"{path}: {e}")
+            self._unreachable(unavailable)
+            raise unavailable from e
         self._answered()
         spool_id = body.get("id")
         if isinstance(spool_id, int) and spool_id > 0:
@@ -348,11 +349,25 @@ class SpoolmanClient:
         if connected:
             self._answered()
 
+    def _unreachable(self, error: Exception) -> None:
+        """A request got no answer. The outage is logged when it starts, by
+        whichever caller hits it first; not again until it has ended."""
+        if self.reachable:
+            retry = (f"retrying every {self.retry_s:.0f}s" if self.retry_s is not None
+                     else "retrying when it reconnects")
+            logging.info(f"[mmu_ace] could not reach Spoolman ({error}); {retry}")
+        self.reachable = False
+
+    def _reachable_again(self) -> None:
+        if not self.reachable:
+            logging.info("[mmu_ace] Spoolman is reachable again")
+        self.reachable = True
+
     def _answered(self) -> None:
         """Spoolman answered: it is reachable, and whoever waited is told.
         Told from a task of its own when spawn is given, not from inside the
         request that answered, which may belong to one of the waiters."""
-        self.reachable = True
+        self._reachable_again()
         if not self._waiting:
             return
         if self._spawn is not None:
@@ -399,10 +414,10 @@ class SpoolmanClient:
         except Exception:
             answered = False
         if answered:
-            self.reachable = True
+            self._reachable_again()
             self._tell_waiters()
             return
-        self.reachable = False
+        self._unreachable(SpoolmanUnavailable(f"no answer to {self.PROBE_PATH}"))
         if self._waiting:
             self._arm_probe()
 
@@ -438,12 +453,13 @@ class SpoolmanClient:
             rows = response.json()
             if not isinstance(rows, list):
                 raise SpoolmanUnavailable(f"{path} did not return a list")
-        except SpoolmanUnavailable:
-            self.reachable = False
+        except SpoolmanUnavailable as e:
+            self._unreachable(e)
             raise
         except Exception as e:
-            self.reachable = False
-            raise SpoolmanUnavailable(f"{path}: {e}") from e
+            unavailable = SpoolmanUnavailable(f"{path}: {e}")
+            self._unreachable(unavailable)
+            raise unavailable from e
         self._answered()
         self._cache[key] = (now, rows)
         while len(self._cache) > self.CACHE_ENTRIES:
