@@ -750,6 +750,7 @@ class MmuAceController:
                 fetch=lambda spool_id: self._fetch_filament(spool_id),
                 when_back=lambda callback: self.spoolman.when_back(SpoolmanWaiter.BYPASS,
                                                                    callback),
+                reachable=lambda: self.spoolman.reachable,
             ),
             spawn=lambda coro: self._spawn(coro),
             push_status=lambda: self._handle_status_update(force=True),
