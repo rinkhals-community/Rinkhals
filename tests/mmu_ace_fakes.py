@@ -1,5 +1,6 @@
 """Shared fakes and the module loader for the mmu_ace test files."""
 
+import functools
 import importlib.util
 import re
 import sys
@@ -37,8 +38,15 @@ class DummyTask:
 
 
 class DummyEventLoop:
+    def __init__(self):
+        # delay_callback timers as (delay, callback); recorded, never fired.
+        self.timers = []
+
     def create_task(self, coro):
         return DummyTask(coro)
+
+    def delay_callback(self, delay, callback, *args):
+        self.timers.append((delay, functools.partial(callback, *args)))
 
 
 class DummyKlippyApis:
@@ -410,10 +418,15 @@ class CollectingEventLoop:
 
     def __init__(self):
         self.coros = []
+        # delay_callback timers as (delay, callback); recorded, never fired.
+        self.timers = []
 
     def create_task(self, coro):
         self.coros.append(coro)
         return PendingTask()
+
+    def delay_callback(self, delay, callback, *args):
+        self.timers.append((delay, functools.partial(callback, *args)))
 
     async def drain(self):
         while self.coros:

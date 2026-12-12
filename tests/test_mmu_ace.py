@@ -3041,20 +3041,20 @@ class MmuAceSpoolmanFillsWhatTheParseMissesTests(MatcherTestBase):
     async def test_no_spoolman_component_means_no_lookup_and_no_retry_state(self):
         await self._bind()
         self.server._components.pop("spoolman")
-        self.controller._spool_info.clear()
+        self.controller.spoolman.spool_info.clear()
 
         await self._rebuild()
 
-        self.assertEqual(self.controller._spool_info_failed_at, {})
-        self.assertEqual(self.controller._spool_info_inflight, set())
+        self.assertEqual(self.controller.spoolman._spool_info_failed_at, {})
+        self.assertEqual(self.controller.spoolman._spool_info_inflight, set())
         self.assertEqual(self._gate0().vendor, "")
 
     async def test_a_failed_lookup_is_retried_after_a_while(self):
         self.spoolman.http_client.fail = True
         await self._bind()
         self.spoolman.http_client.fail = False
-        for spool_id in self.controller._spool_info_failed_at:
-            self.controller._spool_info_failed_at[spool_id] -= self.controller.SPOOL_INFO_RETRY_S
+        for spool_id in self.controller.spoolman._spool_info_failed_at:
+            self.controller.spoolman._spool_info_failed_at[spool_id] -= self.controller.SPOOL_INFO_RETRY_S
 
         await self._rebuild()
 
@@ -3063,8 +3063,8 @@ class MmuAceSpoolmanFillsWhatTheParseMissesTests(MatcherTestBase):
     async def test_the_details_are_refreshed_after_a_while(self):
         await self._bind()
         self.spoolman.set_details(7, name="PLA Galaxy Black", vendor="Renamed Co")
-        for info in self.controller._spool_info.values():
-            info["fetched"] -= self.controller.SPOOL_INFO_TTL_S
+        for info in self.controller.spoolman.spool_info.values():
+            info.fetched -= self.controller.SPOOL_INFO_TTL_S
 
         # The first rebuild asks again, the next one shows the answer.
         await self._rebuild()
@@ -4938,6 +4938,14 @@ class MmuAceTtgMapCommandTests(_TtgMapPatcherBase):
                 await self._ttg(patcher, args)
                 self.assertEqual((updates, responses), ([], [expected]))
 
+    async def test_map_with_no_value_keeps_the_map_instead_of_throwing(self):
+        # MAP= with nothing after it reaches the handler as None.
+        for value in ("", None):
+            with self.subTest(value):
+                patcher, updates, responses = self._patcher()
+                await self._ttg(patcher, {"MAP": value})
+                self.assertEqual((updates, responses), ([[0, 1, 2, 3]], []))
+
     async def test_an_unknown_map_is_shown_as_such(self):
         patcher, _, responses = self._patcher()
         patcher.ace.ttg_map = []
@@ -6132,9 +6140,9 @@ class MmuAceTtgMapStatusRebuildTests(unittest.TestCase):
 
 
 class MmuAceInstanceStateTests(unittest.TestCase):
-    """Each MmuAce must own its lists: ttg_map and endless_spool_groups used to
-    be class-level lists that two instances shared until something assigned a
-    new list."""
+    """Each MmuAce must own its mutable state: ttg_map, endless_spool_groups and
+    filament used to be class-level objects that two instances shared until
+    something assigned a new one."""
 
     @classmethod
     def setUpClass(cls):
@@ -6147,3 +6155,7 @@ class MmuAceInstanceStateTests(unittest.TestCase):
     def test_instances_do_not_share_the_endless_spool_groups(self):
         first, second = self.module.MmuAce(), self.module.MmuAce()
         self.assertIsNot(first.endless_spool_groups, second.endless_spool_groups)
+
+    def test_instances_do_not_share_the_filament(self):
+        first, second = self.module.MmuAce(), self.module.MmuAce()
+        self.assertIsNot(first.filament, second.filament)

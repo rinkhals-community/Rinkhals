@@ -93,7 +93,7 @@ class MmuAceToolMap:
         """The map as an MMU_TTG_MAP MAP= value: "0,3,2,1"."""
         return ",".join(str(gate) for gate in self.ttg_map)
 
-    def apply_map(self, map_str: str, num_gates: int) -> List[int]:
+    def apply_map(self, map_str: Optional[str], num_gates: int) -> List[int]:
         """The map MMU_TTG_MAP MAP=map_str asks for; the current one is untouched.
 
         A partial MAP sets the first tools and keeps the rest. Storing it as-is
@@ -101,8 +101,11 @@ class MmuAceToolMap:
         next ACE poll failed indexing it, and the poll itself then threw the map
         away because its length no longer matched (#131, where MAP=0,2 was used
         on a four-gate ACE).
+
+        A MAP with no value (None, or "") sets nothing and keeps the map.
         """
         current_map = list(self.ttg_map)
+        map_str = map_str or ""
         try:
             values = [int(value) for value in map_str.split(",") if value.strip() != ""]
         except ValueError:

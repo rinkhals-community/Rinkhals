@@ -19,7 +19,10 @@ import os
 import string
 import time
 from dataclasses import dataclass
-from typing import Any, Awaitable, Callable, Coroutine, Optional
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, Coroutine, Optional
+
+if TYPE_CHECKING:
+    from .mmu_ace_spoolman_client import SpoolInfo
 
 
 # Settings and answers
@@ -76,7 +79,7 @@ class FilamentInfo:
 
     @classmethod
     def from_spool(cls, spool: dict[str, Any],
-                   read_spoolman_info: Callable[[dict[str, Any]], dict[str, Any]],
+                   read_spoolman_info: Callable[[dict[str, Any]], "SpoolInfo"],
                    filament_name: Callable[[str, str], str]) -> "FilamentInfo":
         """A Spoolman spool (its raw JSON) as the bypass filament.
 
@@ -85,8 +88,8 @@ class FilamentInfo:
         """
         filament = spool.get("filament") or {}
         naming = read_spoolman_info(spool)
-        vendor: str = naming["vendor"] or ""
-        name: str = naming["name"] or ""
+        vendor: str = naming.vendor or ""
+        name: str = naming.name or ""
         material = str(filament.get("material") or "").strip()
         hexes = str(filament.get("color_hex") or filament.get("multi_color_hexes") or "")
         hex6 = hexes.split(",")[0].strip().lstrip("#").upper()[:6]
