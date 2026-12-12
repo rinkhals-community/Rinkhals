@@ -13,7 +13,9 @@ probe) is handed to the caller's spawn.
 It also owns the one retry for outages. A caller whose request got no answer
 waits on when_back; while anyone waits, the client asks Spoolman once per
 retry_s, and tells every waiter once Spoolman is back. So an outage costs one
-request per retry_s, whatever the number of gates or features waiting.
+request per retry_s, whatever the number of gates or features waiting. (A
+Spoolman that answers but errors on spools is "back" at each probe, and each
+waiter asks again: one request per waiter per retry_s.)
 """
 
 import inspect
@@ -354,20 +356,21 @@ class SpoolmanClient:
         if not self._waiting:
             return
         if self._spawn is not None:
-            self._spawn(self._tell_waiters())
+            self._spawn(self._tell_waiters_later())
         else:
-            self._tell_waiting()
+            self._tell_waiters()
 
-    async def _tell_waiters(self) -> None:
-        self._tell_waiting()
+    async def _tell_waiters_later(self) -> None:
+        self._tell_waiters()
 
-    def _tell_waiting(self) -> None:
+    def _tell_waiters(self) -> None:
         waiting, self._waiting = self._waiting, {}
         for key, callback in waiting.items():
             try:
                 callback()
             except Exception as e:
-                logging.warning(f"[mmu_ace] Spoolman back: {key} failed: {e}")
+                name = " ".join(map(str, key)) if isinstance(key, tuple) else str(key)
+                logging.warning(f"[mmu_ace] Spoolman back: {name} failed: {e}")
 
     def _arm_probe(self) -> None:
         """Have one timer ask Spoolman again after retry_s. A timer, not a
@@ -390,12 +393,14 @@ class SpoolmanClient:
             response = await spoolman.http_client.get(
                 f"{spoolman.spoolman_url}{self.PROBE_PATH}",
                 connect_timeout=2., request_timeout=4.)
-            answered = not response.has_error()
+            # Any answer short of a server error: the question is only whether
+            # Spoolman is there, and an old one may not know /v1/health.
+            answered = response.status_code < 500
         except Exception:
             answered = False
         if answered:
             self.reachable = True
-            self._tell_waiting()
+            self._tell_waiters()
             return
         self.reachable = False
         if self._waiting:

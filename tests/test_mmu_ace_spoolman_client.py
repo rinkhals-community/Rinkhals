@@ -434,6 +434,29 @@ class SpoolmanClientSpoolInfoTests(_ClientTestBase):
         self.assertEqual(self._timers, [], "nobody is waiting, so no probe")
 
     @skip_without_when_back
+    async def test_a_probe_answered_with_a_client_error_counts_as_back(self):
+        # An old Spoolman without /v1/health answers 404: still there.
+        told = []
+        self.client.when_back("x", lambda: told.append("x"))
+        self._serve(self.spoolman, DummyHttpResponse({}, 404))
+
+        self._fire_timers()
+        await self._run_spawned()
+
+        self.assertEqual(told, ["x"])
+
+    @skip_without_when_back
+    async def test_a_probe_answered_with_a_server_error_is_still_down(self):
+        self.client.when_back("x", lambda: None)
+        self._serve(self.spoolman, DummyHttpResponse({}, 503))
+
+        self._fire_timers()
+        await self._run_spawned()
+
+        self.assertFalse(self.client.reachable)
+        self.assertEqual(len(self._timers), 1)
+
+    @skip_without_when_back
     async def test_the_probe_keeps_going_while_spoolman_is_down(self):
         self.http.fail = True
         self.client.ensure_spool_info(7)
