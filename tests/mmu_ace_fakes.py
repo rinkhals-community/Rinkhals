@@ -206,6 +206,9 @@ class DummyHttpClient:
                         if self._colour_close((f.get("color_hex") or ""), colour, threshold)]
             return DummyHttpResponse(self._page(rows, params))
 
+        if path.endswith("/v1/health"):
+            return DummyHttpResponse({"status": "healthy"})
+
         by_id = re.search(r"/v1/spool/(\d+)$", path)
         if by_id is not None:
             # The by-ID route answers a dict, and 404 for a spool that is not there

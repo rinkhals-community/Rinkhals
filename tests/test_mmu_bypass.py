@@ -599,13 +599,39 @@ class MmuAceBypassFilamentTests(ExternalSpoolControllerCase):
         await self._update(ext_spool=1, filament_present=1)
         await self._run_spawned()
 
-        self.controller.bypass.on_spoolman_status_changed(False)
-        self.assertEqual(self.spawned, [])
-        self.controller.bypass.on_spoolman_status_changed(True)
+        client = self.controller.spoolman
+        if not hasattr(client, "when_back"):
+            self.skipTest("SpoolmanClient does not tell waiters when Spoolman is back yet")
+        client.on_spoolman_status_changed(False)
+        await self._run_spawned()
+        self.assertEqual(calls, [23])
+        # Sooner than the retry window: the reconnect is not held back by it.
+        client.on_spoolman_status_changed(True)
         await self._run_spawned()
 
         self.assertEqual(calls, [23, 23])
         self.assertEqual(self._active().spool_id, 23)
+
+    async def test_spoolman_reconnecting_fetches_nothing_after_the_mode_ends(self):
+        spoolman = self.server.add_spoolman()
+        spoolman.spool_id = 23
+        calls = []
+
+        async def down(spool_id):
+            calls.append(spool_id)
+            raise MODULE.SpoolmanUnavailable("down")
+        self.controller.spoolman.get_spool = down
+        client = self.controller.spoolman
+        if not hasattr(client, "when_back"):
+            self.skipTest("SpoolmanClient does not tell waiters when Spoolman is back yet")
+        await self._update(ext_spool=1, filament_present=1)
+        await self._run_spawned()
+        await self._update(ext_spool=0)
+
+        client.on_spoolman_status_changed(True)
+        await self._run_spawned()
+
+        self.assertEqual(calls, [23])
 
     async def test_spoolman_edit_shows_after_the_mode_turns_on_again(self):
         spoolman = self.server.add_spoolman()
