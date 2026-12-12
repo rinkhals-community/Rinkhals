@@ -124,6 +124,7 @@ class SpoolSource:
     gate; None when Spoolman has no such spool; raises when it cannot answer.
     when_back(callback) calls callback once Spoolman is back after an outage
     (SpoolmanClient.when_back).
+    reachable() says whether Spoolman answered the last request that reached it.
     """
     active_spool_id: Callable[[], Optional[int]]
     in_ace: Callable[[int], bool]
@@ -131,6 +132,7 @@ class SpoolSource:
     clear_active: Callable[[], None]
     fetch: Callable[[int], Awaitable[Optional[FilamentInfo]]]
     when_back: Callable[[Callable[[], None]], None]
+    reachable: Callable[[], bool]
 
 
 # External spool state, owned by MmuAceController
@@ -318,6 +320,11 @@ class MmuBypass:
                 return
             failed_at = self._spool_failed_at
             if failed_at is not None and time.monotonic() - failed_at < self._retry_s:
+                return
+            if failed_at is not None and not self._spools.reachable():
+                # Spoolman is still down: the client's probe asks for everyone,
+                # and _spoolman_back fetches once it answers.
+                self._spools.when_back(self._spoolman_back)
                 return
         self._spool_fetching = spool_id
         self._spawn(self._fetch_spool(spool_id))
