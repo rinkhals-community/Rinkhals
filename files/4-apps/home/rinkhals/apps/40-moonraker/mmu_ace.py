@@ -700,6 +700,9 @@ class MmuAceController:
         self._recheck_task = None
         self._recheck_at: Optional[float] = None
         self._sleep = asyncio.sleep
+        # Per gate, the timer that re-checks a lost RFID tag once the store's
+        # grace is over; see _recheck_lost_sku.
+        self._sku_lost_tasks: dict[int, asyncio.Task] = {}
         # Set by close() at Moonraker shutdown: nothing new is started after it.
         self._closed = False
 
@@ -1942,6 +1945,7 @@ class MmuAceController:
                         # gone but not for long enough to trust. A tag that fails
                         # to read looks exactly like this, so wait rather than hand
                         # the gate to the matcher, which could bind another spool.
+                        self._arm_sku_lost_recheck(gate_index)
                         return
                     self._maybe_auto_match(gate_index, gate, sku)
                 if spool_id and spool_id in self._manual_spool_overrides.values():
@@ -1967,6 +1971,8 @@ class MmuAceController:
                 # Offer the new roll now. Waiting for the next rebuild can mean
                 # waiting indefinitely: an idle printer sends no hub updates.
                 self._maybe_auto_match(gate_index, gate, sku)
+            else:
+                self._arm_sku_lost_recheck(gate_index)
         except Exception as e:
             logging.warning(f"[mmu_ace] Spoolman assignment sync failed on gate {gate_index}: {e}")
 
@@ -2032,6 +2038,7 @@ class MmuAceController:
         self._parked.clear()
         self._recheck_task = None
         self._recheck_at = None
+        self._sku_lost_tasks.clear()
         # Every task but the cache cleanup is started through _spawn, so is in
         # _background_tasks; the cleanup loop uses asyncio.create_task.
         for task in list(self._background_tasks) + [self._cache_cleanup_task]:
@@ -2138,6 +2145,61 @@ class MmuAceController:
     def _recheck_due(self, gate_index: int) -> bool:
         parked = self._parked.get(gate_index)
         return parked is not None and time.monotonic() >= parked.until
+
+    def _arm_sku_lost_recheck(self, gate_index: int) -> None:
+        """Have a timer re-check a gate whose RFID tag stopped reading.
+
+        The store waits SKU_LOST_GRACE_S before believing a lost tag, but it is
+        only asked from a rebuild, and an idle printer sends no hub updates: a
+        tagged roll swapped for an untagged one kept its old assignment until
+        something unrelated changed on the hub. One timer per gate. A tag read
+        again or a gate forgotten ends the grace, and the wake finds nothing to do.
+        """
+        deadline = self._spool_store.sku_lost_deadline(gate_index)
+        if deadline is None:
+            return
+        task = self._sku_lost_tasks.get(gate_index)
+        if task is not None and not task.done():
+            return
+        task = self._spawn(self._recheck_lost_sku(gate_index, deadline))
+        if task is not None:
+            self._sku_lost_tasks[gate_index] = task
+
+    async def _recheck_lost_sku(self, gate_index: int, deadline: float) -> None:
+        """Wait out the grace, then run the gate's sync on its last reported state.
+
+        A wake before the grace is over (the tag lost again since, or the loop
+        waking early) finds the gate still waiting, and the sync arms a new timer
+        for the deadline that is left.
+        """
+        store = self._spool_store
+        try:
+            await self._sleep(max(0.0, deadline - store.time_fn()))
+        except asyncio.CancelledError:
+            return
+        self._sku_lost_tasks.pop(gate_index, None)
+        if not self.ace.enabled:
+            # Disconnected meanwhile: the gates are what it last reported, and
+            # the rebuild on reconnect looks at this one again.
+            return
+        gate_lookup = self._get_gate_by_index(gate_index)
+        if not gate_lookup:
+            return
+        gate = gate_lookup[1]
+        assigned = gate_index in self._manual_spool_overrides
+        self._sync_spool_store(gate_index, gate, gate.sku)
+        if not assigned or gate_index in self._manual_spool_overrides:
+            return
+        # Dropped. Nothing rebuilds the gate on an idle printer, so show it the
+        # way the rebuild shows an untagged slot with no spool: the Spoolman
+        # name and vendor _apply_spoolman_info filled in were the old spool's.
+        gate.spool_id = 0
+        gate.vendor = ""
+        gate.filament_name = gate.material
+        # A gate refused because this one held its spool need not wait for its
+        # own timer.
+        self._release_unblocked_gates()
+        self._handle_status_update(force=True)
 
     def _note_spoolman_answered(self):
         # Only what a request showed: a lookup can return without asking anything
