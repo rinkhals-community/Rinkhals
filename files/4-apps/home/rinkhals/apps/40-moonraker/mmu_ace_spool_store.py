@@ -217,6 +217,14 @@ class MmuAceSpoolStore:
         now = self.time_fn()
         return now - self._sku_lost_since.setdefault(gate_index, now) >= self.SKU_LOST_GRACE_S
 
+    def sku_lost_deadline(self, gate_index: int) -> Optional[float]:
+        """When spool_swapped will believe this gate's lost SKU, on time_fn's clock.
+
+        None while no SKU is missing: never lost, read again, or forgotten.
+        """
+        since = self._sku_lost_since.get(gate_index)
+        return None if since is None else since + self.SKU_LOST_GRACE_S
+
     def empty_too_long(self, gate_index: int, present: bool) -> bool:
         """True once a gate has read empty for forget_after seconds straight."""
         if present:
