@@ -2353,8 +2353,13 @@ class MmuAceSkuChangeTests(AsyncControllerTestBase):
         self.controller.set_manual_spool_id(1, 24)
         await self.loop.drain()
 
+        waits = []
+
         async def grace_passes(seconds):
-            self.clock += seconds
+            # The timer measures on time.monotonic, which moves on while the
+            # test runs; the store's clock is this fake one. Land past the grace.
+            waits.append(seconds)
+            self.clock += seconds + 1
 
         self.controller._sleep = grace_passes
         self.controller._set_ace_status(self._hub_with_sku(1, ""))   # the only hub update
@@ -2367,6 +2372,7 @@ class MmuAceSkuChangeTests(AsyncControllerTestBase):
         self.assertNotIn(1, self.controller._spool_store.entries)
         self.assertEqual((gate.spool_id, gate.vendor, gate.filament_name), (0, "", "PLA"))
         self.assertTrue(self.status_updates, "the dropped assignment was never published")
+        self.assertEqual(len(waits), 1, "the shared recheck timer should wake once")
 
     async def test_a_tag_read_again_within_the_grace_keeps_the_assignment(self):
         self.controller.set_manual_spool_id(1, 24)
