@@ -6,7 +6,7 @@ import tempfile
 import types
 import unittest
 
-from tests.test_kobra import (
+from test_kobra import (
     DummyWebRequest,
     KLIPPY_CONNECTION_NAME,
     load_kobra_module,
