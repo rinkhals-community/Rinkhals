@@ -1494,6 +1494,28 @@ class MmuSetSpoolCommandTests(AsyncControllerTestBase):
 
         self.assertTrue(any("24" in r for r in self.responses))
 
+    async def test_sets_an_untagged_slot_from_the_spool(self):
+        # As a Fluidd/Mainsail spool pick does: the slot follows the spool.
+        spoolman = self.server.add_spoolman()
+        spoolman.set_catalogue((24, "PLA", "FF8800", None))
+        spoolman.set_details(24, name="Orange", vendor="Acme")
+        sent = []
+
+        async def send_request(method, params):
+            sent.append((method, params))
+            return "ok"
+
+        self.controller.printer = types.SimpleNamespace(send_request=send_request)
+        status = self._gate(0).status
+
+        await self._send({"GATE": "0", "SPOOLID": "24"})
+        await self.loop.drain()
+
+        self.assertEqual(sent, [("filament_hub/set_filament_info", {
+            "color": {"R": 255, "G": 136, "B": 0}, "id": 0, "index": 0, "type": "PLA"})])
+        self.assertEqual(self._gate(0).status, status)
+        self.assertEqual(self._gate(0).filament_name, "Acme Orange")
+
 
 class MmuGateSkusCommandTests(AsyncControllerTestBase):
     """MMU_GATE_SKUS - lists what to paste into Spoolman's Article number."""
