@@ -1,3 +1,4 @@
+import time
 import types
 import unittest
 
@@ -35,13 +36,16 @@ class KobraPrintEndStateTests(unittest.TestCase):
 
     def fake_klippy_connection(self):
         """Capture what the hold timeout pushes. Like the real connection, the
-        push goes back through patch_status()."""
+        push goes back through patch_status(). The eventtime of each push goes
+        to self.pushed_eventtimes."""
         pushed = []
-        connection = types.SimpleNamespace(
-            _process_status_update=lambda eventtime, status: pushed.append(
-                self.kobra.patch_status(status, is_subscription_update=True)
-            )
-        )
+        self.pushed_eventtimes = []
+
+        def process_status_update(eventtime, status):
+            self.pushed_eventtimes.append(eventtime)
+            pushed.append(self.kobra.patch_status(status, is_subscription_update=True))
+
+        connection = types.SimpleNamespace(_process_status_update=process_status_update)
         self.kobra.server.lookup_component = lambda name, default=None: connection
         return pushed
 
@@ -84,6 +88,8 @@ class KobraPrintEndStateTests(unittest.TestCase):
         self.push('standby', 1.0)
         self.kobra._release_end_of_print_hold()
         self.assertEqual(pushed[-1]['print_stats']['state'], 'complete')
+        # On Klippy's clock (CLOCK_MONOTONIC), like GoKlipper's own pushes.
+        self.assertAlmostEqual(self.pushed_eventtimes[-1], time.monotonic(), delta=5)
         self.assertIsNone(self.kobra._end_of_print_hold_task)
         # Later standby pushes are no longer held.
         self.assertEqual(self.push('standby'), 'standby')
