@@ -862,7 +862,7 @@ class Kobra:
         self._last_tracked_state = 'complete'
         klippy_conn = self.server.lookup_component("klippy_connection", None)
         if klippy_conn:
-            klippy_conn._process_status_update(time.time(), {'print_stats': {'state': 'complete'}})
+            klippy_conn._process_status_update(time.monotonic(), {'print_stats': {'state': 'complete'}})
 
     def _maybe_force_end_excluded_object(self, status: dict):
         if not isinstance(status, dict):
@@ -967,7 +967,7 @@ class Kobra:
                                 import time
                                 klippy_conn = self.server.lookup_component("klippy_connection", None)
                                 if klippy_conn:
-                                    klippy_conn._process_status_update(time.time(), {'print_stats': {'state': 'standby'}})
+                                    klippy_conn._process_status_update(time.monotonic(), {'print_stats': {'state': 'standby'}})
 
                         if self._last_sdcard_progress < 1.0 and (not getattr(self, '_delayed_standby_task', None) or getattr(self, '_delayed_standby_task').done()):
                             # Run the debouncer
