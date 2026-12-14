@@ -572,6 +572,72 @@ class InstallAndUpdatesScreenTests(OtaScreenTestCase):
         self.assertFalse(screen.button_rinkhals_refresh.disabled)
 
 
+    def test_error_while_showing_a_version_releases_the_lvgl_lock(self):
+        # #291: a version without .version raised while the lock was held, the
+        # thread died holding it and the whole screen froze
+        screen = self.app.screen_ota
+
+        def broken_set_text(text):
+            if text != '-':
+                raise AttributeError("'RinkhalsVersion' object has no attribute 'version'")
+
+        screen.label_rinkhals_current_value.set_text = broken_set_text
+        with mock.patch.object(common.Rinkhals, 'get_current_version', lambda: rinkhals_version('20261203_01')), \
+                mock.patch.object(common.Rinkhals, 'get_latest_version', lambda: None), \
+                mock.patch.object(common.Firmware, 'get_latest_version', lambda: None), \
+                mock.patch('threading.excepthook'):
+            self.app.show_ota(True)
+            self.join_refreshes()
+
+        # Another thread must be able to take the lock, or the screen is frozen
+        taken = []
+        thread = threading.Thread(target=lambda: taken.append(_lv_lock.acquire(timeout=1) and _lv_lock.release() is None))
+        thread.start()
+        thread.join(WAIT)
+        self.assertEqual(taken, [True])
+        self.assertFalse(screen.button_rinkhals_refresh.disabled)
+
+
+class CurrentRinkhalsVersionTests(unittest.TestCase):
+    """Rinkhals.get_current_version() reads /useremain/rinkhals/.version and the
+    .version inside the folder it names."""
+
+    def setUp(self):
+        import tempfile
+        self.base = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: __import__('shutil').rmtree(self.base, ignore_errors=True))
+        for patcher in (
+            mock.patch.object(common, 'RINKHALS_BASE', str(self.base)),
+            mock.patch.object(common, 'USING_SIMULATOR', False),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def point_at(self, name):
+        (self.base / '.version').write_text(name + '\n')
+
+    def test_not_installed(self):
+        self.assertIsNone(common.Rinkhals.get_current_version())
+
+    def test_folder_that_isnt_there_is_not_installed(self):
+        # Left behind by an install that didn't finish (#291)
+        self.point_at('20261211_01_test')
+        self.assertIsNone(common.Rinkhals.get_current_version())
+
+    def test_folder_without_its_own_version_file_uses_the_folder_name(self):
+        self.point_at('20261211_01_test')
+        (self.base / '20261211_01_test').mkdir()
+        current = common.Rinkhals.get_current_version()
+        self.assertEqual(current.version, '20261211_01_test')
+        self.assertEqual(current.path, str(self.base / '20261211_01_test'))
+
+    def test_folder_with_its_own_version_file(self):
+        self.point_at('20261211_01_test')
+        (self.base / '20261211_01_test').mkdir()
+        (self.base / '20261211_01_test' / '.version').write_text('20261211_01_test-custom\n')
+        self.assertEqual(common.Rinkhals.get_current_version().version, '20261211_01_test-custom')
+
+
 class BusyIconTests(unittest.TestCase):
     def setUp(self):
         self.button = FakeObj()

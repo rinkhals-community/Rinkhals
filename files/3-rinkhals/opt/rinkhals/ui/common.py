@@ -272,13 +272,19 @@ class Rinkhals:
         try:
             current = RinkhalsVersion()
             current.path = Rinkhals.get_current_path()
-            if not current.path:
+
+            # A .version pointing at a folder that isn't there (left by an
+            # install that didn't finish) means Rinkhals isn't installed
+            if not current.path or not os.path.isdir(current.path):
                 return None
-            
+
+            # Every caller reads .version, so always set it. The folder is
+            # named after the version, so use that if its .version is missing
+            current.version = os.path.basename(current.path)
             version_file = os.path.join(current.path, '.version')
             if os.path.exists(version_file):
                 with open(version_file, 'r') as f:
-                    current.version = f.read().strip()
+                    current.version = f.read().strip() or current.version
 
             return current
         except:
@@ -1389,22 +1395,23 @@ class BaseApp:
                 label_latest.set_text('Timed out')
                 button_refresh.set_state(lv.STATE.DISABLED, False)
 
+        # Each screen update holds the LVGL lock in a with block, so an error
+        # can't leave it held. A thread that dies holding it freezes the
+        # whole screen (#291)
         def refresh_rinkhals(force):
-            lv.lock()
-            self.screen_ota.button_rinkhals_refresh.set_state(lv.STATE.DISABLED, True)
-            self.screen_ota.label_rinkhals_current_value.set_text('-')
-            self.screen_ota.label_rinkhals_latest_value.set_text('-')
-            lv.unlock()
+            with lvr.lock():
+                self.screen_ota.button_rinkhals_refresh.set_state(lv.STATE.DISABLED, True)
+                self.screen_ota.label_rinkhals_current_value.set_text('-')
+                self.screen_ota.label_rinkhals_latest_value.set_text('-')
 
             try:
                 rinkhals_current = Rinkhals.get_current_version()
 
-                lv.lock()
-                if rinkhals_current:
-                    self.screen_ota.label_rinkhals_current_value.set_text(rinkhals_current.version)
-                else:
-                    self.screen_ota.label_rinkhals_current_value.set_text('Not found')
-                lv.unlock()
+                with lvr.lock():
+                    if rinkhals_current:
+                        self.screen_ota.label_rinkhals_current_value.set_text(rinkhals_current.version)
+                    else:
+                        self.screen_ota.label_rinkhals_current_value.set_text('Not found')
 
                 # A failed check says Error, like the Anycubic one; ? only
                 # when there's no release for this printer
@@ -1416,46 +1423,40 @@ class BaseApp:
                         self.cache_rinkhals_latest = None  # Logged by the fetcher
                         failed = True
 
-                lv.lock()
-                if self.cache_rinkhals_latest:
-                    self.screen_ota.label_rinkhals_latest_value.set_text(self.cache_rinkhals_latest.version)
-                else:
-                    self.screen_ota.label_rinkhals_latest_value.set_text('Error' if failed else '?')
-                lv.unlock()
+                with lvr.lock():
+                    if self.cache_rinkhals_latest:
+                        self.screen_ota.label_rinkhals_latest_value.set_text(self.cache_rinkhals_latest.version)
+                    else:
+                        self.screen_ota.label_rinkhals_latest_value.set_text('Error' if failed else '?')
             finally:
-                lv.lock()
-                self.screen_ota.button_rinkhals_refresh.set_state(lv.STATE.DISABLED, False)
-                lv.unlock()
+                with lvr.lock():
+                    self.screen_ota.button_rinkhals_refresh.set_state(lv.STATE.DISABLED, False)
         def refresh_firmware(force):
-            lv.lock()
-            self.screen_ota.button_firmware_refresh.set_state(lv.STATE.DISABLED, True)
-            self.screen_ota.label_firmware_current_value.set_text('-')
-            self.screen_ota.label_firmware_latest_value.set_text('-')
-            lv.unlock()
+            with lvr.lock():
+                self.screen_ota.button_firmware_refresh.set_state(lv.STATE.DISABLED, True)
+                self.screen_ota.label_firmware_current_value.set_text('-')
+                self.screen_ota.label_firmware_latest_value.set_text('-')
 
             try:
                 firmware_current_version = Firmware.get_current_version()
 
-                lv.lock()
-                if firmware_current_version:
-                    self.screen_ota.label_firmware_current_value.set_text(firmware_current_version)
-                else:
-                    self.screen_ota.label_firmware_current_value.set_text('Unknown')
-                lv.unlock()
+                with lvr.lock():
+                    if firmware_current_version:
+                        self.screen_ota.label_firmware_current_value.set_text(firmware_current_version)
+                    else:
+                        self.screen_ota.label_firmware_current_value.set_text('Unknown')
 
                 if force or not self.cache_firmware_latest:
                     self.cache_firmware_latest = Firmware.get_latest_version()
 
-                lv.lock()
-                if self.cache_firmware_latest:
-                    self.screen_ota.label_firmware_latest_value.set_text(self.cache_firmware_latest.version)
-                else:
-                    self.screen_ota.label_firmware_latest_value.set_text('Error')
-                lv.unlock()
+                with lvr.lock():
+                    if self.cache_firmware_latest:
+                        self.screen_ota.label_firmware_latest_value.set_text(self.cache_firmware_latest.version)
+                    else:
+                        self.screen_ota.label_firmware_latest_value.set_text('Error')
             finally:
-                lv.lock()
-                self.screen_ota.button_firmware_refresh.set_state(lv.STATE.DISABLED, False)
-                lv.unlock()
+                with lvr.lock():
+                    self.screen_ota.button_firmware_refresh.set_state(lv.STATE.DISABLED, False)
 
         self.screen_ota.button_rinkhals_refresh.clear_event_cb()
         self.screen_ota.button_rinkhals_refresh.add_event_cb(lambda e: run_async(lambda: run_busy(refresh_rinkhals, True, self.screen_ota.button_rinkhals_refresh, self.screen_ota.label_rinkhals_latest_value)), lv.EVENT_CODE.CLICKED, None)
