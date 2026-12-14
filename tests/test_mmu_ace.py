@@ -2342,6 +2342,52 @@ class MmuAceSkuChangeTests(AsyncControllerTestBase):
 
         self.assertEqual(self.controller._manual_spool_overrides.get(1), 24)
 
+    # --- the grace ends on an idle printer ----------------------------------------
+
+    async def test_a_lost_tag_is_acted_on_when_the_grace_ends_without_a_hub_update(self):
+        # An idle printer sends no hub updates. Nothing re-checked the gate once
+        # the grace was over, so the old spool's ID and Spoolman name stayed on
+        # it until something unrelated changed on the hub.
+        self.controller.spoolman.spool_info[24] = self.module.SpoolInfo(
+            "Anycubic", "PLA High", fetched=self.clock)
+        self.controller.set_manual_spool_id(1, 24)
+        await self.loop.drain()
+
+        waits = []
+
+        async def grace_passes(seconds):
+            # The timer measures on time.monotonic, which moves on while the
+            # test runs; the store's clock is this fake one. Land past the grace.
+            waits.append(seconds)
+            self.clock += seconds + 1
+
+        self.controller._sleep = grace_passes
+        self.controller._set_ace_status(self._hub_with_sku(1, ""))   # the only hub update
+        gate = self._gate(1)
+        self.assertIn("PLA High", gate.filament_name)
+        self.status_updates.clear()
+        await self.loop.drain()
+
+        self.assertNotIn(1, self.controller._manual_spool_overrides)
+        self.assertNotIn(1, self.controller._spool_store.entries)
+        self.assertEqual((gate.spool_id, gate.vendor, gate.filament_name), (0, "", "PLA"))
+        self.assertTrue(self.status_updates, "the dropped assignment was never published")
+        self.assertEqual(len(waits), 1, "the shared recheck timer should wake once")
+
+    async def test_a_tag_read_again_within_the_grace_keeps_the_assignment(self):
+        self.controller.set_manual_spool_id(1, 24)
+        await self.loop.drain()
+
+        async def read_again_meanwhile(seconds):
+            self.controller._set_ace_status(self._hub_with_sku(1, "AHPLBK-107"))
+            self.clock += seconds
+
+        self.controller._sleep = read_again_meanwhile
+        self.controller._set_ace_status(self._hub_with_sku(1, ""))
+        await self.loop.drain()
+
+        self.assertEqual(self.controller._manual_spool_overrides.get(1), 24)
+
     # --- unchanged behaviour ----------------------------------------------------
 
     def test_two_untagged_spools_are_still_indistinguishable(self):
