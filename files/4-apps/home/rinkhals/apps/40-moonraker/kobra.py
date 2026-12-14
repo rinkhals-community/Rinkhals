@@ -1120,10 +1120,11 @@ class Kobra:
         # would silently receive a status frame with the MMU keys missing.
         #
         # A patcher whose objects change without GoKlipper pushing anything
-        # (MmuAcePatcher._push_mmu_status) calls
-        # klippy_connection._process_status_update(eventtime, {}): the same
-        # wrapper folds in only its changed keys and syncs the cache before
-        # the fan-out, so that push keeps this invariant too.
+        # (MmuAcePatcher._push_mmu_status) folds in its changed keys and syncs
+        # the cache first, then calls
+        # klippy_connection._process_status_update(eventtime, changed). This
+        # wrapper patches again and adds nothing, so every subscriber gets the
+        # same frame and that push keeps this invariant too.
         def wrap__process_status_update(original__process_status_update):
             def _process_status_update(me, eventtime, status):
                 status = self.patch_status(status, is_subscription_update=True)

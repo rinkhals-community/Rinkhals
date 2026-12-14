@@ -961,16 +961,19 @@ class FanOutKlippyConnection:
     kobra.py's wrapper patches the status (adding the MMU objects that changed),
     then Moonraker sends each subscriber the objects it subscribed to, and a
     websocket drops an empty status. pushed holds what one web UI subscribed
-    to {mmu: None} received as notify_status_update."""
+    to {mmu: None} received as notify_status_update, eventtimes the eventtime
+    each one carried."""
 
     def __init__(self, patch_status):
         self._patch_status = patch_status
         self.pushed = []
+        self.eventtimes = []
 
     def _process_status_update(self, eventtime, status):
         status = self._patch_status(status, is_subscription_update=True)
         if "mmu" in status:
             self.pushed.append({"mmu": dict(status["mmu"])})
+            self.eventtimes.append(eventtime)
 
 
 class AsyncControllerTestBase(unittest.IsolatedAsyncioTestCase):
@@ -1074,6 +1077,8 @@ class MmuAceSetManualSpoolIdTests(AsyncControllerTestBase):
         self.controller.set_manual_spool_id(1, 24)
 
         self.assertEqual([frame["mmu"]["gate_spool_id"][1] for frame in web_ui.pushed], [24])
+        # On Klippy's clock (CLOCK_MONOTONIC), like GoKlipper's own pushes.
+        self.assertAlmostEqual(web_ui.eventtimes[0], time.monotonic(), delta=5)
 
     async def test_returns_false_for_an_unknown_gate(self):
         result = self.controller.set_manual_spool_id(99, 24)

@@ -933,10 +933,15 @@ class MmuAceController:
             status = self.get_status()
             self.server.send_event("mmu_ace:status_update", status.to_json())
             self._last_status_update = time.time()
-            if self._on_status_sent is not None:
-                self._on_status_sent()
         except Exception as e:
             logging.error(f"Error sending status update: {e}")
+            return
+        if self._on_status_sent is None:
+            return
+        try:
+            self._on_status_sent()
+        except Exception as e:
+            logging.error(f"Error pushing MMU status to status subscribers: {e}")
 
     def _get_gate_by_index(self, gate_index: int) -> Optional[Tuple[MmuAceUnit, MmuAceGate]]:
         """Get gate by global index with caching for performance.
@@ -3681,20 +3686,25 @@ class MmuAcePatcher:
 
         Web UIs only follow printer.mmu through notify_status_update, and MMU
         objects reached it only inside a GoKlipper status push. A change made
-        on the Moonraker side alone (a Spoolman pick for the bypass, a gate
-        edit) stayed unseen on an idle printer until a page reload.
+        on the Moonraker side alone (a gate's spool, a Spoolman pick for the
+        bypass) stayed unseen on an idle printer until a page reload.
 
-        Runs Moonraker's own status fan-out with an empty status, like kobra.py
-        does for print_stats. kobra.py's wrapper around _process_status_update
-        adds the changed MMU keys and advances the diff cache before the
-        fan-out, exactly as for a GoKlipper push (see the ordering note in
-        Kobra.patch_status_updates), so each subscriber gets them once.
-        With Klippy disconnected there are no subscriptions and nothing is sent.
+        Folds the changed MMU objects in as for a GoKlipper push (which also
+        advances the diff cache), then runs Moonraker's own status fan-out with
+        them, like kobra.py does for print_stats. kobra.py's wrapper patches the
+        status again on the way in and adds nothing more, since the cache is
+        already in step (see the ordering note in Kobra.patch_status_updates).
+        Nothing changed: no fan-out. Klippy disconnected: no subscriptions,
+        nothing is sent.
         """
         klippy_conn = self.server.lookup_component("klippy_connection", None)
         if klippy_conn is None:
             return
-        klippy_conn._process_status_update(time.time(), {})
+        changed = self.patch_status({}, is_subscription_update=True)
+        if not changed:
+            return
+        # Klippy's eventtime is CLOCK_MONOTONIC (GoKlipper too), not wall time.
+        klippy_conn._process_status_update(time.monotonic(), changed)
 
     def patch_status(self, status: dict, is_subscription_update: bool = False,
                      requested=None):
