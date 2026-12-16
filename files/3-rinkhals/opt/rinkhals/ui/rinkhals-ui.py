@@ -136,13 +136,6 @@ else:
         apps = [ a.split(' ') for a in apps ]
         return { a[0]: a[1] for a in apps }
         
-# Detect LAN mode
-REMOTE_MODE = 'cloud'
-if os.path.isfile('/useremain/dev/remote_ctrl_mode'):
-    with open('/useremain/dev/remote_ctrl_mode', 'r') as f:
-        REMOTE_MODE = f.read().strip()
-
-
 class RinkhalsUiApp(BaseApp):
     app_update_loop_key = 0
 
@@ -168,37 +161,6 @@ class RinkhalsUiApp(BaseApp):
             except OSError:
                 logging.info('K3SysUi is gone, exiting...')
                 self.quit()
-    def monitor_mqtt(self):
-        import paho.mqtt.client as paho
-        
-        def mqtt_on_connect(client, userdata, flags, reason_code, properties):
-            client.subscribe(f'anycubic/anycubicCloud/v1/+/printer/{KOBRA_MODEL_ID}/{KOBRA_DEVICE_ID}/print')
-            logging.info('Monitoring MQTT...')
-        def mqtt_on_connect_fail(client, userdata):
-            logging.info('MQTT connection failed')
-        def mqtt_on_log(client, userdata, level, buf):
-            logging.debug(buf)
-        def mqtt_on_message(client, userdata, msg):
-            logging.info('Received print event, exiting...')
-            self.quit()
-
-        with open('/userdata/app/gk/config/device_account.json', 'r') as f:
-            json_data = f.read()
-            data = json.loads(json_data)
-
-            mqtt_username = data['username']
-            mqtt_password = data['password']
-
-        client = paho.Client(protocol = paho.MQTTv5)
-        client.on_connect = mqtt_on_connect
-        client.on_connect_fail = mqtt_on_connect_fail
-        client.on_message = mqtt_on_message
-        client.on_log = mqtt_on_log
-
-        client.username_pw_set(mqtt_username, mqtt_password)
-        client.connect('127.0.0.1', 2883)
-        client.loop_start()
-
     def layout(self):
         super().layout()
         

@@ -194,6 +194,16 @@ def load_kobra_module():
 
     _build_machine_module()
 
+    # kobra imports local_mqtt as a package sibling: the app copies it from
+    # /opt/rinkhals/lib into Moonraker's components at start.
+    sibling_name = "testsupport.moonraker.components.local_mqtt"
+    sibling_spec = importlib.util.spec_from_file_location(
+        sibling_name, MODULE_PATH.parents[5] / "3-rinkhals/opt/rinkhals/lib/local_mqtt.py")
+    sibling_module = importlib.util.module_from_spec(sibling_spec)
+    sys.modules[sibling_name] = sibling_module
+    assert sibling_spec.loader is not None
+    sibling_spec.loader.exec_module(sibling_module)
+
     spec = importlib.util.spec_from_file_location(MODULE_NAME, MODULE_PATH)
     module = importlib.util.module_from_spec(spec)
     sys.modules[MODULE_NAME] = module
@@ -911,6 +921,129 @@ class KobraRequestedObjectsTests(unittest.IsolatedAsyncioTestCase):
         request = FakeObjectsWebRequest("gcode/script", {"script": "G28"})
         result = await self.connection_module.KlippyConnection.request(conn, request)
         self.assertEqual(result, {"status": {"anything": 1}})
+
+class FakeMqttClient:
+    """paho client stand-in: the first loop() runs on_connect, with a refusal
+    when `refuse` is set (135, Not authorized). With `lost`, the broker has
+    closed the socket: loop() returns MQTT_ERR_CONN_LOST at once, like paho."""
+    instances: list = []
+    refuse = False
+    lost = False
+
+    def __init__(self, protocol=None):
+        self.protocol = protocol
+        self.on_connect = None
+        self.on_message = None
+        self.subscribed = []
+        self.login = None
+        self.address = None
+        self.published = []
+        self.connected = False
+        self.loops = 0
+        FakeMqttClient.instances.append(self)
+
+    def username_pw_set(self, username, password):
+        self.login = (username, password)
+
+    def connect(self, host, port):
+        self.address = (host, port)
+
+    def subscribe(self, topic):
+        self.subscribed.append(topic)
+
+    def publish(self, topic, payload=None, qos=0):
+        self.published.append((topic, qos))
+
+    def loop(self, timeout=None):
+        self.loops += 1
+        if self.lost:
+            return 7
+        if not self.connected:
+            self.connected = True
+            if self.on_connect is not None:
+                self.on_connect(self, None, None, 135 if self.refuse else 0, None)
+        elif self.on_message is not None:
+            self.on_message(self, None, types.SimpleNamespace(payload=b'{"state": "printing"}'))
+        return 0
+
+    def disconnect(self):
+        pass
+
+
+def fake_paho():
+    # kobra binds the paho stub module at import; local_mqtt imports it lazily.
+    return mock.patch.multiple(sys.modules["paho.mqtt.client"], create=True,
+                               Client=FakeMqttClient, MQTTv5=5, MQTT_ERR_SUCCESS=0)
+
+
+class KobraLocalMqttTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.module = load_kobra_module()
+
+    def _kobra(self, remote_mode="lan", username="user"):
+        kobra = self.module.Kobra.__new__(self.module.Kobra)
+        kobra.server = DummyServer()
+        kobra.KOBRA_MODEL_ID = "20025"
+        kobra.KOBRA_DEVICE_ID = "dev1"
+        kobra.MQTT_USERNAME = username
+        kobra.MQTT_PASSWORD = "pass"
+        kobra.get_remote_mode = lambda: remote_mode
+        kobra.get_app_property = lambda app, prop: "false"
+        return kobra
+
+    def test_mqtt_target(self):
+        local_mqtt = sys.modules["testsupport.moonraker.components.local_mqtt"]
+        MqttTarget = local_mqtt.MqttTarget
+        cases = {
+            "lan": (self._kobra(), MqttTarget("20025", "dev1", local_mqtt.local_broker("user", "pass"))),
+            "cloud": (self._kobra(remote_mode="cloud"), None),
+            "no login": (self._kobra(username=None), None),
+        }
+        for name, (kobra, expected) in cases.items():
+            with self.subTest(name):
+                self.assertEqual(kobra.mqtt_target(), expected)
+
+    def test_commands_go_to_local_broker(self):
+        print_topic = "anycubic/anycubicCloud/v1/slicer/printer/20025/dev1/print"
+        cases = {
+            "print": (lambda kobra, target: kobra.mqtt_print_file("a.gcode", target),
+                      ["anycubic/anycubicCloud/v1/printer/public/20025/dev1/print/report"]),
+            "stop": (lambda kobra, target: kobra.mqtt_stop_print(target), []),
+        }
+        for name, (send, subscribed) in cases.items():
+            with self.subTest(name):
+                kobra = self._kobra()
+                FakeMqttClient.instances = []
+                with fake_paho():
+                    send(kobra, kobra.mqtt_target())
+
+                client, = FakeMqttClient.instances
+                self.assertEqual(client.address, ("127.0.0.1", 2883))
+                self.assertEqual(client.login, ("user", "pass"))
+                self.assertEqual(client.subscribed, subscribed)
+                self.assertEqual(client.published, [(print_topic, 1)])
+
+    def test_broker_trouble_fails_the_command_at_once(self):
+        # A refused login must not pass for a sent cancel (the print would go
+        # on), and a closed socket must not spin paho's loop until the timeout
+        commands = {
+            "print": lambda kobra, target: kobra.mqtt_print_file("a.gcode", target),
+            "stop": lambda kobra, target: kobra.mqtt_stop_print(target),
+        }
+        for trouble in ("refuse", "lost"):
+            for name, send in commands.items():
+                with self.subTest(trouble=trouble, command=name):
+                    kobra = self._kobra()
+                    FakeMqttClient.instances = []
+                    with fake_paho(), mock.patch.object(FakeMqttClient, trouble, True):
+                        with self.assertRaises(RuntimeError):
+                            send(kobra, kobra.mqtt_target())
+
+                    client, = FakeMqttClient.instances
+                    self.assertEqual(client.published, [])
+                    self.assertLessEqual(client.loops, 2)
+
 
 if __name__ == "__main__":
     unittest.main()

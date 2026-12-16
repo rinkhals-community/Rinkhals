@@ -14,6 +14,7 @@ import paho.mqtt.client as paho
 
 from ..utils import Sentinel
 from .power import PowerDevice
+from .local_mqtt import DEVICE_ACCOUNT_PATH, MqttTarget, RemoteMode, connect_plain, local_broker, publish_no_ack, read_broker_login, read_remote_mode
 from ..common import WebRequest
 
 from typing import (
@@ -278,12 +279,8 @@ class Kobra:
         except:
             pass
 
-        if os.path.isfile('/userdata/app/gk/config/device_account.json'):
-            with open('/userdata/app/gk/config/device_account.json', 'r') as f:
-                json_data = f.read()
-                data = json.loads(json_data)
-                self.MQTT_USERNAME = data['username']
-                self.MQTT_PASSWORD = data['password']
+        if os.path.isfile(DEVICE_ACCOUNT_PATH):
+            self.MQTT_USERNAME, self.MQTT_PASSWORD = read_broker_login()
         
         # Monkey patch Moonraker for Kobra
         logging.info('Starting Kobra patching...')
@@ -377,16 +374,15 @@ class Kobra:
         if time.time() < self._remote_mode_next_check:
             return self._remote_mode
 
-        if os.path.isfile('/useremain/dev/remote_ctrl_mode'):
-            with open('/useremain/dev/remote_ctrl_mode', 'r') as f:
-                remote_mode = f.read().strip()
+        remote_mode = read_remote_mode()
+        if remote_mode is not None:
             if remote_mode != self._remote_mode:
                 # Log the mode we just read, not the one we are replacing - logging
                 # the old value made debug bundles report the wrong mode (e.g. "cloud"
                 # while /useremain/dev/remote_ctrl_mode said "lan"), which sends issue
                 # triage down the wrong print path.
                 logging.info(f'[Kobra] Remote control mode is: {remote_mode}')
-                if remote_mode != 'lan':
+                if remote_mode != RemoteMode.LAN:
                     self.server.add_warning(f'Your Kobra printer is not in LAN mode, prints won\'t be shown on the printer screen', warn_id='kobra_lan_mode')
                 else:
                     self.server.remove_warning('kobra_lan_mode')
@@ -398,9 +394,17 @@ class Kobra:
     def is_using_mqtt(self):
         if not self.KOBRA_MODEL_ID or not self.KOBRA_DEVICE_ID or not self.MQTT_USERNAME or not self.MQTT_PASSWORD:
             return False
-        return self.get_remote_mode() == 'lan'
+        return self.get_remote_mode() == RemoteMode.LAN
 
-    def mqtt_print_file(self, file):
+    def mqtt_target(self) -> Optional[MqttTarget]:
+        """This printer on its local broker, or None unless prints go over
+        MQTT (LAN mode)."""
+        if not self.is_using_mqtt():
+            return None
+        return MqttTarget(model_id=str(self.KOBRA_MODEL_ID), device_id=str(self.KOBRA_DEVICE_ID),
+                          broker=local_broker(str(self.MQTT_USERNAME), str(self.MQTT_PASSWORD)))
+
+    def mqtt_print_file(self, file: str, target: MqttTarget) -> None:
         logging.info(f'Trying to print {file} using MQTT...')
 
         auto_leveling = self.get_app_property('40-moonraker', 'mqtt_print_auto_leveling').lower() == 'true'
@@ -462,8 +466,12 @@ class Kobra:
             self.mqtt_print_error_code = None
 
             def mqtt_on_connect(client, userdata, flags, reason_code, properties):
-                client.subscribe(f'anycubic/anycubicCloud/v1/printer/public/{self.KOBRA_MODEL_ID}/{self.KOBRA_DEVICE_ID}/print/report')
-                client.publish(f'anycubic/anycubicCloud/v1/slicer/printer/{self.KOBRA_MODEL_ID}/{self.KOBRA_DEVICE_ID}/print', payload=payload, qos=1)
+                # 0 is success; paho 1.x and 2.x reason codes both compare to ints
+                if reason_code != 0:
+                    self.mqtt_print_error = f'{target.broker.name} refused the login ({reason_code}) while trying to print {file}'
+                    return
+                client.subscribe(f'anycubic/anycubicCloud/v1/printer/public/{target.model_id}/{target.device_id}/print/report')
+                client.publish(f'anycubic/anycubicCloud/v1/slicer/printer/{target.model_id}/{target.device_id}/print', payload=payload, qos=1)
 
             def mqtt_on_message(client, userdata, msg):
                 logging.debug(f'Received MQTT print report: {str(msg.payload)}')
@@ -492,15 +500,18 @@ class Kobra:
             client.on_connect = mqtt_on_connect
             client.on_message = mqtt_on_message
 
-            client.username_pw_set(self.MQTT_USERNAME, self.MQTT_PASSWORD)
-            client.connect('127.0.0.1', 2883)
+            connect_plain(client, target.broker)
 
-            timeout = time.time() + 30
-            while not self.mqtt_print_report:
-                if time.time() > timeout:
+            timeout = time.monotonic() + 30
+            while not self.mqtt_print_report and not self.mqtt_print_error:
+                if time.monotonic() > timeout:
                     self.mqtt_print_error = f'Timeout while trying to print {file}'
                     break
-                client.loop(timeout = 0.25)
+                # Once paho has lost the socket, loop() returns at once with an
+                # error instead of waiting, which would spin until the timeout
+                if client.loop(timeout = 0.25) != paho.MQTT_ERR_SUCCESS:
+                    self.mqtt_print_error = f'{target.broker.name} closed the connection while trying to print {file}'
+                    break
 
             client.disconnect()
 
@@ -516,7 +527,7 @@ class Kobra:
 
             return
 
-    def mqtt_stop_print(self):
+    def mqtt_stop_print(self, target: MqttTarget) -> None:
         logging.info('Trying to cancel current print using MQTT...')
 
         payload = json.dumps({
@@ -529,33 +540,9 @@ class Kobra:
             }
         })
 
-        mqtt_publish_done = False
-
-        def mqtt_on_connect(client, userdata, flags, reason_code, properties):
-            nonlocal mqtt_publish_done
-            client.publish(
-                f'anycubic/anycubicCloud/v1/slicer/printer/{self.KOBRA_MODEL_ID}/{self.KOBRA_DEVICE_ID}/print',
-                payload=payload,
-                qos=1
-            )
-            mqtt_publish_done = True
-
-        client = paho.Client(protocol = paho.MQTTv5)
-        client.on_connect = mqtt_on_connect
-
-        client.username_pw_set(self.MQTT_USERNAME, self.MQTT_PASSWORD)
-        client.connect('127.0.0.1', 2883)
-
-        timeout = time.time() + 5
-        while not mqtt_publish_done:
-            if time.time() > timeout:
-                break
-            client.loop(timeout = 0.25)
-
-        client.disconnect()
-
-        if not mqtt_publish_done:
-            raise self.server.error('Timeout while trying to cancel print over MQTT')
+        topic = f'anycubic/anycubicCloud/v1/slicer/printer/{target.model_id}/{target.device_id}/print'
+        if not publish_no_ack(target, topic, payload, timeout_s=5):
+            raise self.server.error('Cancel print over MQTT not sent: broker refused the login or timed out')
 
     def _set_exclude_object_file(self, file_path: Optional[str]):
         if not file_path:
@@ -1432,9 +1419,10 @@ class Kobra:
                 self._total_layer = 0
                 logging.info(f'[Kobra] Print file: {filename}')
                 
-                if filename and self.is_using_mqtt():
+                target = self.mqtt_target() if filename else None
+                if target is not None:
                     logging.info(f'[Kobra] MQTT print file: {filename}')
-                    self.mqtt_print_file(filename)
+                    self.mqtt_print_file(filename, target)
                     return None
             
             if filename:
@@ -1446,9 +1434,10 @@ class Kobra:
 
         async def handle_gcode_cancel_print(args: dict, delegate_run_gcode):
             logging.info(f'[Kobra] Cancel print requested: {args}')
-            if self.is_goklipper_running() and self.is_using_mqtt():
+            target = self.mqtt_target() if self.is_goklipper_running() else None
+            if target is not None:
                 logging.info('[Kobra] MQTT cancel print')
-                self.mqtt_stop_print()
+                self.mqtt_stop_print(target)
                 return None
 
             return await delegate_run_gcode()

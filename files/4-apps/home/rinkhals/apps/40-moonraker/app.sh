@@ -34,6 +34,7 @@ debug() {
     . bin/activate
 
     cp -rf kobra.py moonraker/moonraker/components/kobra.py
+    cp -rf $RINKHALS_ROOT/opt/rinkhals/lib/local_mqtt.py moonraker/moonraker/components/local_mqtt.py
     cp -rf mmu_ace.py moonraker/moonraker/components/mmu_ace.py
     cp -rf mmu_bypass.py moonraker/moonraker/components/mmu_bypass.py
     cp -rf mmu_ace_spool_store.py moonraker/moonraker/components/mmu_ace_spool_store.py
