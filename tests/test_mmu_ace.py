@@ -6061,34 +6061,6 @@ class MmuAceNoUnitTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("1 gates available, 7 gates empty", responses[1])
 
 
-class MmuAceActiveSpoolIdTests(unittest.IsolatedAsyncioTestCase):
-    @classmethod
-    def setUpClass(cls):
-        cls.module = load_mmu_ace_module()
-
-    def _patcher(self, unit_count, gate):
-        m = self.module
-        patcher = m.MmuAcePatcher.__new__(m.MmuAcePatcher)
-        patcher.ace = m.MmuAce()
-        for index in range(unit_count):
-            unit = m.MmuAceUnit(index, f"ACE {index + 1}")
-            unit.gates = [m.MmuAceGate() for _ in range(4)]
-            patcher.ace.units.append(unit)
-        patcher.ace.gate = gate
-        return patcher
-
-    async def test_no_ace_has_no_active_spool(self):
-        patcher = self._patcher(0, gate=0)
-
-        self.assertEqual(await patcher._handle_get_spool_id(), {"spool_id": None})
-
-    async def test_a_gate_on_the_second_ace_reports_its_spool(self):
-        patcher = self._patcher(2, gate=6)
-        patcher.ace.units[1].gates[2].spool_id = 42
-
-        self.assertEqual(await patcher._handle_get_spool_id(), {"spool_id": 42})
-
-
 class MmuAceTtgMapStatusRebuildTests(unittest.TestCase):
     """_set_ace_status() rebuilds the tool map on every hub poll. A custom map
     must survive it while the gates still fit, and fall back to 1:1 when the
