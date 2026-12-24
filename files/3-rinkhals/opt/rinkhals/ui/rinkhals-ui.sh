@@ -1,11 +1,18 @@
+# Looked up in /proc instead of ps: without a terminal ps cuts its lines at 79 characters, before the
+# "rinkhals-ui.py" at the end of the path. The UI that was still open was never found, so every tap on
+# the Rinkhals entry could add another one until the printer ran out of memory
 kill_by_name() {
-    PIDS=`ps | grep "$1" | grep -v grep | awk '{print $1}'`
+    for PROCESS in /proc/[0-9]*; do
+        # The shell's read skips the NULs between the arguments, and starts no process
+        CMDLINE=
+        { read -r CMDLINE < $PROCESS/cmdline; } 2> /dev/null
 
-    for PID in `echo "$PIDS"`; do
-        CMDLINE=`cat /proc/$PID/cmdline` 2>/dev/null
-
-        echo "Killing $PID ($CMDLINE)"
-        kill -9 $PID
+        case "$CMDLINE" in
+            *"$1"*)
+                echo "Killing ${PROCESS#/proc/} ($CMDLINE)"
+                kill -9 ${PROCESS#/proc/}
+                ;;
+        esac
     done
 }
 

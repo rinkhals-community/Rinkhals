@@ -32,5 +32,14 @@ KOBRA_MODEL_CODE=
 check_compatibility > /dev/null
 assert_eq 1 $QUIT_CALLS "check_compatibility (unknown model): quits once"
 
+# is_supported_firmware: the two Kobra S1 builds called 2.7.3.7 report different versions (#340)
+KOBRA_MODEL_CODE=KS1
+KOBRA_VERSION=2.7.3.5
+assert_eq 1 "$(is_supported_firmware)" "is_supported_firmware: KS1 2.7.3.5"
+KOBRA_VERSION=2.7.3.7
+assert_eq 1 "$(is_supported_firmware)" "is_supported_firmware: KS1 2.7.3.7"
+KOBRA_VERSION=9.9.9.9
+assert_eq 0 "$(is_supported_firmware)" "is_supported_firmware: KS1 unknown version"
+
 rm -rf $WORK
 finish

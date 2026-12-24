@@ -227,7 +227,8 @@ def patch_K3SysUi(binaryPath, modelCode, version):
         buttonCallback = k3sysui.symbols['_ZZN10MainWindow21AcSettingDeviceUiInitEvENKUlRK11QModelIndexE0_clES2_']
         # Anycubic and the firmware archive call this build 2.7.3.7, but its
         # version file, which ends up in /useremain/dev/version and so in
-        # KOBRA_VERSION, says 2.7.3.5.
+        # KOBRA_VERSION, says 2.7.3.5. A later build does report 2.7.3.7 and
+        # has a different gkapi (#340), so it needs patches of its own.
         # Read off the jump table, same layout as 2.7.2.7: callback at 0x17c9a4,
         # dispatch (cmp r3,#4 / addls pc,pc,r3,lsl#2) at +0x48, entry 3 (Service
         # Support) branches to 0x17cca0 (+0x2fc). That case body is the usual
@@ -235,6 +236,14 @@ def patch_K3SysUi(binaryPath, modelCode, version):
         # switch epilogue, which is the return address.
         patchJumpAddress = 0x17cca0
         patchReturnAddress = 0x17cd90
+        s1CaseAlreadySelected = True
+    elif modelCode == 'KS1' and version == '2.7.3.7':
+        buttonCallback = k3sysui.symbols['_ZZN10MainWindow21AcSettingDeviceUiInitEvENKUlRK11QModelIndexE0_clES2_']
+        # The later build that does report 2.7.3.7 (#340). The callback moved to
+        # 0x17d404 but is instruction for instruction the one of 2.7.3.5: case
+        # body at +0x2fc, shared switch epilogue at +0x3ec.
+        patchJumpAddress = 0x17d700
+        patchReturnAddress = 0x17d7f0
         s1CaseAlreadySelected = True
 
     elif modelCode == 'KS1M' and version == '2.1.6':
