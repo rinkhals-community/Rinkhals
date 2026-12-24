@@ -97,6 +97,9 @@ touch /useremain/rinkhals/.disable-rinkhals
 VERIFIED_FIRMWARE=$(is_supported_firmware)
 if [ "$VERIFIED_FIRMWARE" != "1" ] && [ ! -f /mnt/udisk/.enable-rinkhals ] && [ ! -f /useremain/rinkhals/.enable-rinkhals ]; then
     log "Unsupported firmware version, use .enable-rinkhals file to force startup"
+    # The log above is in /tmp and gone after a reboot, while .disable-rinkhals stays. Leave the reason
+    # in the log start-rinkhals.sh writes, which is kept and part of every debug bundle (#340)
+    echo "$(date): Rinkhals $RINKHALS_VERSION doesn't support $KOBRA_MODEL_CODE firmware $KOBRA_VERSION, disabling it. Use a .enable-rinkhals file to force startup" >> /useremain/rinkhals/rinkhals.log
     exit 1
 fi
 
@@ -338,6 +341,8 @@ for TARGET in $TARGETS; do
         fi
 
         swap_in_patched_binary /userdata/app/gk $TARGET
+    else
+        log "/!\ No $TARGET patch for $KOBRA_MODEL_CODE $KOBRA_VERSION, starting it without the Rinkhals patch"
     fi
 done
 
