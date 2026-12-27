@@ -146,7 +146,7 @@ def patch_K3SysUi(binaryPath, modelCode, version):
         buttonCallback = k3sysui.symbols['_ZZN10MainWindow19AcSettingPageUiInitEvENKUlvE_clEv']
         patchJumpAddress = 0x1076ec
         patchReturnAddress = 0x10772c
-    elif modelCode == 'K3M' and version == '2.5.3.4':
+    elif (modelCode == 'K3M' and version == '2.5.3.4') or (modelCode == 'K3MV2' and version == '1.0.5.2'):
         buttonCallback = k3sysui.symbols['_ZZN10MainWindow19AcSettingPageUiInitEvENKUlvE_clEv']
         patchJumpAddress = 0x109128
         patchReturnAddress = 0x109168
@@ -363,7 +363,7 @@ def patch_K3SysUi(binaryPath, modelCode, version):
     osSleep = k3sysui.symbols['_ZN8GobalVar7OsSleepEi']
     acDisplayWaitHandler = k3sysui.symbols['_ZN10MainWindow20AcDisplayWaitHandlerEhh']
     
-    if modelCode == 'K3' or modelCode == 'K3M' or modelCode == 'K3V2':
+    if modelCode == 'K3' or modelCode == 'K3M' or modelCode == 'K3V2' or modelCode == 'K3MV2':
         acDisplayWaitHide = k3sysui.symbols['_ZN10MainWindow17AcDisplayWaitHideEv']
     elif modelCode == 'KS1' or modelCode == 'KS1M':
         acDisplayWaitHide = k3sysui.symbols['_ZN10MainWindow17AcDisplayWaitHideEh']
