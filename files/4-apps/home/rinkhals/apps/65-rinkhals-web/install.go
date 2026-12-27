@@ -842,7 +842,7 @@ func lookupSWUPassword(model string) string {
 		return "U2FsdGVkX19deTfqpXHZnB5GeyQ/dtlbHjkUnwgCi+w="
 	case "KS1", "KS1M":
 		return "U2FsdGVkX1+lG6cHmshPLI/LaQr9cZCjA8HZt6Y8qmbB7riY"
-	case "K3M":
+	case "K3M", "K3MV2":
 		return "4DKXtEGStWHpPgZm8Xna9qluzAI8VJzpOsEIgd8brTLiXs8fLSu3vRx8o7fMf4h6"
 	}
 	return ""

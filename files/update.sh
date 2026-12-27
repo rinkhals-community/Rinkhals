@@ -45,7 +45,7 @@ progress() {
             ERR_X_OFF=""
             ERR_Y_OFF="-29"
             ;;
-        K3M)
+        K3M|K3MV2)
             SCL=".25"
             TRANS="transpose=2"
             X_OFF="(W-(W/6.8)-(128*${SCL}))"

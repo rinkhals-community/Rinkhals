@@ -37,7 +37,7 @@ start() {
             # Average CPU is 15-20% with 3 FPS
             FPS=3
             ;;
-        K3M)
+        K3M|K3MV2)
             ROTATION=90
             MIN_X=25
             MAX_X=460

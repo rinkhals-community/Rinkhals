@@ -19,7 +19,7 @@ OPTIONAL_MACROS = {"MOVE_HEAT_POS", "TO_THROW_POSITION", "WIPE_ENTER", "WIPE_NOZ
 
 CASES = [
     ("KS1", KS1_2727), ("KS1M", KS1M_2721), ("K3", K3_FAMILY),
-    ("K3M", K3_FAMILY), ("K3V2", K3_FAMILY), ("K2P", K2P),
+    ("K3M", K3_FAMILY), ("K3V2", K3_FAMILY), ("K3MV2", K3_FAMILY), ("K2P", K2P),
 ]
 
 
@@ -112,7 +112,7 @@ class BedMeshCalibrateScriptTests(unittest.TestCase):
     # --- other models keep what they had ---------------------------------------
 
     def test_k3_family_keeps_move_heat_pos_and_no_s1_wipe_moves(self):
-        for model in ("K3", "K3M", "K3V2"):
+        for model in ("K3", "K3M", "K3V2", "K3MV2"):
             with self.subTest(model=model):
                 script = self.script(model, K3_FAMILY)
                 self.assertIn("MOVE_HEAT_POS", script)

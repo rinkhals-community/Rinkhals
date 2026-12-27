@@ -27,6 +27,10 @@ jobs:
         username: ${{ github.actor }}
         password: ${{ secrets.GITHUB_TOKEN }}
 
+    # Image names must be lowercase, and a fork owner's name may not be
+    - name: Set cache image name
+      run: echo "CACHE_REF=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/rinkhals:buildcache" >> "$GITHUB_ENV"
+
     - name: Build and export
       uses: docker/build-push-action@v7
       with:
@@ -34,8 +38,8 @@ jobs:
         context: .
         build-args: version=${{ github.sha }}
         outputs: type=local,dest=./build/dist
-        cache-from: type=registry,ref=ghcr.io/${{ github.repository_owner }}/rinkhals:buildcache
-        cache-to: type=registry,ref=ghcr.io/${{ github.repository_owner }}/rinkhals:buildcache,mode=max
+        cache-from: type=registry,ref=${{ env.CACHE_REF }}
+        cache-to: type=registry,ref=${{ env.CACHE_REF }},mode=max,ignore-error=true
 
     - name: Upload artifact for K2P, K3
       uses: actions/upload-artifact@v7
