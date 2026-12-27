@@ -126,5 +126,24 @@ if ! grep -q "^import errno$" "$FILE_MANAGER" ||
 	exit 1
 fi
 
+# List folders on a worker thread instead of Moonraker's event loop (#276).
+# Listing checks every file in the folder (exists, resolve, stat, file or
+# folder) and on these printers that costs about 10 ms per file, so a G-code
+# folder with a few hundred files froze Moonraker for several seconds each
+# time Mainsail or Fluidd opened it, long enough for its watchdog to log
+# "EVENT LOOP BLOCKED". Moonraker already runs deletes and zip work through
+# run_in_thread the same way. The full file list (/server/files/list) walks
+# the whole tree and gets the same treatment.
+if [ -f "$FILE_MANAGER" ] && ! grep -q "self._list_directory, dir_path, root, is_extended)" "$FILE_MANAGER"; then
+	perl -0pi -e 's/            dir_info = self\._list_directory\(dir_path, root, is_extended\)/            dir_info = await self.event_loop.run_in_thread(\n                self._list_directory, dir_path, root, is_extended)/' "$FILE_MANAGER"
+	perl -0pi -e 's/        flist = self\.get_file_list\(root, list_format=True\)\n        return cast/        flist = await self.event_loop.run_in_thread(\n            self.get_file_list, root, True)\n        return cast/' "$FILE_MANAGER"
+fi
+
+if ! grep -q "self._list_directory, dir_path, root, is_extended)" "$FILE_MANAGER" ||
+   ! grep -q "self.get_file_list, root, True)" "$FILE_MANAGER"; then
+	echo "ERROR: Moonraker threaded directory listing patch did not apply - did upstream file_manager.py change?" >&2
+	exit 1
+fi
+
 VERSION=$(echo $MOONRAKER_COMMIT | cut -c1-7)
 sed -i "s/\"version\": *\"[^\"]*\"/\"version\": \"${VERSION}\"/" $MOONRAKER_DIRECTORY/app.json

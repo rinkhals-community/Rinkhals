@@ -1,4 +1,6 @@
 import os
+import threading
+from typing import Callable
 import lvgl as lv
 
 DEBUG_RENDERING = False
@@ -293,6 +295,9 @@ def button(parent):
             result_label.add_flag(lv.OBJ_FLAG.HIDDEN)
     result.set_text = set_text
 
+    # The text label, e.g. to spin an icon button's glyph on its own
+    result.label = result_label
+
     result.set_text('')
     result.set_icon('')
 
@@ -454,3 +459,115 @@ class lock:
         lv.lock()
     def __exit__(self, exc_type, exc_value, traceback):
         lv.unlock()
+
+class Spinner:
+    """Rotates an object around its centre, e.g. a refresh icon while loading.
+
+    start() and stop() must be called with the LVGL lock held. The rotation
+    runs on its own thread and takes the lock for each step."""
+
+    def __init__(self, obj: 'lv.obj', step: int = 150, interval: float = 0.05, pivot_offset_y: int = 0):
+        self.obj = obj
+        self.pivot_offset_y = pivot_offset_y  # Pixels, for content drawn off the box centre
+        self.step = step  # Tenths of a degree per tick
+        self.interval = interval
+        self._stop_event: 'threading.Event | None' = None
+
+    def start(self) -> None:
+        if self._stop_event:
+            return
+
+        # Pivot in pixels from the laid out size: a percentage pivot left the
+        # icon wobbling off its centre on the printer. LVGL turns pixel
+        # indices, so the centre of a w px box is pixel (w - 1) / 2: exact
+        # only for odd sizes, see busy_icon()
+        self.obj.update_layout()
+        self.obj.set_style_transform_pivot_x((self.obj.get_width() - 1) // 2, lv.STATE.DEFAULT)
+        self.obj.set_style_transform_pivot_y((self.obj.get_height() - 1) // 2 + self.pivot_offset_y, lv.STATE.DEFAULT)
+
+        # Each run gets its own event, so a stop() quickly followed by start()
+        # can't leave the old thread running alongside the new one
+        stop_event = threading.Event()
+        self._stop_event = stop_event
+
+        def run() -> None:
+            angle = 0
+            while not stop_event.wait(self.interval):
+                angle = (angle + self.step) % 3600
+                with lock():
+                    if stop_event.is_set():
+                        break
+                    self.obj.set_style_transform_rotation(angle, lv.STATE.DEFAULT)
+
+        threading.Thread(target=run, daemon=True).start()
+
+    def stop(self) -> None:
+        if not self._stop_event:
+            return
+
+        self._stop_event.set()
+        self._stop_event = None
+        self.obj.set_style_transform_rotation(0, lv.STATE.DEFAULT)
+
+class BusyIcon:
+    """A refresh icon that spins and can't be tapped while any job holds it.
+
+    Jobs take a hold with begin() and give it back with end(), both with the
+    LVGL lock held; the icon is busy from the first hold to the last release.
+    run() does both around a job and gives up its hold at the timeout, so a
+    hung job can't keep the icon busy."""
+
+    def __init__(self, button: 'lv.obj', spinner: 'Spinner'):
+        self.button = button
+        self.spinner = spinner
+        self._holds = 0
+
+    def begin(self) -> None:
+        self._holds += 1
+        if self._holds == 1:
+            self.button.set_state(lv.STATE.DISABLED, True)
+            self.spinner.start()
+
+    def end(self) -> None:
+        if self._holds == 0:
+            return
+        self._holds -= 1
+        if self._holds == 0:
+            self.spinner.stop()
+            self.button.set_state(lv.STATE.DISABLED, False)
+
+    def run(self, job: 'Callable[[], None]', timeout: 'float | None') -> bool:
+        """Runs job on a worker holding the icon. Returns False if it timed out.
+
+        Call without the LVGL lock held. A job that times out keeps running;
+        it must not touch the screen once the caller has moved on."""
+        with lock():
+            self.begin()
+
+        worker = threading.Thread(target=job, daemon=True)
+        worker.start()
+        worker.join(timeout)
+
+        with lock():
+            self.end()
+        return not worker.is_alive()
+
+
+_font_icon_odd = None
+
+def get_font_icon_odd():
+    """Icon font one pixel larger when its size is even. Material icons fill
+    a size x size box with the glyph centred in it, so only an odd size puts
+    that centre on a pixel a spinner can turn around without wobbling."""
+    global _font_icon_odd
+    if _font_icon_odd is None:
+        _font_icon_odd = lv.tiny_ttf_create_file(ASSETS_PATH + '/MaterialIcons-Regular.ttf', int(lv.dpx(32)) | 1)
+    return _font_icon_odd
+
+def busy_icon(button) -> BusyIcon:
+    """Busy indicator for an icon button: dims it and spins its glyph."""
+    button.label.set_style_text_font(get_font_icon_odd(), lv.STATE.DEFAULT)
+    # tiny_ttf makes the glyph box one row taller than the bitmap and anchors
+    # it at the bottom, so glyphs are drawn 1 px above the label's centre
+    # (measured on a KS1: 37 px refresh glyph ink on rows 5-29, centre 17)
+    return BusyIcon(button, Spinner(button.label, pivot_offset_y=-1))

@@ -6,7 +6,7 @@ toolchain go1.26.11
 
 require (
 	github.com/creack/pty v1.1.24
-	github.com/eclipse/paho.mqtt.golang v1.5.1
+	github.com/eclipse/paho.mqtt.golang v1.5.2
 	github.com/gorilla/websocket v1.5.4-0.20240701034025-d67f41855da4
 )
 

@@ -74,6 +74,32 @@ In Orca, you can add 4 filaments and they will be mapped with the 4 slots of the
 
 Later, if you need to print with only one filament, you’ll need to remove the other and keep only one before exporting gcode or printing.
 
+## Does Rinkhals feed filament from the ACE at print start?
+Yes, in one case: the touchscreen Color Match → Print flow does not load filament, so a print started after the ACE retracted would begin with an empty nozzle. Rinkhals fills that gap when all of these hold:
+
+- no ACE gate is loaded into the toolhead,
+- the file selects no tool itself (no `T0`, `T1`, ... or `MMU_CHANGE_TOOL`; the printer loads those at the first tool change),
+- a gate was picked with Color Match.
+
+It then waits until the nozzle target is at least 190 °C and the nozzle is within 10 °C of it, so it does not feed during bed probing, and sends `FEED_FILAMENT` for that gate. It gives up after 10 minutes, or as soon as the print stops or a gate gets loaded another way.
+
+Settings, under `[mmu_ace]` in `moonraker.custom.conf`:
+
+```ini
+[mmu_ace]
+auto_feed: True
+auto_feed_length: 80
+auto_feed_speed: 25
+```
+
+| Setting | Default | What it does |
+| --- | --- | --- |
+| `auto_feed` | `True` | `False` turns the auto-feed off and leaves all loading to the printer, for example if it ever feeds at the wrong moment. |
+| `auto_feed_length` | `80` | Millimetres to feed. Raise it for a longer tube between ACE and toolhead. Must be above 0. |
+| `auto_feed_speed` | `25` | Feed speed in mm/s. Must be above 0. |
+
+Reboot the printer after changing them. On the Kobra S1, do not restart only Moonraker; GoKlipper stops responding until the printer is power-cycled.
+
 ## After installing Rinkhals, the camera doesn't work in Anycubic apps
 
 The camera cannot work both in OctoApp / Mainsail / Fluidd and Anycubic apps at the same time.

@@ -59,6 +59,7 @@ Now here are some additional tools I built in Rinkhals to help those situations:
 
 - If Rinkhals doesn't start properly, it will disable itself. Next reboot you'll be back to stock firmware.
 - Rinkhals tries to detect if GoKlipper is stuck or crashes. In those cases it will disable itself.
+- If GoKlipper fails to start because of something in `printer.custom.cfg` (for example Moonraker's sample `SET_ACTIVE_SPOOL` macro, whose `|int` filter GoKlipper doesn't support), Rinkhals starts it once more without that file instead of disabling itself. It then writes the error to `printer.custom.cfg.error.txt` next to `printer.custom.cfg`, which you can open from Mainsail or Fluidd. Nothing in `printer.custom.cfg` is applied until you fix it and restart.
 - If Rinkhals is disabled, you can place a `.enable-rinkhals` file at the root of a USB drive, and reboot. It will force Rinkhals to try to start again, but it might crash and disable itself again.
 - You can have a `printer.custom.cfg` at the root of a USB drive. During startup, Rinkhals will copy and override the user customizations with the ones provided.
 - I provide multiple SWU tools to get SSH, restore the config and more: [https://github.com/rinkhals-community/Rinkhals/actions/workflows/build-swu-tools.yml](https://github.com/rinkhals-community/Rinkhals/actions/workflows/build-swu-tools.yml)

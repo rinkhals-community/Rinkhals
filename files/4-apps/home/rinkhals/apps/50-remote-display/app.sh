@@ -57,7 +57,11 @@ start() {
             ;;
     esac
 
-    drm-vncserver -n Rinkhals -t /dev/input/event0 -c $MIN_X,$MAX_X,$MIN_Y,$MAX_Y -r $ROTATION -F $FPS -w $APP_ROOT/novnc >> $RINKHALS_LOGS/app-drm-vncserver.log 2>&1 &
+    # The touchscreen isn't always event0 (#291): use the first input device that reports absolute positions
+    TOUCH_DEVICE=$(awk '/^H: Handlers=/ { h = ""; for (i = 2; i <= NF; i++) if ($i ~ /^(Handlers=)?event[0-9]+$/) { h = $i; sub(/^Handlers=/, "", h) } } /^B: ABS=/ && h != "" { print "/dev/input/" h; exit }' /proc/bus/input/devices 2>/dev/null)
+    [ -z "$TOUCH_DEVICE" ] && TOUCH_DEVICE=/dev/input/event0
+
+    drm-vncserver -n Rinkhals -t $TOUCH_DEVICE -c $MIN_X,$MAX_X,$MIN_Y,$MAX_Y -r $ROTATION -F $FPS -w $APP_ROOT/novnc >> $RINKHALS_LOGS/app-drm-vncserver.log 2>&1 &
     wait_for_port $VNC_PORT
     wait_for_port $WEB_PORT
 }

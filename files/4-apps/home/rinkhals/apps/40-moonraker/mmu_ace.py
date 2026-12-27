@@ -8,7 +8,6 @@ import filecmp
 import json
 import ast
 import logging
-import inspect
 import os
 import asyncio
 import shutil
@@ -16,6 +15,7 @@ import sys
 import time
 import traceback
 import tempfile
+import functools
 
 from collections import OrderedDict
 from dataclasses import dataclass, asdict
@@ -39,9 +39,18 @@ from typing import (
 
 # Import at runtime for actual use
 from ..common import WebRequest, APITransport, RequestType
+from .mmu_bypass import EXTRUDER_HINT, GATE_EDIT_HINT, NO_FILAMENT, FilamentInfo, MmuBypass, MmuBypassCommands, SpoolSource
 from .mmu_ace_spool_store import MmuAceSpoolStore
-from .mmu_ace_sku import SkuFormat, parse_sku_id_formats
-from .mmu_ace_spool_matcher import MmuAceSpoolMatcher, SpoolmanUnavailable
+from .mmu_ace_sku import SkuFormat, SkuIdSetting, parse_sku_id_formats
+from .mmu_ace_spool_matcher import MmuAceSpoolMatcher, SpoolAutoMatch
+from .mmu_ace_spoolman_client import (SpoolInfo, SpoolInfoTiming, SpoolmanClient,
+                                      SpoolmanUnavailable, filament_name)
+from .mmu_ace_tool_map import MmuAceToolMap, MmuAceToolMapCommands, gcode_int_arg
+from .mmu_ace_dryer import DEFAULT_DRYER_DURATION, MmuAceDryer, MmuDryerState, dryer_status_from_unit
+
+# Owned by the tool map; kept here under the names mmu_ace has always used.
+TOOL_GATE_UNKNOWN = MmuAceToolMap.TOOL_GATE_UNKNOWN
+TOOL_GATE_BYPASS = MmuAceToolMap.TOOL_GATE_BYPASS
 
 if TYPE_CHECKING:
     FlexCallback = Callable[..., Optional[Coroutine]]
@@ -79,6 +88,26 @@ class ActiveFilamentStatus:
     manufacturer: str = ""  # Alias for vendor (Fluidd might read this)
     material: str = ""
     color: str = ""
+    # Happy Hare 4.2's active_filament keys. HH publishes the bypass filament
+    # here (it has no gate-map row), and frontends are told to read it when
+    # gate == -2. Always present, so the field keeps one shape in both modes.
+    filament_name: str = ""
+    spool_id: int = -1
+    temperature: int = -1
+    td: Optional[float] = None
+
+    @classmethod
+    def of(cls, filament: FilamentInfo, empty: bool) -> "ActiveFilamentStatus":
+        return cls(
+            empty=empty,
+            vendor=filament.vendor,
+            manufacturer=filament.vendor,  # Same as vendor (alias for Fluidd compatibility)
+            material=filament.material,
+            color=filament.color,
+            filament_name=filament.filament_name,
+            spool_id=filament.spool_id,
+            temperature=filament.temperature,
+        )
 
 @dataclass
 class MmuEncoderStatus:
@@ -103,18 +132,15 @@ class MmuUnitStatus:
     filament_always_gripped: bool
     has_bypass: bool
     multi_gear: bool
+    # Any gate can be preloaded or ejected, not only the selected one: the ACE
+    # unwinds any slot. Fluidd 1.38 greys those actions out without it.
+    can_crossload: bool = True
     # Dryer Status
-    dryer_status: str = "stop"  # "stop", "drying", "heater_err"
+    dryer_status: str = MmuDryerState.STOP  # an MmuDryerState, or an unknown hub string as sent
     dryer_temp: int = 0
     dryer_target_temp: int = 0
     dryer_remaining: int = 0  # minutes
     dryer_humidity: int = 0
-
-@dataclass
-class MmuMachineStatus:
-    num_units: int
-    unit_0: MmuUnitStatus
-    unit_1: MmuUnitStatus
 
 @dataclass
 class MmuToolStatus:
@@ -177,9 +203,28 @@ class MmuStatus:
     grip: str
 
 @dataclass
+class MmuMachineStatus:
+    """One MmuUnitStatus per ACE, in unit order."""
+    units: List[MmuUnitStatus]
+
+    def to_json(self) -> Dict[str, Any]:
+        """Happy Hare's flat mmu_machine object: num_units plus unit_0..unit_{n-1}.
+        Fluidd and Mainsail loop to num_units and read each unit_<n> key, so the
+        count and the units share one object only here, on the way out."""
+        payload: Dict[str, Any] = {"num_units": len(self.units)}
+        for index, unit in enumerate(self.units):
+            payload[f"unit_{index}"] = asdict(unit)
+        return payload
+
+@dataclass
 class MmuAceStatus:
     mmu: MmuStatus
     mmu_machine: MmuMachineStatus
+
+    def to_json(self) -> Dict[str, Any]:
+        """The mmu and mmu_machine objects as Moonraker sends them to the web UIs.
+        Use this, not asdict(): asdict would send mmu_machine as {"units": [...]}."""
+        return {"mmu": asdict(self.mmu), "mmu_machine": self.mmu_machine.to_json()}
 
 # Happy Hare's settings macro. Mainsail's Tool Mapping dialog reads
 # automap_strategy from it with no fallback, so without it the dialog throws
@@ -191,6 +236,11 @@ MMU_SOFTWARE_VARS_OBJECT = "gcode_macro _MMU_SOFTWARE_VARS"
 MMU_SOFTWARE_VARS_STATUS = {
     MMU_SOFTWARE_VARS_OBJECT: {"automap_strategy": "none"},
 }
+
+# After the ACE comes back, re-read the hub at these delays (seconds from the
+# reconnect) instead of waiting for GoKlipper to push the settled slots. See
+# MmuAceController._resync_after_reconnect.
+RECONNECT_RESYNC_DELAYS_S = (3.0, 10.0)
 
 GATE_UNKNOWN = -1
 GATE_EMPTY = 0
@@ -252,9 +302,6 @@ class MmuAcePrintState(Enum):
     PAUSED = 'paused'
 
 UNIT_UNKNOWN = -1
-
-TOOL_GATE_UNKNOWN = -1
-TOOL_GATE_BYPASS = -2
 
 # Maximum tools for memory management (prevents unbounded list growth)
 MAX_TOOLS = 32  # Reasonable limit for multi-material printing
@@ -368,21 +415,45 @@ class MmuAce:
     gate: int = TOOL_GATE_UNKNOWN
     tool: int = TOOL_GATE_UNKNOWN
     loaded_gate: int = TOOL_GATE_UNKNOWN  # Track which gate is physically loaded in extruder
-    ttg_map: List[int] = []
+    hub_reported_loaded: bool = False  # The hub has said what is loaded (current_filament) at least once
     num_toolchanges: int = 0
     last_tool: int = TOOL_GATE_UNKNOWN
     next_tool: int = TOOL_GATE_UNKNOWN
     operation: str = ""
     filament: MmuAceFilament = MmuAceFilament()
-    endless_spool_groups: List[int] = []
     action: str = ACTION_IDLE
 
+    def all_gates(self) -> List[MmuAceGate]:
+        """Every gate across all units, in global gate order (unit 0 gates first)."""
+        return [gate for unit in self.units for gate in unit.gates]
+
     def __init__(self):
-        self.units = [
-            MmuAceUnit(0, "ACE 1")
-        ]
+        # Empty until GoKlipper reports an ACE: with none connected the web UIs
+        # show only the bypass, not a made-up unit with empty gates.
+        self.units = []
 
         self.tools = []
+        self.tool_map = MmuAceToolMap()
+        # Per instance: the class-level default is one object every MmuAce
+        # would share, and its pos is written in place.
+        self.filament = MmuAceFilament()
+
+    # The tool map owns these; kept as attributes for every reader and writer.
+    @property
+    def ttg_map(self) -> List[int]:
+        return self.tool_map.ttg_map
+
+    @ttg_map.setter
+    def ttg_map(self, value: List[int]) -> None:
+        self.tool_map.ttg_map = value
+
+    @property
+    def endless_spool_groups(self) -> List[int]:
+        return self.tool_map.endless_spool_groups
+
+    @endless_spool_groups.setter
+    def endless_spool_groups(self, value: List[int]) -> None:
+        self.tool_map.endless_spool_groups = value
 
 class PrinterController:
     async def send_request(self, method: str, params: Dict[str, Any], default: Any = Sentinel.MISSING) -> Any:
@@ -560,11 +631,17 @@ class MmuAceController:
 
     printer: PrinterController
 
+    # How long what Spoolman said about a spool is trusted before it is asked again
+    # (a rename or recolour there reaches the gate within this), and how long a
+    # lookup that failed or found no such spool is left alone. The retry applies
+    # to the external spool's lookup too.
+    SPOOL_INFO_TTL_S = 600.0
+    SPOOL_INFO_RETRY_S = 60.0
 
     def __init__(self, server: Server, host: str | None,
                  spool_forget_after: float = MmuAceSpoolStore.DEFAULT_FORGET_AFTER_S,
-                 auto_match_mode: str = "off",
-                 sku_spool_id="off",
+                 auto_match_mode: str = SpoolAutoMatch.OFF,
+                 sku_spool_id=SkuIdSetting.OFF,
                  vendor_prefixes: Optional[dict] = None):
         self.server = server
         self.eventloop = self.server.get_event_loop()
@@ -574,6 +651,8 @@ class MmuAceController:
         # re-entered (via reinit()); without tracking, overlapping retry loops
         # would both poll query_objects for up to ~20s.
         self._plan_load_task: Optional[asyncio.Task] = None
+        # The hub re-read after a reconnect; a newer reconnect replaces it.
+        self._reconnect_resync_task: Optional[asyncio.Task] = None
         self._status_update_delay = 0.2  # 200ms debounce for rapid commands
         self._throttle_delay = 0.3  # 300ms minimum delay between updates (max 3/sec)
         self._pending_update = False  # Flag to track if update is needed
@@ -590,9 +669,16 @@ class MmuAceController:
         # The SKU format, with the user's vendor codes; shared with the matcher so
         # the gate display and the spool ID read agree on what a SKU is.
         self.sku_format = SkuFormat(vendor_prefixes)
-        self._matcher = MmuAceSpoolMatcher(server, auto_match_mode, sku_spool_id,
+        # Every request to Spoolman goes through this one client.
+        self.spoolman = SpoolmanClient(
+            server,
+            spawn=lambda coro: self._spawn(coro),
+            on_spool_info=lambda spool_id: self._on_spool_info(spool_id),
+            spool_info_timing=SpoolInfoTiming(ttl_s=self.SPOOL_INFO_TTL_S,
+                                              retry_s=self.SPOOL_INFO_RETRY_S),
+        )
+        self._matcher = MmuAceSpoolMatcher(self.spoolman, auto_match_mode, sku_spool_id,
                                            self.sku_format)
-        self._matcher.on_spool = self._note_spoolman_spool
         self._auto_match_inflight: set = set()
         # The spool each gate was last matched against, so a gate is only asked
         # about when what is in it changes. See _maybe_auto_match.
@@ -614,14 +700,8 @@ class MmuAceController:
         self._recheck_task = None
         self._recheck_at: Optional[float] = None
         self._sleep = asyncio.sleep
-
-        # What Spoolman says about each spool a gate is bound to, by spool ID:
-        # vendor and filament name, which fill in what the SKU parse could not name
-        # (see _apply_spoolman_info). _spool_info_failed_at rate-limits a lookup
-        # that failed or found nothing, so a gate cannot cost a request per poll.
-        self._spool_info: dict = {}
-        self._spool_info_inflight: set = set()
-        self._spool_info_failed_at: dict = {}
+        # Set by close() at Moonraker shutdown: nothing new is started after it.
+        self._closed = False
 
         # Strong references to fire-and-forget tasks: asyncio keeps only a weak
         # one, so a task nobody holds can be collected part-way through. That bit
@@ -644,6 +724,7 @@ class MmuAceController:
             self.printer = RemotePrinterController(self.server, host)
 
         self._last_gate_fingerprint: str = ""
+        self._ace_sensors_announced = False
         # Last temperature message logged per (unit_id, gate_index), used to
         # log gate temperatures only when they change (issue #130).
         self._last_gate_temp_log: Dict[tuple, Optional[str]] = {}
@@ -653,9 +734,26 @@ class MmuAceController:
         # since that cache lives on the patcher, not the controller.
         self._on_ace_disabled: Optional[Callable[[], None]] = None
 
+        # The external spool, shown as the bypass gate while no ACE is connected
+        # (mmu_bypass.py). Callables are late-bound: tests and the patcher
+        # replace these after construction.
+        self.bypass = MmuBypass(
+            spools=SpoolSource(
+                active_spool_id=lambda: self.spoolman.active_spool_id,
+                in_ace=lambda spool_id: self._spool_in_ace(spool_id),
+                take_from_ace=lambda spool_id: self._take_spool_from_ace(spool_id),
+                clear_active=lambda: self._deactivate_spoolman(),
+                fetch=lambda spool_id: self._fetch_filament(spool_id),
+            ),
+            spawn=lambda coro: self._spawn(coro),
+            push_status=lambda: self._handle_status_update(force=True),
+            reset_status_cache=lambda: self._on_ace_disabled and self._on_ace_disabled(),
+            retry_s=self.SPOOL_INFO_RETRY_S,
+        )
+
         # Start periodic cache cleanup task (runs every 60 seconds)
         # Removes expired temperature cache entries to prevent slow memory leak
-        asyncio.create_task(self._periodic_cache_cleanup())
+        self._cache_cleanup_task = asyncio.create_task(self._periodic_cache_cleanup())
 
         # Reading the store is async and __init__ is not, so it runs as a task.
         # Assignments land a moment after startup and are picked up by the first
@@ -692,7 +790,8 @@ class MmuAceController:
             logging.info(f"ACE remains disabled: {reason}")
 
         self.ace.enabled = False
-        self.ace.units = [MmuAceUnit(0, "ACE 1")]
+        self._ace_sensors_announced = False
+        self.ace.units = []
         self.ace.tools = []
         self.ace.ttg_map = []
         self._invalidate_gate_cache()
@@ -701,6 +800,59 @@ class MmuAceController:
 
         if self._on_ace_disabled is not None:
             self._on_ace_disabled()
+
+    def _spool_in_ace(self, spool_id: int) -> bool:
+        """True when an ACE gate is assigned this spool, live or remembered.
+
+        Loading a gate makes its spool Spoolman's active spool, so with the ACE
+        off the active spool is often just the last ACE roll. The remembered
+        assignments survive a restart, which an in-memory note would not. A
+        roll moved from the ACE to the external holder leaves its gate once
+        picked in Spoolman with no ACE connected (_take_spool_from_ace).
+        """
+        return bool(self._ace_gates_holding(spool_id))
+
+    def _ace_gates_holding(self, spool_id: int) -> list[int]:
+        """The ACE gates assigned this spool, live or remembered."""
+        gates = {g for g, s in self._manual_spool_overrides.items() if s == spool_id}
+        gates.update(g for g, entry in self._spool_store.entries.items()
+                     if entry.get("spool_id") == spool_id)
+        return sorted(gates)
+
+    def _deactivate_spoolman(self):
+        """Clear Spoolman's active spool, if there is a Spoolman."""
+        if not self.spoolman.configured:
+            return
+        logging.info("[mmu_ace] Feed switched between the ACE and the external spool: "
+                     "Spoolman active spool cleared")
+        result = self.spoolman.send_active_spool(None)
+        if result is not None:
+            async def wait_for_it():
+                await result
+            self._spawn(wait_for_it())
+
+    def _take_spool_from_ace(self, spool_id: int):
+        """A spool picked for the external spool leaves its ACE gate.
+
+        The same move as assigning it to another gate (_remember_spool_assignment):
+        one roll is in one place. Nothing is deactivated, since the pick that
+        moved it is Spoolman's active spool now.
+        """
+        for gate_index in self._ace_gates_holding(spool_id):
+            logging.warning(f"[mmu_ace] Spool {spool_id} moved from gate {gate_index} to the "
+                            "external spool, clearing the gate assignment")
+            self._forget_spool_assignment(gate_index)
+            gate_lookup = self._get_gate_by_index(gate_index)
+            if gate_lookup:
+                gate_lookup[1].spool_id = 0
+
+    async def _fetch_filament(self, spool_id: int) -> Optional[FilamentInfo]:
+        """A Spoolman spool as a FilamentInfo, named the way the ACE gates are;
+        None when Spoolman has no such spool."""
+        spool = await self.spoolman.get_spool(spool_id)
+        if spool is None:
+            return None
+        return FilamentInfo.from_spool(spool, SpoolInfo.from_spool, filament_name)
 
     def _handle_status_update(self, force: bool = False, throttle: bool = False):
         """Send status update notification with debouncing or throttling.
@@ -725,18 +877,14 @@ class MmuAceController:
 
             # If no task is running, start throttle timer
             if self._status_update_task is None or self._status_update_task.done():
-                self._status_update_task = self.eventloop.create_task(
-                    self._throttled_status_update()
-                )
+                self._status_update_task = self._spawn(self._throttled_status_update())
             # If task is already running, it will pick up the pending flag
         else:
             # Debounce: cancel previous task and schedule new one
             if self._status_update_task is not None and not self._status_update_task.done():
                 self._status_update_task.cancel()
 
-            self._status_update_task = self.eventloop.create_task(
-                self._debounced_status_update()
-            )
+            self._status_update_task = self._spawn(self._debounced_status_update())
 
     async def _throttled_status_update(self):
         """Throttled status update - sends at most every 300ms with cleanup"""
@@ -778,7 +926,7 @@ class MmuAceController:
         """Send full status update"""
         try:
             status = self.get_status()
-            self.server.send_event("mmu_ace:status_update", asdict(status))
+            self.server.send_event("mmu_ace:status_update", status.to_json())
             self._last_status_update = time.time()
         except Exception as e:
             logging.error(f"Error sending status update: {e}")
@@ -815,6 +963,24 @@ class MmuAceController:
 
         return None
 
+    def _announce_ace_sensors(self, unit):
+        # Moonraker's data store reads heaters.available_sensors once, at
+        # klippy_ready, which is before the ACE reports its temperature. Ask it
+        # to read the list again now that a temperature exists. Once per ACE
+        # load: set_ace() and _disable_ace() clear the flag.
+        if self._ace_sensors_announced or getattr(unit, "temp", None) is None:
+            return
+        store = self.server.lookup_component("data_store", None)
+        init = getattr(store, "_init_sensors", None)
+        self._ace_sensors_announced = True
+        if init is None:
+            logging.warning(
+                "mmu_ace: Moonraker data_store has no _init_sensors; "
+                "ACE temperature will not be graphed until Moonraker restarts"
+            )
+            return
+        self._spawn(init())
+
     def _invalidate_gate_cache(self):
         """Invalidate gate lookup cache when units change."""
         self._gate_lookup_cache.clear()
@@ -849,30 +1015,9 @@ class MmuAceController:
             except Exception as e:
                 logging.error(f"Cache cleanup failed: {e}")
 
-    def _send_fast_update(self):
-        """Send full status update immediately (no throttling for fast path)"""
-        try:
-            # Send complete status for Fluidd compatibility, but immediately
-            status = self.get_status()
-            self.server.send_event("mmu_ace:status_update", asdict(status))
-            self._last_fast_update = time.time()
-            logging.info(f"Fast update sent: gate={self.ace.gate}, tool={self.ace.tool}")
-        except Exception as e:
-            logging.error(f"Error sending fast update: {e}")
-
-    async def _fast_update_cooldown_handler(self):
-        """Wait for cooldown period, then send full status update"""
-        try:
-            await asyncio.sleep(self._fast_update_cooldown)
-            # After cooldown, send full update
-            self._send_status_update()
-            logging.info("Fast path cooldown complete, full status sent")
-        except asyncio.CancelledError:
-            # Another fast update came in, this is fine
-            pass
-
     def set_ace(self, ace: MmuAce):
         self.ace = ace
+        self._ace_sensors_announced = False
         self._handle_status_update(force=True)
 
         # Cancel a retry loop left over from an earlier set_ace()/reinit() call
@@ -880,7 +1025,7 @@ class MmuAceController:
         if self._plan_load_task is not None and not self._plan_load_task.done():
             logging.info("set_ace: cancelling stale _plan_load_ace task")
             self._plan_load_task.cancel()
-        self._plan_load_task = self.eventloop.create_task(self._plan_load_ace())
+        self._plan_load_task = self._spawn(self._plan_load_ace())
 
     async def _plan_load_ace(self, retry=10, delay=2):
         for _ in range(retry):
@@ -909,6 +1054,10 @@ class MmuAceController:
                 result = await klippy_apis.query_objects({ "filament_hub": None })
                 if not self._has_filament_hub_data(result):
                     self._disable_ace("ACE not connected at startup — will re-enable on reconnect")
+                    # The same answer says whether the external spool is in use;
+                    # later updates only carry changes, so read it now.
+                    if isinstance(result, dict) and self.bypass.update(result.get("filament_hub"), self.ace.enabled):
+                        self._handle_status_update(force=True)
                     try:
                         await self.printer.subscribe_objects(
                             {"filament_hub": None},
@@ -983,6 +1132,8 @@ class MmuAceController:
 
         if not self._has_filament_hub_data(result):
             self._disable_ace("filament_hub missing from subscription response")
+            if isinstance(result, dict) and self.bypass.update(result.get("filament_hub"), self.ace.enabled):
+                self._handle_status_update(force=True)
             return
 
         logging.debug(f"mmu ace status subscribe: {result}")
@@ -1023,6 +1174,41 @@ class MmuAceController:
 
         self._set_ace_status(filament_hub)
 
+    async def _resync_after_reconnect(self, delays=RECONNECT_RESYNC_DELAYS_S):
+        """Re-read the hub a few times after the ACE comes back.
+
+        On power-up the ACE reports every slot "empty" (SKU already read) and only
+        about a second later "ready". GoKlipper does not always push that second
+        state: on a Kobra S1 booted with the ACE off, mmu stayed on the empty first
+        push for minutes while a hub query showed all slots ready, so no gate was
+        loadable and no remembered Spoolman spool was restored. A fresh query goes
+        through the same path as a push, so it rebuilds the gates and restores or
+        matches spools exactly as a boot with the ACE on does.
+
+        Only queries: the filament_hub subscription made at startup is still in
+        place, and subscribing again would register the callback a second time.
+        """
+        for delay in delays:
+            await asyncio.sleep(delay)
+            if not self.ace.enabled:
+                return
+            try:
+                result = await self.printer.query_objects({"filament_hub": None})
+            except Exception as e:
+                logging.warning(f"[mmu_ace] Re-reading the ACE after reconnect failed: {e}")
+                continue
+            # A disconnect pushed while the query was in flight wins over its older answer,
+            # which would otherwise re-enable the ACE with stale gates
+            if not self.ace.enabled:
+                return
+            if not self._has_filament_hub_data(result):
+                # Gone again. The push path disables it; nothing to rebuild here.
+                return
+            before = self._last_gate_fingerprint
+            await self._handle_mmu_ace_status_update({"filament_hub": result["filament_hub"]}, 0.0)
+            if self._last_gate_fingerprint != before:
+                logging.info("[mmu_ace] ACE slots updated after reconnect")
+
     async def _handle_mmu_ace_status_update(self, status: Dict[str, Any], _: float):
         if "filament_hub" in status:
             filament_hub = status["filament_hub"]
@@ -1033,11 +1219,15 @@ class MmuAceController:
                 return
 
             if "filament_hubs" not in filament_hub:
-                # Partial update: filament_hubs unchanged, only current_filament may have changed
+                # Partial update: filament_hubs unchanged. current_filament or the
+                # external-spool fields (ext_spool, filament_present) may have changed.
+                external_changed = self.bypass.update(filament_hub, self.ace.enabled)
                 current_filament = filament_hub.get("current_filament")
 
                 if current_filament is not None:
                     self._sync_loaded_gate_from_current_filament(current_filament)
+                    self._handle_status_update(force=True)
+                elif external_changed:
                     self._handle_status_update(force=True)
                 else:
                     logging.debug(
@@ -1054,6 +1244,8 @@ class MmuAceController:
                 # subscription callback handles re-enable automatically.
                 if self.ace.enabled:
                     self._disable_ace("ACE cable disconnected (filament_hubs=null)")
+                if self.bypass.update(filament_hub, self.ace.enabled):
+                    self._handle_status_update(force=True)
                 return
 
             # Fetch temperature info for all gates with material
@@ -1152,6 +1344,7 @@ class MmuAceController:
 
         if current_filament is None:
             return
+        self.ace.hub_reported_loaded = True
 
         if current_filament == "":
             if self.ace.loaded_gate != TOOL_GATE_UNKNOWN or was_loaded:
@@ -1217,18 +1410,14 @@ class MmuAceController:
         outage must never propagate into the MMU component.
         """
         try:
-            spoolman = self.server.lookup_component("spoolman", None)
-            if spoolman is None:
+            if not self.spoolman.configured:
                 return
 
             spool_id = self._manual_spool_overrides.get(gate_index)
             if not spool_id or spool_id <= 0:
                 spool_id = None
 
-            # Synchronous at the pinned Moonraker commit, but cheap to tolerate both.
-            result = spoolman.set_active_spool(spool_id)
-            if inspect.isawaitable(result):
-                await result
+            await self.spoolman.set_active_spool(spool_id)
 
             if spool_id is None:
                 logging.info(f"Gate {gate_index} loaded: no Spoolman spool assigned, "
@@ -1267,6 +1456,7 @@ class MmuAceController:
             unit.status = hub["status"] if "status" in hub else None
             unit.temp = hub["temp"] if "temp" in hub else None
             unit.humidity = hub["humidity"] if "humidity" in hub else None
+            self._announce_ace_sensors(unit)
 
             if "dryer_status" in hub:
                 unit.dryer = hub["dryer_status"]
@@ -1366,16 +1556,17 @@ class MmuAceController:
         if ace.units and not ace.enabled:
             logging.info("[mmu_ace] ACE reconnected — re-enabling")
             ace.enabled = True
+            if self._reconnect_resync_task is not None and not self._reconnect_resync_task.done():
+                self._reconnect_resync_task.cancel()
+            self._reconnect_resync_task = self._spawn(self._resync_after_reconnect())
 
-        # Restore the previous tool-to-gate map if it still matches the
-        # current topology (same tool count, and every entry points at a gate
-        # that still exists). A custom mapping the user set via MMU_TTG_MAP
-        # therefore survives status polls, while an actual change in the
-        # number of gates (a unit added or removed) cleanly falls back to the
-        # 1:1 default that was just rebuilt above. See issue #49.
-        if (len(previous_ttg_map) == len(self.ace.ttg_map)
-                and all(0 <= gate_index < global_gate_index for gate_index in previous_ttg_map)):
-            self.ace.ttg_map = previous_ttg_map
+        # A connected ACE ends external spool mode, whatever ext_spool last said.
+        if self.bypass.update(filament_hub, ace.enabled):
+            self._last_gate_fingerprint = ""  # force the push below
+
+        # A custom map set via MMU_TTG_MAP survives the poll if it still fits
+        # the gates; a change in the gate count keeps the default (issue #49).
+        self.ace.tool_map.keep_if_fits(previous_ttg_map, global_gate_index)
 
         # Absent means "the hub did not say", not "nothing loaded". Defaulting to
         # "" made every full rebuild assert unloaded and undo what a partial update
@@ -1386,7 +1577,7 @@ class MmuAceController:
         # Every gate is in place now, so claims that ended this rebuild can be seen.
         self._release_unblocked_gates()
 
-        gates = [g for u in self.ace.units for g in u.gates]
+        gates = self.ace.all_gates()
         fingerprint = str([
             (g.index, g.spool_id, g.status, g.material, g.color)
             for g in gates
@@ -1417,13 +1608,13 @@ class MmuAceController:
         set its active spool, but never write gate-map data back into Spoolman's
         filament records, which is what "push" means in Happy Hare.
         """
-        if self.server.lookup_component("spoolman", None) is None:
+        if not self.spoolman.configured:
             return "off"
         return "readonly"
 
     def get_status(self) -> MmuAceStatus:
 
-        gates = [gate for gates in [unit.gates for unit in self.ace.units] for gate in gates]
+        gates = self.ace.all_gates()
         num_gates = len(gates)
         gate_status = [gate.status for gate in gates]
         gate_filament_name = [gate.filament_name if gate.filament_name else "" for gate in gates]
@@ -1447,9 +1638,7 @@ class MmuAceController:
             filament_pos = FILAMENT_POS_UNLOADED
 
         filament_name = "Unknown"
-        filament_vendor = ""
-        filament_material = ""
-        filament_color = ""
+        active = NO_FILAMENT
 
         # Set filament info based on currently selected gate
         if self.ace.gate >= 0 and self.ace.gate < len(gates):
@@ -1457,44 +1646,56 @@ class MmuAceController:
             if current_gate.status == GATE_AVAILABLE or current_gate.status == GATE_AVAILABLE_FROM_BUFFER:
                 # Gate has filament - show its info
                 filament_name = current_gate.filament_name if current_gate.filament_name else current_gate.material
-                filament_vendor = current_gate.vendor if hasattr(current_gate, 'vendor') and current_gate.vendor else ""
-                filament_material = current_gate.material if current_gate.material else ""
-                filament_color = rgba_to_hex(current_gate.color) if current_gate.color else "000000FF"
+                active = FilamentInfo(
+                    filament_name=filament_name or "",
+                    vendor=getattr(current_gate, "vendor", "") or "",
+                    material=current_gate.material or "",
+                    color=rgba_to_hex(current_gate.color) if current_gate.color else "000000FF",
+                    spool_id=current_gate.spool_id if current_gate.spool_id > 0 else -1,
+                    temperature=current_gate.temperature if current_gate.temperature > 0 else -1,
+                )
             elif current_gate.status == GATE_EMPTY:
                 # Gate is empty
                 filament_name = "Empty"
 
-        # Create active_filament status with proper structure
+        # No ACE, external spool in use: report it as the bypass gate. Both web
+        # UIs then show the panel enabled with Bypass selected, take the spool
+        # colour from Spoolman's active spool, and skip the tool-map step at
+        # print start. The ACE's own gate/tool state is left alone, so it is
+        # back as it was when the ACE reconnects.
+        external = self.bypass.in_use
+        gate = TOOL_GATE_BYPASS if external else self.ace.gate
+        tool = TOOL_GATE_BYPASS if external else self.ace.tool
+        if external:
+            loaded = self.bypass.filament_present
+            filament_pos = FILAMENT_POS_LOADED if loaded else FILAMENT_POS_UNLOADED
+            # Mainsail reads `filament` as Happy Hare's loaded state.
+            filament_name = "Loaded" if loaded else "Unloaded"
+            # Happy Hare 4.2 publishes the bypass filament in active_filament,
+            # whether or not it is loaded.
+            active = self.bypass.filament
+
         # empty is True if no filament loaded, False if loaded
-        active_filament_status = ActiveFilamentStatus(
-            empty=(filament_pos != FILAMENT_POS_LOADED),
-            vendor=filament_vendor,
-            manufacturer=filament_vendor,  # Same as vendor (alias for Fluidd compatibility)
-            material=filament_material,
-            color=filament_color
-        )
+        active_filament_status = ActiveFilamentStatus.of(active, empty=filament_pos != FILAMENT_POS_LOADED)
 
         # ACE has no encoder - return null to hide encoder UI completely
         # Fluidd expects null when no encoder is present, not a disabled encoder object
         encoder_status = None
 
-        # Ensure endless_spool_groups has correct length (Fluidd expects array with num_gates entries)
-        endless_spool_groups = self.ace.endless_spool_groups
-        if len(endless_spool_groups) != num_gates:
-            # Fill with zeros if empty or wrong length
-            endless_spool_groups = [0] * num_gates
+        # Fluidd expects one group per gate
+        endless_spool_groups = self.ace.tool_map.status_groups(num_gates)
 
         return MmuAceStatus(
             mmu = MmuStatus(
-                enabled = self.ace.enabled,
+                enabled = self.ace.enabled or external,
                 encoder = encoder_status,
                 num_gates = num_gates,
                 print_state = self.ace.print_state.value,
                 is_paused = self.ace.is_paused,
                 is_homed = self.ace.is_homed,
                 unit = self.ace.unit,
-                gate = self.ace.gate,
-                tool = self.ace.tool,
+                gate = gate,
+                tool = tool,
                 active_filament = active_filament_status,
                 num_toolchanges = self.ace.num_toolchanges,
                 last_tool = self.ace.last_tool,
@@ -1520,7 +1721,7 @@ class MmuAceController:
                 gate_vendor = gate_vendor,
                 slicer_tool_map = self.get_tools_status(),
                 action = self.ace.action,
-                has_bypass = False,
+                has_bypass = external,
                 sync_drive = False,
                 sync_feedback_enabled = False,
                 clog_detection_enabled = False,
@@ -1536,35 +1737,15 @@ class MmuAceController:
             mmu_machine = self.get_machine_status()
         )
 
-    def get_machine_status(self):
-        # Create dummy unit_1 if only 1 unit exists (Fluidd can't handle null)
-        dummy_unit = MmuUnitStatus(
-            name="",
-            vendor="",
-            version="",
-            num_gates=0,
-            first_gate=0,
-            selector_type="",
-            variable_rotation_distances=False,
-            variable_bowden_lengths=False,
-            require_bowden_move=False,
-            filament_always_gripped=False,
-            has_bypass=False,
-            multi_gear=False,
-            dryer_status="stop",
-            dryer_temp=0,
-            dryer_target_temp=0,
-            dryer_remaining=0,
-            dryer_humidity=0
-        )
+    def get_machine_status(self) -> MmuMachineStatus:
+        # One unit per ACE, no placeholders for unused slots: Fluidd and Mainsail
+        # loop to num_units. With no ACE connected units is empty and both show
+        # only the bypass.
+        return MmuMachineStatus(units=[
+            self.get_unit_status(unit, index) for index, unit in enumerate(self.ace.units)
+        ])
 
-        return MmuMachineStatus(
-            num_units = len(self.ace.units),
-            unit_0 = self.get_unit_status(self.ace.units[0], 0) if len(self.ace.units) >= 1 else dummy_unit,
-            unit_1 = self.get_unit_status(self.ace.units[1], 1) if len(self.ace.units) >= 2 else dummy_unit,
-        )
-
-    def get_unit_status(self, unit: MmuAceUnit, index: int):
+    def get_unit_status(self, unit: MmuAceUnit, index: int) -> MmuUnitStatus:
         status = MmuUnitStatus(
             name = unit.name,
             vendor = "Anycubic",
@@ -1576,13 +1757,15 @@ class MmuAceController:
             variable_bowden_lengths = False,
             require_bowden_move = False,
             filament_always_gripped = False,
-            has_bypass = False,
+            # Fluidd draws the bypass spool only when the unit and mmu both say so.
+            has_bypass = index == 0 and self.bypass.in_use,
             multi_gear = False,
         )
 
         # Add dryer status if available
         if hasattr(unit, 'dryer') and unit.dryer:
-            status.dryer_status = unit.dryer.get("status", "stop")
+            dryer = dryer_status_from_unit(unit)
+            status.dryer_status = dryer.status
             # GoKlipper reports the ACE temperature and humidity on the hub
             # itself (filament_hubs[i].temp / .humidity) and the remaining
             # time as dryer_status.remain_time, in seconds (duration is in
@@ -1591,10 +1774,9 @@ class MmuAceController:
             temp = getattr(unit, 'temp', None)
             humidity = getattr(unit, 'humidity', None)
             status.dryer_temp = temp if temp is not None else unit.dryer.get("temp", 0)
-            status.dryer_target_temp = unit.dryer.get("target_temp", 0)
-            remain_seconds = unit.dryer.get("remain_time")
+            status.dryer_target_temp = dryer.target_temp
             status.dryer_remaining = (
-                -(-int(remain_seconds) // 60) if remain_seconds is not None
+                dryer.remaining if dryer.remaining is not None
                 else unit.dryer.get("remaining_time", 0)
             )
             status.dryer_humidity = humidity if humidity is not None else unit.dryer.get("humidity", 0)
@@ -1605,8 +1787,9 @@ class MmuAceController:
         return MmuSlicerToolMapStatus([self.get_tool_status(tool_index, tool) for tool_index, tool in enumerate(self.ace.tools)])
 
     def get_tool_status(self, tool_index: int, tool: MmuAceTool):
-        # Get gate info from ttg_map
-        gate_index = self.ace.ttg_map[tool_index] if tool_index < len(self.ace.ttg_map) else -1
+        gate_index = self.ace.tool_map.gate_for_tool(tool_index)
+        if gate_index is None:
+            gate_index = -1
 
         # Find the gate using cached lookup
         gate = None
@@ -1824,11 +2007,38 @@ class MmuAceController:
                 global_index += 1
 
     def _spawn(self, coro):
-        """Run a coroutine in the background, keeping a reference until it ends."""
+        """Run a coroutine in the background, keeping a reference until it ends.
+
+        After close() nothing is started: a task cancelled at shutdown can still
+        reach here from its cleanup, and would otherwise re-arm what was stopped.
+        """
+        if self._closed:
+            coro.close()
+            return None
         task = self.eventloop.create_task(coro)
         self._background_tasks.add(task)
         task.add_done_callback(self._background_tasks.discard)
         return task
+
+    def close(self):
+        """Stop every task this controller started (Moonraker shutdown).
+
+        The recheck timer sleeps for minutes and the others loop or wait too;
+        left running they outlive the component, and a wake would ask a Spoolman
+        or Klippy that is already gone. _closed goes first, so a task's cleanup
+        cannot start new work while they are being cancelled.
+        """
+        self._closed = True
+        self._parked.clear()
+        self._recheck_task = None
+        self._recheck_at = None
+        # Every task but the cache cleanup is started through _spawn, so is in
+        # _background_tasks; the cleanup loop uses asyncio.create_task.
+        for task in list(self._background_tasks) + [self._cache_cleanup_task]:
+            if task is not None and not task.done():
+                task.cancel()
+        self._plan_load_task = None
+        self._status_update_task = None
 
     def _maybe_auto_match(self, gate_index: int, gate, sku: str):
         """Queue an unmapped gate for auto-assignment, if that is switched on.
@@ -1849,7 +2059,7 @@ class MmuAceController:
         """
         if not (self._matcher.enabled or self._matcher.sku_spool_id_enabled):
             return
-        if self.server.lookup_component("spoolman", None) is None:
+        if not self.spoolman.configured:
             # Auto-match is set in [mmu_ace], Spoolman in its own section, and
             # nothing ties them: matching on with no [spoolman] (or one that
             # failed to load) is a config state, not an outage. Say so once and
@@ -1890,7 +2100,7 @@ class MmuAceController:
         the hub changed. A later deadline leaves the timer alone; an earlier one
         replaces it.
         """
-        if not self._parked:
+        if not self._parked or self._closed:
             return
         due = min(parked.until for parked in self._parked.values())
         if self._recheck_task is not None and self._recheck_at is not None \
@@ -1932,7 +2142,7 @@ class MmuAceController:
     def _note_spoolman_answered(self):
         # Only what a request showed: a lookup can return without asking anything
         # (no material, a cached answer), which says nothing about an outage.
-        if not self._matcher.reachable:
+        if not self.spoolman.reachable:
             return
         if not self._spoolman_reachable:
             logging.info("[mmu_ace] auto-match: Spoolman is reachable again")
@@ -1953,6 +2163,9 @@ class MmuAceController:
         the answer to a gate that now holds another roll would attach the old
         tag's spool to the new roll's SKU, and that sticks: the store then agrees
         with the gate, so nothing ever looks swapped.
+
+        A clear (SPOOLID=-1) that landed meanwhile also ends the attempt: binding
+        the answer would re-apply exactly the mapping the user just rejected.
         """
         gate_lookup = self._get_gate_by_index(gate_index)
         if not gate_lookup:
@@ -1960,7 +2173,8 @@ class MmuAceController:
         gate = gate_lookup[1]
         if (gate.status == GATE_EMPTY
                 or gate_index in self._manual_spool_overrides
-                or self._matcher.identity(gate, gate.sku) != identity):
+                or self._matcher.identity(gate, gate.sku) != identity
+                or self._spool_store.cleared_by_user(gate_index, gate.sku)):
             return None
         return gate
 
@@ -2085,35 +2299,6 @@ class MmuAceController:
                     self._sync_spool_store(gate_index, gate_lookup[1], gate_lookup[1].sku)
 
 
-    # How long what Spoolman said about a spool is trusted before it is asked again
-    # (a rename or recolour there reaches the gate within this), and how long a
-    # lookup that failed or found no such spool is left alone.
-    SPOOL_INFO_TTL_S = 600.0
-    SPOOL_INFO_RETRY_S = 60.0
-
-    @staticmethod
-    def _read_spoolman_info(spool: dict) -> dict:
-        """The naming fields of a Spoolman spool; empty ones are None."""
-        filament = spool.get("filament") or {}
-        vendor = ((filament.get("vendor") or {}).get("name") or "").strip()
-        name = (filament.get("name") or "").strip()
-        return {"vendor": vendor or None, "name": name or None,
-                "fetched": time.monotonic()}
-
-    @staticmethod
-    def _spoolman_filament_name(vendor: str, name: str) -> str:
-        """Vendor and Spoolman's filament name, without repeating the vendor."""
-        if vendor and not name.casefold().startswith(vendor.casefold()):
-            return f"{vendor} {name}"
-        return name
-
-    def _note_spoolman_spool(self, spool: dict):
-        """Keep what a spool fetched for any reason says about itself."""
-        spool_id = spool.get("id")
-        if isinstance(spool_id, int) and spool_id > 0:
-            self._spool_info[spool_id] = self._read_spoolman_info(spool)
-            self._spool_info_failed_at.pop(spool_id, None)
-
     def _apply_spoolman_info(self, gate):
         """Fill in what the SKU parse could not name from the bound Spoolman spool.
 
@@ -2127,54 +2312,23 @@ class MmuAceController:
         spool_id = gate.spool_id
         if spool_id <= 0:
             return
-        info = self._spool_info.get(spool_id)
+        info = self.spoolman.spool_info.get(spool_id)
         if info:
             named_by_parse = bool(gate.vendor and gate.series)
-            if not gate.vendor and info["vendor"]:
-                gate.vendor = info["vendor"]
-            if not named_by_parse and info["name"]:
-                gate.filament_name = self._spoolman_filament_name(gate.vendor, info["name"])
-        self._ensure_spoolman_info(spool_id)
+            if not gate.vendor and info.vendor:
+                gate.vendor = info.vendor
+            if not named_by_parse and info.name:
+                gate.filament_name = filament_name(gate.vendor, info.name)
+        self.spoolman.ensure_spool_info(spool_id)
 
-    def _ensure_spoolman_info(self, spool_id: int):
-        if self.server.lookup_component("spoolman", None) is None:
-            return
-        now = time.monotonic()
-        info = self._spool_info.get(spool_id)
-        if info and now - info["fetched"] < self.SPOOL_INFO_TTL_S:
-            return
-        if spool_id in self._spool_info_inflight:
-            return
-        failed_at = self._spool_info_failed_at.get(spool_id)
-        if failed_at is not None and now - failed_at < self.SPOOL_INFO_RETRY_S:
-            return
-        self._spool_info_inflight.add(spool_id)
-        self._spawn(self._fetch_spoolman_info(spool_id))
+    def _on_spool_info(self, spool_id: int):
+        """Spoolman named a spool: redraw every gate holding it."""
+        for unit in self.ace.units:
+            for gate in unit.gates:
+                if gate.spool_id == spool_id:
+                    self._apply_spoolman_info(gate)
+        self._handle_status_update(force=True)
 
-    async def _fetch_spoolman_info(self, spool_id: int):
-        """Ask Spoolman about one spool, then redraw every gate holding it."""
-        try:
-            spool = await self._matcher.get_spool(spool_id)
-            if spool is None:
-                # Gone from Spoolman: back to the parse, and do not ask every poll.
-                self._spool_info.pop(spool_id, None)
-                self._spool_info_failed_at[spool_id] = time.monotonic()
-        except SpoolmanUnavailable as e:
-            self._spool_info_failed_at[spool_id] = time.monotonic()
-            logging.info(f"Spoolman spool {spool_id}: details unavailable ({e}); "
-                         "showing what the tag says")
-        except Exception as e:
-            self._spool_info_failed_at[spool_id] = time.monotonic()
-            logging.warning(f"[mmu_ace] Spoolman details for spool {spool_id} failed: {e}")
-        finally:
-            self._spool_info_inflight.discard(spool_id)
-
-        if spool_id in self._spool_info:
-            for unit in self.ace.units:
-                for gate in unit.gates:
-                    if gate.spool_id == spool_id:
-                        self._apply_spoolman_info(gate)
-            self._handle_status_update(force=True)
 
     def spool_display(self, gate) -> tuple:
         """(vendor, filament name) the Spoolman proxy reports for a gate's spool."""
@@ -2185,13 +2339,13 @@ class MmuAceController:
             parts.append(sku_info.get("color_name"))
         name = " ".join([p for p in parts if p])
 
-        info = self._spool_info.get(gate.spool_id) if gate.spool_id > 0 else None
+        info = self.spoolman.spool_info.get(gate.spool_id) if gate.spool_id > 0 else None
         if info:
             named_by_parse = bool(sku_info.get("vendor") and sku_info.get("series"))
-            if vendor in ("", "Unknown") and info["vendor"]:
-                vendor = info["vendor"]
-            if not named_by_parse and info["name"]:
-                name = self._spoolman_filament_name(vendor, info["name"])
+            if vendor in ("", "Unknown") and info.vendor:
+                vendor = info.vendor
+            if not named_by_parse and info.name:
+                name = filament_name(vendor, info.name)
         return vendor, name
 
     def _deactivate_if_loaded(self, gate_index: int):
@@ -2351,12 +2505,20 @@ class MmuAcePatcher:
     ace: MmuAce
     ace_controller: MmuAceController
     kobra: Kobra
-    _last_ttg_reset_time: float = 0.0
 
     def __init__(self, config: ConfigHelper):
         self.server = config.get_server()
         self.name = config.get_name()
         self.kobra = self.server.load_component(self.server.config, 'kobra')
+        # Dryer objects, commands and endpoints (mmu_ace_dryer.py). Temperature
+        # objects on by default; humidity off, since most hubs report none.
+        self.dryer = self._new_dryer(
+            temperature_sensor=config.getboolean("temperature_sensor", True),
+            humidity_sensor=config.getboolean("humidity_sensor", False),
+            # Minutes a dryer run lasts when a start does not give DURATION.
+            dryer_duration=config.getint("dryer_duration", DEFAULT_DRYER_DURATION),
+        )
+        self.kobra.register_status_patcher(self.dryer.add_to_heaters)
 
         host = config.get("host", None)
 
@@ -2371,11 +2533,12 @@ class MmuAcePatcher:
         # Auto-assign an unmapped gate from Spoolman: off (default), unique - only
         # when exactly one spool matches, or latest - break a tie by last_used.
         # Off by default because a wrong match is silent: the next print debits that spool.
-        auto_match_mode = config.get("spool_auto_match", "off").strip().lower()
-        if auto_match_mode not in MmuAceSpoolMatcher.MODES:
-            logging.warning(f"[mmu_ace] Unknown spool_auto_match '{auto_match_mode}', using 'off'. "
-                            f"Valid: {', '.join(MmuAceSpoolMatcher.MODES)}")
-            auto_match_mode = "off"
+        raw_auto_match = config.get("spool_auto_match", SpoolAutoMatch.OFF).strip().lower()
+        auto_match_mode = SpoolAutoMatch.parse(raw_auto_match)
+        if auto_match_mode != raw_auto_match:
+            logging.warning(f"[mmu_ace] Unknown spool_auto_match '{raw_auto_match}', "
+                            f"using '{SpoolAutoMatch.OFF}'. "
+                            f"Valid: {', '.join(SpoolAutoMatch)}")
 
         # Read the Spoolman ID off the tag: a comma-separated list of SKU formats
         # - openspool (OS-<id>, OpenCubic firmware), spoolkid_ac (SM<id>, SpoolKid's
@@ -2383,7 +2546,7 @@ class MmuAcePatcher:
         # wrote yourself) - or all, or off (default). Unknown names are skipped with
         # a warning. Stock Anycubic SKUs are never read, as their number is a
         # product code (#107).
-        sku_spool_id = parse_sku_id_formats(config.get("sku_spool_id", "off"))
+        sku_spool_id = parse_sku_id_formats(config.get("sku_spool_id", SkuIdSetting.OFF))
 
         # Vendor codes for anycubic_style SKUs you wrote yourself, e.g. "AT=Atomic,
         # T=Tinmorry". Only those SKUs carry a user vendor code; no other format uses it.
@@ -2398,6 +2561,15 @@ class MmuAcePatcher:
                                                sku_spool_id=sku_spool_id,
                                                vendor_prefixes=vendor_prefixes)
         self.ace_controller._on_ace_disabled = self._reset_mmu_status_cache
+        # The bypass follows Spoolman's active spool while the external spool is in use.
+        self.server.register_event_handler(
+            "spoolman:active_spool_set",
+            lambda data: self.ace_controller.bypass.on_active_spool_set((data or {}).get("spool_id")))
+        # Spoolman coming up after the printer: fetch the bypass spool again.
+        self.server.register_event_handler(
+            "spoolman:spoolman_status_changed",
+            lambda data: self.ace_controller.bypass.on_spoolman_status_changed(
+                bool((data or {}).get("spoolman_connected"))))
 
         # Tracks the single in-flight auto-feed poller (issue #464). patch_print_data
         # runs inside kobra.py's network retry loop, so without tracking, a retried
@@ -2417,9 +2589,8 @@ class MmuAcePatcher:
         # Spoolman emulation removed - causes system freeze
 
         # dryer control endpoints
-        self.server.register_endpoint("/server/filament_hub/start_drying", ['POST'], self._handle_start_drying)
-        self.server.register_endpoint("/server/filament_hub/stop_drying", ['POST'], self._handle_stop_drying)
-        self.server.register_endpoint("/server/filament_hub/set_fan_speed", ['POST'], self._handle_set_fan_speed)
+        for path, methods, handler in self.dryer.endpoints():
+            self.server.register_endpoint(path, methods, handler)
 
         # mmu status update notification
         self.server.register_notification("mmu_ace:status_update", "mmu_ace_status_update")
@@ -2457,24 +2628,22 @@ class MmuAcePatcher:
     def _gcode_handlers(self) -> Dict[str, FlexCallback]:
         """Commands handled here instead of being forwarded to GoKlipper."""
         return {
+            **self.bypass_commands.gcode_handlers(),
             "MMU_GATE_MAP": self._on_gcode_mmu_gate_map,
             "MMU_SET_SPOOL": self._on_gcode_mmu_set_spool,
-            "MMU_TTG_MAP": self._on_gcode_mmu_ttg_map,
-            "MMU_REMAP_TTG": self._on_gcode_mmu_remap_ttg,
-            "MMU_ENDLESS_SPOOL": self._on_gcode_mmu_endless_spool,
+            **self.tool_map_commands.gcode_handlers(),
             "MMU_SELECT": self._on_gcode_mmu_select,
             "MMU_SLICER_TOOL_MAP": self._on_gcode_mmu_slicer_tool_map,
             "MMU_LOAD": self._on_gcode_mmu_load,
             "MMU_UNLOAD": self._on_gcode_mmu_unload,
             "MMU_EJECT": self._on_gcode_mmu_eject,
+            "MMU_CHANGE_TOOL": self._on_gcode_mmu_change_tool,
             "MMU_HOME": self._on_gcode_mmu_home,
             "MMU_CHECK_GATE": self._on_gcode_mmu_check_gate,
             "MMU_CHECK_GATES": self._on_gcode_mmu_check_gates,
             "MMU_GATE_SKUS": self._on_gcode_mmu_gate_skus,
             "MMU_RECOVER": self._on_gcode_mmu_recover,
-            "MMU_DRYER_START": self._on_gcode_dryer_start,
-            "MMU_DRYER_STOP": self._on_gcode_dryer_stop,
-            "MMU_DRYER_FAN_SPEED": self._on_gcode_dryer_fan_speed,
+            **self.dryer.gcode_handlers(),
         }
 
     def register_gcode_handler(self, cmd, callback: FlexCallback):
@@ -2494,16 +2663,7 @@ class MmuAcePatcher:
 
     def _get_gcode_arg_int(self, name: str, args: dict[str, str | None], default: int = None) -> int:
         """Get integer argument from G-code"""
-        if name in args and args[name] is not None:
-            try:
-                return int(args[name])
-            except ValueError:
-                if default is not None:
-                    return default
-                raise ValueError(f"Invalid integer for {name}: {args[name]}")
-        if default is not None:
-            return default
-        raise ValueError(f"Required parameter {name} not found")
+        return gcode_int_arg(args, name, default)
 
     def _get_gcode_arg_float(self, name: str, args: dict[str, str | None], default: float = None) -> float:
         """Get float argument from G-code"""
@@ -2527,6 +2687,14 @@ class MmuAcePatcher:
         gate = self._get_gcode_arg_int("GATE", args, default=-1)
         bypass = self._get_gcode_arg_int("BYPASS", args, default=0)
 
+        if self._external_spool_in_use():
+            if bypass == 1:
+                # Already the only choice; nothing to change.
+                await self._send_gcode_response("MMU_SELECT: external spool (bypass) is selected")
+                return None
+            await self._refuse_on_external_spool("MMU_SELECT", hint="")
+            return None
+
         if bypass == 1:
             # ACE has no bypass - log warning
             logging.warning("MMU_SELECT BYPASS=1 not supported on ACE hardware")
@@ -2539,11 +2707,7 @@ class MmuAcePatcher:
                 self.ace.gate = gate
 
                 # Find tool that maps to this gate (reverse TTG lookup)
-                self.ace.tool = -1
-                for tool_idx, gate_idx in enumerate(self.ace.ttg_map):
-                    if gate_idx == gate:
-                        self.ace.tool = tool_idx
-                        break
+                self.ace.tool = self.ace.tool_map.tool_for_gate(gate)
 
                 # Set filament_pos to UNLOADED (selection is not loading, just preparation)
                 self.ace.filament.pos = FILAMENT_POS_UNLOADED
@@ -2554,8 +2718,9 @@ class MmuAcePatcher:
                 logging.error(f"Invalid gate {gate}, total gates: {num_gates}")
         elif tool >= 0:
             # Resolve tool to gate via TTG map
-            if tool < len(self.ace.ttg_map):
-                self.ace.gate = self.ace.ttg_map[tool]
+            mapped_gate = self.ace.tool_map.gate_for_tool(tool)
+            if mapped_gate is not None:
+                self.ace.gate = mapped_gate
                 self.ace.tool = tool
 
                 # Set filament_pos to UNLOADED (selection is not loading, just preparation)
@@ -2610,6 +2775,38 @@ class MmuAcePatcher:
             self.server.send_event("server:gcode_response", message)
         except Exception as e:
             logging.error(f"Failed to send gcode response: {e}")
+
+    @functools.cached_property
+    def tool_map_commands(self) -> MmuAceToolMapCommands:
+        """MMU_TTG_MAP, MMU_REMAP_TTG and MMU_ENDLESS_SPOOL (mmu_ace_tool_map.py).
+        Cached, as it keeps the reset cooldown; everything else is looked up
+        on each call, so a patcher made without __init__ has it too."""
+        return MmuAceToolMapCommands(
+            tool_map=lambda: self.ace.tool_map,
+            num_gates=lambda: sum(len(unit.gates) for unit in self.ace.units),
+            refuse=lambda command: self._refuse_on_external_spool(command, GATE_EDIT_HINT),
+            respond=lambda message: self._send_gcode_response(message),
+            map_changed=lambda ttg_map: self.ace_controller.update_ttg_map(ttg_map),
+            groups_changed=lambda: self.ace_controller._handle_status_update(force=False),
+            query_objects=lambda objects: self.ace_controller.printer.query_objects(objects),
+        )
+
+    @property
+    def bypass_commands(self) -> MmuBypassCommands:
+        """External spool answers (mmu_bypass.py). Built on each use, so a
+        patcher made without __init__ has it too."""
+        return MmuBypassCommands(in_use=self._external_spool_in_use,
+                                 respond=lambda message: self._send_gcode_response(message))
+
+    def _external_spool_in_use(self) -> bool:
+        """External spool mode (MmuBypass.in_use). False for a patcher made
+        without __init__, which has no controller."""
+        bypass = getattr(getattr(self, "ace_controller", None), "bypass", None)
+        return bypass is not None and bypass.in_use
+
+    async def _refuse_on_external_spool(self, command: str, hint: str = EXTRUDER_HINT) -> bool:
+        """True when the external spool is in use and the command was answered."""
+        return await self.bypass_commands.refuse(command, hint)
 
     async def _ensure_extruder_temp(self, gate: int, min_temp: int = 170) -> bool:
         """Ensure extruder is heated to proper temperature for filament operations.
@@ -2714,6 +2911,8 @@ class MmuAcePatcher:
         Automatically heats extruder to proper temperature for selected gate.
         If GATE not specified, uses currently selected gate from MMU_SELECT.
         """
+        if await self._refuse_on_external_spool("MMU_LOAD"):
+            return None
         gate = self._get_gcode_arg_int("GATE", args, -1)
         length = self._get_gcode_arg_float("LENGTH", args, default=100.0)
         speed = self._get_gcode_arg_float("SPEED", args, default=25.0)
@@ -2786,14 +2985,24 @@ class MmuAcePatcher:
         """Manual unload filament: MMU_UNLOAD [GATE=0] [LENGTH=100] [SPEED=20]
 
         Uses GoKlipper's UNWIND_FILAMENT or UNWIND_ALL_FILAMENT G-code command internally.
-        Automatically heats extruder to min_extrude_temp if needed.
-        If GATE not specified, uses UNWIND_ALL_FILAMENT to unload all gates.
+        Heats the extruder and resets the MMU state only when the unloaded gate is
+        the one loaded in the extruder; any other gate is just unwound.
+        If GATE not specified, unloads the loaded gate; only when no gate is known
+        to be loaded does it fall back to UNWIND_ALL_FILAMENT (all gates).
         """
+        if await self._refuse_on_external_spool("MMU_UNLOAD"):
+            return None
         gate = self._get_gcode_arg_int("GATE", args, -1)
         length = self._get_gcode_arg_float("LENGTH", args, default=100.0)
         speed = self._get_gcode_arg_float("SPEED", args, default=20.0)
 
-        # If no gate specified, use UNWIND_ALL_FILAMENT
+        # The panel's Unload sends no GATE=: unload what is in the extruder,
+        # as Happy Hare does, rather than unwinding every gate.
+        if gate < 0 and self.ace.loaded_gate >= 0:
+            logging.info(f"MMU_UNLOAD: No GATE parameter, unloading loaded gate {self.ace.loaded_gate}")
+            return await self._on_gcode_mmu_unload({**args, "GATE": str(self.ace.loaded_gate)}, delegate)
+
+        # If no gate specified and none is known to be loaded, use UNWIND_ALL_FILAMENT
         if gate < 0:
             logging.info("MMU_UNLOAD: No GATE parameter, using UNWIND_ALL_FILAMENT")
 
@@ -2894,6 +3103,12 @@ class MmuAcePatcher:
                 self.ace.filament.pos = FILAMENT_POS_UNLOADED
                 self.ace_controller._handle_status_update(force=True)
 
+                # loaded_gate was just cleared here, so the loaded-gate sync will see
+                # no change when the hub reports the empty toolhead and will not
+                # fire. Stop Spoolman debiting the unloaded spool now, as MMU_LOAD
+                # activates its own.
+                await self.ace_controller._activate_spoolman_for_gate(TOOL_GATE_UNKNOWN)
+
                 message = "MMU_UNLOAD: Unloading all filaments completed, MMU status reset"
                 logging.info(message)
                 await self._send_gcode_response(message)
@@ -2904,8 +3119,15 @@ class MmuAcePatcher:
 
             return None  # Don't execute original command
 
+        # As for MMU_EJECT: only the loaded gate has filament in the hotend, so
+        # only it needs heating and only unloading it leaves the MMU unloaded.
+        # Until the hub has reported what is loaded, any gate may be, so heat.
+        is_loaded = gate == self.ace.loaded_gate
+        hub_unknown = (self.ace.loaded_gate == TOOL_GATE_UNKNOWN
+                       and not self.ace.hub_reported_loaded)
+
         # Ensure extruder is heated to gate-specific temperature
-        if not await self._ensure_extruder_temp(gate):
+        if (is_loaded or hub_unknown) and not await self._ensure_extruder_temp(gate):
             message = "MMU_UNLOAD: Extruder temperature check failed - aborting"
             logging.error(message)
             await self._send_gcode_response(message)
@@ -2922,14 +3144,21 @@ class MmuAcePatcher:
             # Send directly to GoKlipper via G-code
             await self.ace_controller.printer.send_gcode(gcode)
 
-            # Reset MMU status after unload
-            self.ace.gate = -1
-            self.ace.tool = -1
-            self.ace.loaded_gate = TOOL_GATE_UNKNOWN  # No gate loaded anymore
-            self.ace.filament.pos = FILAMENT_POS_UNLOADED
-            self.ace_controller._handle_status_update(force=True)
+            message = f"MMU_UNLOAD: Unloading {length}mm from gate {gate} (index {local_index}) at {speed}mm/s completed"
+            if is_loaded:
+                # Reset MMU status after unloading the loaded gate
+                self.ace.gate = -1
+                self.ace.tool = -1
+                self.ace.loaded_gate = TOOL_GATE_UNKNOWN  # No gate loaded anymore
+                self.ace.filament.pos = FILAMENT_POS_UNLOADED
+                self.ace_controller._handle_status_update(force=True)
 
-            message = f"MMU_UNLOAD: Unloading {length}mm from gate {gate} (index {local_index}) at {speed}mm/s completed, MMU status reset"
+                # loaded_gate was just cleared here, so the loaded-gate sync will see
+                # no change when the hub reports the empty toolhead and will not
+                # fire. Stop Spoolman debiting the unloaded spool now, as MMU_LOAD
+                # activates its own.
+                await self.ace_controller._activate_spoolman_for_gate(TOOL_GATE_UNKNOWN)
+                message += ", MMU status reset"
             logging.info(message)
             await self._send_gcode_response(message)
         except Exception as e:
@@ -2939,12 +3168,43 @@ class MmuAcePatcher:
 
         return None  # Don't execute original command
 
+    async def _on_gcode_mmu_change_tool(self, args: dict[str, str | None], delegate):
+        """MMU_CHANGE_TOOL GATE=<g> | TOOL=<t>: load that gate, unloading the
+        loaded one first, which is what MMU_LOAD does.
+
+        Fluidd 1.38's gate menu sends GATE= ("Change tool"). gklib registers no
+        MMU_* commands, so without this handler it fails as unknown. TOOL= is
+        resolved through the tool-to-gate map, as in Happy Hare.
+        """
+        num_gates = sum(len(unit.gates) for unit in self.ace.units)
+        gate = self._get_gcode_arg_int("GATE", args, default=-1)
+        tool = self._get_gcode_arg_int("TOOL", args, default=-1)
+        if gate < 0 and tool >= 0:
+            mapped_gate = self.ace.tool_map.gate_for_tool(tool)
+            if mapped_gate is not None:
+                gate = mapped_gate
+            else:
+                await self._send_gcode_response(
+                    f"MMU_CHANGE_TOOL: tool {tool} is not in the tool map")
+                return None
+        if gate < 0:
+            await self._send_gcode_response("MMU_CHANGE_TOOL: give GATE=<gate> or TOOL=<tool>")
+            return None
+        if gate >= num_gates:
+            await self._send_gcode_response(
+                f"MMU_CHANGE_TOOL: gate {gate} does not exist ({num_gates} gates)")
+            return None
+        return await self._on_gcode_mmu_load({"GATE": str(gate)}, delegate)
+
     async def _on_gcode_mmu_eject(self, args: dict[str, str | None], delegate):
         """Manual eject filament: MMU_EJECT GATE=0 [LENGTH=500] [SPEED=20]
 
         Uses GoKlipper's UNWIND_FILAMENT G-code command internally with longer distance.
-        Automatically heats extruder to min_extrude_temp if needed.
+        Heats the extruder and resets the MMU state only when the ejected gate is
+        the one loaded in the extruder; any other gate is just unwound.
         """
+        if await self._refuse_on_external_spool("MMU_EJECT"):
+            return None
         gate = self._get_gcode_arg_int("GATE", args, -1)
         length = self._get_gcode_arg_float("LENGTH", args, default=500.0)  # Eject more for full removal
         speed = self._get_gcode_arg_float("SPEED", args, default=20.0)
@@ -2955,8 +3215,17 @@ class MmuAcePatcher:
             await self._send_gcode_response(message)
             return None
 
+        # Only the loaded gate has filament in the hotend that needs melting.
+        # Fluidd 1.38 offers Eject on every gate. Until the hub has reported
+        # what is loaded (e.g. just after a restart) any gate may be in the
+        # hotend, so heat then too. Not filament.pos: MMU_SELECT sets it without
+        # anything being unloaded.
+        is_loaded = gate == self.ace.loaded_gate
+        hub_unknown = (self.ace.loaded_gate == TOOL_GATE_UNKNOWN
+                       and not self.ace.hub_reported_loaded)
+
         # Ensure extruder is heated to minimum temperature for retraction
-        if not await self._ensure_extruder_temp(gate):
+        if (is_loaded or hub_unknown) and not await self._ensure_extruder_temp(gate):
             message = "MMU_EJECT: Extruder temperature check failed - aborting"
             logging.error(message)
             await self._send_gcode_response(message)
@@ -2973,13 +3242,19 @@ class MmuAcePatcher:
             # Send directly to GoKlipper via G-code
             await self.ace_controller.printer.send_gcode(gcode)
 
-            # Reset MMU status after eject
-            self.ace.gate = -1
-            self.ace.tool = -1
-            self.ace.filament.pos = FILAMENT_POS_UNLOADED
-            self.ace_controller._handle_status_update(force=True)
+            message = f"MMU_EJECT: Ejecting {length}mm from gate {gate} (index {local_index}) at {speed}mm/s completed"
+            if is_loaded:
+                # Reset MMU status after ejecting the loaded gate
+                self.ace.gate = -1
+                self.ace.tool = -1
+                self.ace.loaded_gate = TOOL_GATE_UNKNOWN  # No gate loaded anymore
+                self.ace.filament.pos = FILAMENT_POS_UNLOADED
+                self.ace_controller._handle_status_update(force=True)
 
-            message = f"MMU_EJECT: Ejecting {length}mm from gate {gate} (index {local_index}) at {speed}mm/s completed, MMU status reset"
+                # loaded_gate was just cleared here, so the loaded-gate sync will
+                # see no change on the next poll and will not deactivate the spool.
+                await self.ace_controller._activate_spoolman_for_gate(TOOL_GATE_UNKNOWN)
+                message += ", MMU status reset"
             logging.info(message)
             await self._send_gcode_response(message)
         except Exception as e:
@@ -3000,14 +3275,19 @@ class MmuAcePatcher:
 
     async def _on_gcode_mmu_check_gate(self, args: dict[str, str | None], delegate):
         """Check a specific gate for filament - ACE detects via RFID automatically"""
+        if await self._refuse_on_external_spool("MMU_CHECK_GATE", hint=""):
+            return None
         gate = self._get_gcode_arg_int("GATE", args, -1)
 
         # Trigger status update to refresh RFID data
         self.ace_controller._handle_status_update(force=True)
 
         # Build status message for the specific gate
-        if gate >= 0 and gate < len(self.ace.units[0].gates):
-            gate_obj = self.ace.units[0].gates[gate]
+        gates = self.ace.all_gates()
+        if not gates:
+            message = "MMU_CHECK_GATE: no ACE connected"
+        elif 0 <= gate < len(gates):
+            gate_obj = gates[gate]
             if gate_obj.status == GATE_AVAILABLE or gate_obj.status == GATE_AVAILABLE_FROM_BUFFER:
                 message = f"MMU_CHECK_GATE: Gate #{gate} - AVAILABLE ({gate_obj.filament_name})"
             elif gate_obj.status == GATE_EMPTY:
@@ -3023,13 +3303,15 @@ class MmuAcePatcher:
 
     async def _on_gcode_mmu_check_gates(self, args: dict[str, str | None], delegate):
         """Check all gates for filament - ACE detects via RFID automatically"""
+        if await self._refuse_on_external_spool("MMU_CHECK_GATES", hint=""):
+            return None
 
         # Trigger status update to refresh RFID data
         self.ace_controller._handle_status_update(force=True)
 
         # Build status summary for all gates
         gates_status = []
-        for i, gate in enumerate(self.ace.units[0].gates):
+        for i, gate in enumerate(self.ace.all_gates()):
             if gate.status == GATE_AVAILABLE or gate.status == GATE_AVAILABLE_FROM_BUFFER:
                 gates_status.append(f"Gate #{i}: AVAILABLE ({gate.filament_name})")
             elif gate.status == GATE_EMPTY:
@@ -3037,7 +3319,10 @@ class MmuAcePatcher:
             else:
                 gates_status.append(f"Gate #{i}: UNKNOWN")
 
-        message = f"MMU_CHECK_GATES: ACE RFID Detection - {' | '.join(gates_status)}"
+        if gates_status:
+            message = f"MMU_CHECK_GATES: ACE RFID Detection - {' | '.join(gates_status)}"
+        else:
+            message = "MMU_CHECK_GATES: no ACE connected"
         logging.info(message)
         await self._send_gcode_response(message)
         return None  # Don't execute original command
@@ -3070,6 +3355,8 @@ class MmuAcePatcher:
 
     async def _on_gcode_mmu_recover(self, args: dict[str, str | None], delegate):
         """Recover MMU state by refreshing ACE status and RFID data."""
+        if await self._refuse_on_external_spool("MMU_RECOVER", hint=""):
+            return None
 
         if args:
             unsupported = ", ".join(
@@ -3088,182 +3375,17 @@ class MmuAcePatcher:
         self.ace_controller._handle_status_update(force=True)
 
         # Build recovery status message
-        num_available = sum(1 for gate in self.ace.units[0].gates if gate.status in [GATE_AVAILABLE, GATE_AVAILABLE_FROM_BUFFER])
-        num_empty = sum(1 for gate in self.ace.units[0].gates if gate.status == GATE_EMPTY)
+        gates = self.ace.all_gates()
+        num_available = sum(1 for gate in gates if gate.status in [GATE_AVAILABLE, GATE_AVAILABLE_FROM_BUFFER])
+        num_empty = sum(1 for gate in gates if gate.status == GATE_EMPTY)
 
-        message = f"MMU_RECOVER: ACE status refreshed - {num_available} gates available, {num_empty} gates empty"
+        if gates:
+            message = f"MMU_RECOVER: ACE status refreshed - {num_available} gates available, {num_empty} gates empty"
+        else:
+            message = "MMU_RECOVER: ACE status refreshed - no ACE connected"
         logging.info(message)
         await self._send_gcode_response(message)
         return None  # Don't execute original command
-
-    # Triggered on ToolToGate edit in ui
-    async def _on_gcode_mmu_ttg_map(self, args: dict[str, str | None], delegate):
-        logging.debug(f"handle mmu_ttg_map: {json.dumps(args)}")
-
-        # Check if this is a reset command
-        reset = self._get_gcode_arg_int("RESET", args, default=0)
-        if reset == 1:
-            # Reset to default: Tool 0 → Gate 0, Tool 1 → Gate 1, etc.
-            num_gates = sum(len(unit.gates) for unit in self.ace.units)
-            ttg_map = list(range(num_gates))
-            logging.info(f"MMU_TTG_MAP: Reset to default {ttg_map}")
-            self.ace_controller.update_ttg_map(ttg_map)
-            # Block further MAP updates for 2 seconds to prevent Fluidd from re-applying old map
-            self._last_ttg_reset_time = time.time()
-            await self._note_ttg_map_applies_next_print()
-            return None
-
-        # No MAP: show the current map, as Happy Hare does, instead of failing
-        # on the missing argument.
-        if "MAP" not in args:
-            mapping = ", ".join(f"T{tool}>G{gate}" for tool, gate in enumerate(self.ace.ttg_map))
-            await self._send_gcode_response(f"MMU_TTG_MAP: {mapping or 'tool map not known yet'}")
-            return None
-
-        # Check if we're within cooldown period after a reset
-        cooldown_period = 2.0  # seconds
-        time_since_reset = time.time() - self._last_ttg_reset_time
-        if time_since_reset < cooldown_period:
-            logging.info(f"MMU_TTG_MAP: Ignoring MAP update within {cooldown_period}s cooldown after RESET (elapsed: {time_since_reset:.2f}s)")
-            return None
-
-        ttg_map_str = self._get_gcode_arg_str("MAP", args)
-        num_gates = sum(len(unit.gates) for unit in self.ace.units)
-        current_map = list(self.ace.ttg_map)
-        try:
-            values = [int(value) for value in ttg_map_str.split(",") if value.strip() != ""]
-        except ValueError:
-            await self._send_gcode_response(f"MMU_TTG_MAP: MAP={ttg_map_str} is not a list of gate numbers")
-            return None
-        invalid = [gate for gate in values if not 0 <= gate < num_gates]
-        if invalid:
-            await self._send_gcode_response(
-                f"MMU_TTG_MAP: gate {', '.join(str(g) for g in invalid)} does not exist "
-                f"(gates are 0 to {num_gates - 1}). The tool map was not changed."
-            )
-            return None
-        if current_map and len(values) > len(current_map):
-            await self._send_gcode_response(
-                f"MMU_TTG_MAP: MAP has {len(values)} entries but there are only "
-                f"{len(current_map)} tools. The tool map was not changed."
-            )
-            return None
-        # A partial MAP sets the first tools and keeps the rest. Storing it as-is
-        # left the map shorter than the tool list: a print started before the
-        # next ACE poll failed indexing it, and the poll itself then threw the map
-        # away because its length no longer matched (#131, where MAP=0,2 was used
-        # on a four-gate ACE).
-        ttg_map = values + current_map[len(values):]
-        self.ace_controller.update_ttg_map(ttg_map)
-        await self._note_ttg_map_applies_next_print()
-
-    # Triggered when a gate is picked in Mainsail's Tool Mapping dialog (#239)
-    async def _on_gcode_mmu_remap_ttg(self, args: dict[str, str | None], delegate):
-        """MMU_REMAP_TTG TOOL=<t> GATE=<g> maps one tool. In Happy Hare,
-        MMU_TTG_MAP is an alias of this command, so without TOOL/GATE it takes
-        RESET and MAP the same way."""
-        if "TOOL" not in args and "GATE" not in args:
-            return await self._on_gcode_mmu_ttg_map(args, delegate)
-
-        try:
-            tool = self._get_gcode_arg_int("TOOL", args)
-            gate = self._get_gcode_arg_int("GATE", args)
-        except ValueError as e:
-            await self._send_gcode_response(f"MMU_REMAP_TTG: {e}. The tool map was not changed.")
-            return None
-
-        num_gates = sum(len(unit.gates) for unit in self.ace.units)
-        ttg_map = list(self.ace.ttg_map)
-        if not ttg_map:
-            await self._send_gcode_response(
-                "MMU_REMAP_TTG: the tool map is not known yet (waiting for the ACE). "
-                "The tool map was not changed."
-            )
-            return None
-        if not 0 <= tool < len(ttg_map):
-            await self._send_gcode_response(
-                f"MMU_REMAP_TTG: tool {tool} does not exist (tools are 0 to {len(ttg_map) - 1}). "
-                f"The tool map was not changed."
-            )
-            return None
-        if not 0 <= gate < num_gates:
-            await self._send_gcode_response(
-                f"MMU_REMAP_TTG: gate {gate} does not exist (gates are 0 to {num_gates - 1}). "
-                f"The tool map was not changed."
-            )
-            return None
-
-        # No reset cooldown here: it guards against Fluidd re-sending its old
-        # MAP after a RESET, not against a gate the user just picked.
-        ttg_map[tool] = gate
-        logging.info(f"MMU_REMAP_TTG: tool {tool} -> gate {gate}, map {ttg_map}")
-        self.ace_controller.update_ttg_map(ttg_map)
-        await self._note_ttg_map_applies_next_print()
-        return None
-
-    async def _note_ttg_map_applies_next_print(self):
-        """The tool-to-gate map reaches GoKlipper once, at print start (see
-        patch_print_data). Changing it while a print is running only changes
-        Rinkhals' own state, which the API then reports as if it had applied.
-        Say so in the console instead of letting it look applied (#131)."""
-        try:
-            result = await self.ace_controller.printer.query_objects({"print_stats": ["state"]})
-            state = str(((result or {}).get("print_stats") or {}).get("state", "") or "").lower()
-        except Exception as e:
-            logging.debug(f"MMU_TTG_MAP: could not read print state: {e}")
-            return
-        if state in ("printing", "paused"):
-            await self._send_gcode_response(
-                "MMU_TTG_MAP: the new tool map applies from the next print. "
-                "The print that is running keeps the gate mapping it started with."
-            )
-
-    # Triggered on ToolToGate edit in ui
-    async def _on_gcode_mmu_endless_spool(self, args: dict[str, str | None], delegate):
-        """Configure endless spool groups (Happy Hare compatible)"""
-        logging.debug(f"handle _on_gcode_mmu_endless_spool: {json.dumps(args)}")
-        num_gates = sum(len(unit.gates) for unit in self.ace.units)
-
-        # Mainsail's Tool Mapping Reset sends this alongside MMU_TTG_MAP RESET=1
-        # (#239). Every gate in one group is what Rinkhals reports by default.
-        if self._get_gcode_arg_int("RESET", args, default=0) == 1:
-            self.ace.endless_spool_groups = [0] * num_gates
-            self.ace_controller._handle_status_update(force=False)
-            logging.info(f"Endless spool groups reset: {self.ace.endless_spool_groups}")
-            return None
-
-        if "GROUPS" not in args:
-            await self._send_gcode_response(
-                'MMU_ENDLESS_SPOOL: give GROUPS="g0,g1,..." (one group per gate) or RESET=1.'
-            )
-            return None
-
-        groups_str = self._get_gcode_arg_str("GROUPS", args) or ""
-        logging.debug(f"handle _on_gcode_mmu_endless_spool groups_str: {groups_str}")
-
-        # Parse groups: "0,0,1,1" means gate 0+1 are group 0, gate 2+3 are group 1
-        # Handle empty strings (e.g., ",,0" becomes [0, 0, 0])
-        try:
-            groups = [int(g) if g.strip() else 0 for g in groups_str.split(",")]
-        except ValueError:
-            await self._send_gcode_response(
-                f"MMU_ENDLESS_SPOOL: GROUPS={groups_str} is not a list of group numbers. "
-                f"The groups were not changed."
-            )
-            return None
-
-        if len(groups) != num_gates:
-            logging.error(f"GROUPS length {len(groups)} != num_gates {num_gates}")
-            await self._send_gcode_response(
-                f"MMU_ENDLESS_SPOOL: GROUPS needs {num_gates} entries, one per gate, "
-                f"got {len(groups)}. The groups were not changed."
-            )
-            return None
-
-        self.ace.endless_spool_groups = groups
-        self.ace_controller._handle_status_update(force=False)  # Debounce
-
-        logging.info(f"Endless spool groups updated: {groups}")
 
     # Triggered on spool edit in ui
     async def _on_gcode_mmu_gate_map(self, args: dict[str, str | None], delegate):
@@ -3286,9 +3408,16 @@ class MmuAcePatcher:
         """
         logging.debug(f"handle mmu_gate_map: {json.dumps(args)}")
 
-        # Tested for the value, not just presence, matching _on_gcode_mmu_ttg_map:
+        # Tested for the value, not just presence, matching MmuAceToolMapCommands.on_gcode_mmu_ttg_map:
         # RESET=0 is a legitimate "not a reset" and must not wipe every assignment.
-        if self._get_gcode_arg_int("RESET", args, default=0) == 1:
+        reset = self._get_gcode_arg_int("RESET", args, default=0) == 1
+        # The gates shown without an ACE are placeholders: a spool assigned to
+        # one would be remembered and could bind to whatever roll sits in that
+        # gate when the ACE comes back. A full reset is still allowed.
+        if not reset and await self._refuse_on_external_spool("MMU_GATE_MAP", GATE_EDIT_HINT):
+            return None
+
+        if reset:
             # Only the Spoolman assignments are ours to reset. Everything else in the
             # gate map (status, material, colour, temperature) is rebuilt from the
             # ACE hub on the next poll, so clearing it here would be undone in ~20s.
@@ -3390,6 +3519,8 @@ class MmuAcePatcher:
         Does the same job as the UI's spool picker, for the console, macros and
         slicer start-gcode. A non-positive SPOOLID clears the assignment.
         """
+        if await self._refuse_on_external_spool("MMU_SET_SPOOL", GATE_EDIT_HINT):
+            return None
         try:
             gate_index = self._get_gcode_arg_int("GATE", args)
             spool_id = self._get_gcode_arg_int("SPOOLID", args)
@@ -3456,59 +3587,21 @@ class MmuAcePatcher:
             speed_override = self._get_gcode_arg_int("SPEED_OVERRIDE", args, default=gate.speed_override),
         )
 
-    async def _on_gcode_dryer_start(self, args: dict[str, str | None], delegate):
-        """Start dryer: MMU_DRYER_START UNIT=0 DURATION=120 [TEMP=45] [FAN_SPEED=0]
+    def _new_dryer(self, **settings) -> MmuAceDryer:
+        return MmuAceDryer(
+            get_ace=lambda: getattr(self, "ace", None),
+            send_request=lambda method, params: self.ace_controller.printer.send_request(method, params),
+            arg_int=self._get_gcode_arg_int,
+            error=lambda message: self.server.error(message),
+            refuse=lambda command: self._refuse_on_external_spool(command, hint=""),
+            **settings,
+        )
 
-        TEMP is optional and defaults to 45°C (suitable for PLA).
-        Use 55°C for PETG, 65°C for ABS.
-        """
-        unit = self._get_gcode_arg_int("UNIT", args, default=0)
-        duration = self._get_gcode_arg_int("DURATION", args)  # minutes
-        temp = self._get_gcode_arg_int("TEMP", args, default=45)  # Temperature °C (default: PLA)
-        fan_speed = self._get_gcode_arg_int("FAN_SPEED", args, default=0)  # Fan speed
-
-        params = {
-            "id": unit,
-            "duration": duration,
-            "temp": temp,
-            "fan_speed": fan_speed
-        }
-
-        try:
-            await self.ace_controller.printer.send_request(
-                "filament_hub/start_drying",
-                params
-            )
-            logging.info(f"Started dryer on unit {unit} for {duration} minutes")
-        except Exception as e:
-            logging.error(f"Dryer start failed: {e}")
-
-    async def _on_gcode_dryer_stop(self, args: dict[str, str | None], delegate):
-        """Stop dryer: MMU_DRYER_STOP UNIT=0"""
-        unit = self._get_gcode_arg_int("UNIT", args, default=0)
-
-        try:
-            await self.ace_controller.printer.send_request(
-                "filament_hub/stop_drying",
-                {"id": unit}
-            )
-            logging.info(f"Stopped dryer on unit {unit}")
-        except Exception as e:
-            logging.error(f"Dryer stop failed: {e}")
-
-    async def _on_gcode_dryer_fan_speed(self, args: dict[str, str | None], delegate):
-        """Adjust fan: MMU_DRYER_FAN_SPEED UNIT=0 SPEED=4000"""
-        unit = self._get_gcode_arg_int("UNIT", args, default=0)
-        speed = self._get_gcode_arg_int("SPEED", args)
-
-        try:
-            await self.ace_controller.printer.send_request(
-                "filament_hub/set_fan_speed",
-                {"id": unit, "fan_speed": speed}
-            )
-            logging.info(f"Set dryer fan speed to {speed} RPM on unit {unit}")
-        except Exception as e:
-            logging.error(f"Fan speed change failed: {e}")
+    @functools.cached_property
+    def dryer(self) -> MmuAceDryer:
+        """The dryer with default settings. __init__ replaces it with one built
+        from [mmu_ace]; this only serves patchers built without __init__."""
+        return self._new_dryer()
 
     def reinit(self):
 
@@ -3552,7 +3645,14 @@ class MmuAcePatcher:
         # self.selector.reinit()
 
     def get_status(self) -> dict:
-        return asdict(self.ace_controller.get_status())
+        return self.ace_controller.get_status().to_json()
+
+    def close(self):
+        """Called by Moonraker on every component at shutdown."""
+        if self._auto_feed_task is not None and not self._auto_feed_task.done():
+            self._auto_feed_task.cancel()
+        self._auto_feed_task = None
+        self.ace_controller.close()
 
     def _reset_mmu_status_cache(self):
         """Clear the subscription diff cache (see patch_status()).
@@ -3580,7 +3680,8 @@ class MmuAcePatcher:
 
         # Fresh copies: status values can end up in caches that update in place.
         mmu_status = {**self.get_status(),
-                      **{name: dict(value) for name, value in MMU_SOFTWARE_VARS_STATUS.items()}}
+                      **{name: dict(value) for name, value in MMU_SOFTWARE_VARS_STATUS.items()},
+                      **self.dryer.heater_objects()}
 
         # return the full, current status
         if not is_subscription_update:
@@ -3716,33 +3817,30 @@ class MmuAcePatcher:
 
                 logging.info(f"Mapping: paint_index {tool_index} (T{tool_index}) → ams_index {gate_index} ({gate.filament_name})")
 
-                # Add backup gates from endless spool groups
-                if gate_index < len(self.ace.endless_spool_groups):
+                # Add backup gates from endless spool groups: every other gate
+                # in this gate's group
+                for backup_gate_index in self.ace.tool_map.backup_gates(gate_index):
                     endless_spool_group = self.ace.endless_spool_groups[gate_index]
+                    # Find backup gate info
+                    backup_current_gate_index = backup_gate_index
+                    backup_gate = None
+                    for u in self.ace.units:
+                        num_gates = len(u.gates)
+                        if backup_current_gate_index < num_gates:
+                            backup_gate = u.gates[backup_current_gate_index]
+                            break
+                        backup_current_gate_index -= num_gates
 
-                    # Find all other gates in the same endless spool group
-                    for backup_gate_index, backup_group in enumerate(self.ace.endless_spool_groups):
-                        if backup_gate_index != gate_index and backup_group == endless_spool_group and endless_spool_group > 0:
-                            # Find backup gate info
-                            backup_current_gate_index = backup_gate_index
-                            backup_gate = None
-                            for u in self.ace.units:
-                                num_gates = len(u.gates)
-                                if backup_current_gate_index < num_gates:
-                                    backup_gate = u.gates[backup_current_gate_index]
-                                    break
-                                backup_current_gate_index -= num_gates
-
-                            if backup_gate:
-                                # Add backup gate with same paint_index (same color) but different ams_index (gate)
-                                mapping.append({
-                                    "paint_index": tool_index,
-                                    "ams_index": backup_gate_index,
-                                    "paint_color": backup_gate.color,
-                                    "ams_color": backup_gate.color,
-                                    "material_type": backup_gate.material
-                                })
-                                logging.info(f"Endless Spool: paint_index {tool_index} (T{tool_index}) can use Gate {backup_gate_index} as backup for Gate {gate_index} (group {endless_spool_group})")
+                    if backup_gate:
+                        # Add backup gate with same paint_index (same color) but different ams_index (gate)
+                        mapping.append({
+                            "paint_index": tool_index,
+                            "ams_index": backup_gate_index,
+                            "paint_color": backup_gate.color,
+                            "ams_color": backup_gate.color,
+                            "material_type": backup_gate.material
+                        })
+                        logging.info(f"Endless Spool: paint_index {tool_index} (T{tool_index}) can use Gate {backup_gate_index} as backup for Gate {gate_index} (group {endless_spool_group})")
 
 
             # A tool the print uses but that we left out of the mapping is only
@@ -3759,7 +3857,7 @@ class MmuAcePatcher:
                     message = (
                         f"Not starting this print: {'; '.join(problems)}. Load filament into "
                         "that gate, or change which gate each tool uses with MMU_TTG_MAP "
-                        f"(the current map is MAP={','.join(str(g) for g in self.ace.ttg_map)}), "
+                        f"(the current map is MAP={self.ace.tool_map.map_arg()}), "
                         "then start the print again."
                     )
                     logging.error(f"patch_print_data: {message}")
@@ -4000,238 +4098,9 @@ class MmuAcePatcher:
 
         return destination
 
-    async def _handle_start_drying(self, web_request):
-        """Start ACE dryer (Anycubic N033 protocol)"""
-        hub_id = web_request.get_int("id")  # 0 or 1
-        fan_speed = web_request.get_int("fan_speed", 0)  # Fan speed, default 0
-        duration = web_request.get_int("duration")  # minutes
-        temp = web_request.get_int("temp")  # Temperature in °C (required)
-
-        params = {
-            "id": hub_id,
-            "duration": duration,
-            "temp": temp,
-            "fan_speed": fan_speed
-        }
-
-        try:
-            result = await self.ace_controller.printer.send_request(
-                "filament_hub/start_drying",
-                params
-            )
-            return {"result": "ok", "data": result}
-        except Exception as e:
-            logging.error(f"Failed to start dryer: {e}")
-            raise self.server.error(f"Dryer start failed: {e}")
-
-    async def _handle_stop_drying(self, web_request):
-        """Stop ACE dryer"""
-        hub_id = web_request.get_int("id")
-
-        try:
-            result = await self.ace_controller.printer.send_request(
-                "filament_hub/stop_drying",
-                {"id": hub_id}
-            )
-            return {"result": "ok"}
-        except Exception as e:
-            logging.error(f"Failed to stop dryer: {e}")
-            raise self.server.error(f"Dryer stop failed: {e}")
-
-    async def _handle_set_fan_speed(self, web_request):
-        """Adjust ACE dryer fan speed during operation"""
-        hub_id = web_request.get_int("id")
-        fan_speed = web_request.get_int("fan_speed")  # RPM
-
-        try:
-            result = await self.ace_controller.printer.send_request(
-                "filament_hub/set_fan_speed",
-                {"id": hub_id, "fan_speed": fan_speed}
-            )
-            return {"result": "ok"}
-        except Exception as e:
-            logging.error(f"Failed to set fan speed: {e}")
-            raise self.server.error(f"Fan speed change failed: {e}")
-
     async def _handle_mmu_request(self, web_request):
         return {
             "status": self.get_status()
-        }
-
-    async def _handle_get_spool_id(self):
-        """Return active spool ID (currently selected gate's spool_id)"""
-        if self.ace.gate >= 0 and self.ace.gate < len(self.ace.units[0].gates):
-            return {"spool_id": self.ace.units[0].gates[self.ace.gate].spool_id}
-        return {"spool_id": None}
-
-    async def _handle_spoolman_proxy_ws(self, request_method: str, path: str, query: str = "", body=None, use_v2_response: bool = False):
-        """Handle WebSocket spoolman proxy requests from Fluidd"""
-
-        # Handle GET /v1/spools - return all ACE spools
-        if request_method == "GET" and path == "/v1/spools":
-            spools = []
-
-            for unit in self.ace.units:
-                for gate in unit.gates:
-                    # Only include gates with RFID data
-                    if gate.spool_id > 0 and gate.sku:
-                        vendor_name, filament_name = self.ace_controller.spool_display(gate)
-
-                        # Convert color from RGBA to hex
-                        color_hex = None
-                        if gate.color and len(gate.color) >= 3:
-                            color_hex = '{:02X}{:02X}{:02X}'.format(gate.color[0], gate.color[1], gate.color[2])
-
-                        spool = {
-                            "id": gate.spool_id,
-                            "registered": "2024-01-01T00:00:00Z",
-                            "filament": {
-                                "id": gate.spool_id,
-                                "registered": "2024-01-01T00:00:00Z",
-                                "density": 1.24,
-                                "diameter": 1.75,
-                                "name": filament_name or gate.material,
-                                "vendor": {
-                                    "id": 1,
-                                    "registered": "2024-01-01T00:00:00Z",
-                                    "name": vendor_name
-                                } if vendor_name else None,
-                                "material": gate.material or "Unknown",
-                                "color_hex": color_hex,
-                                "settings_extruder_temp": gate.temperature if gate.temperature > 0 else None
-                            },
-                            "archived": False
-                        }
-                        spools.append(spool)
-
-            if use_v2_response:
-                return {"response": spools, "error": None}
-            return spools
-
-        # Handle GET /v1/info - return spoolman info
-        if request_method == "GET" and path == "/v1/info":
-            info = {
-                "version": "0.20.0",
-                "debug_mode": False,
-                "automatic_backups": False,
-                "data_dir": "/data"
-            }
-            if use_v2_response:
-                return {"response": info, "error": None}
-            return info
-
-        # For other paths, return empty response
-        if use_v2_response:
-            return {"response": None, "error": None}
-        return None
-
-    async def _handle_spoolman_proxy(self, web_request):
-        """Emulate Spoolman proxy endpoint for Fluidd
-
-        Fluidd calls /server/spoolman/proxy with path=/v1/spools to get all spools.
-        We intercept this and return ACE RFID data in Spoolman format.
-        """
-        try:
-            path = web_request.get_str("path")
-        except:
-            # If path not provided, return empty response
-            return {"response": None, "error": None}
-
-        # Handle GET /v1/spools - return all ACE spools
-        if path == "/v1/spools":
-            spools = []
-
-            for unit in self.ace.units:
-                for gate in unit.gates:
-                    # Only include gates with RFID data
-                    if gate.spool_id > 0 and gate.sku:
-                        vendor_name, filament_name = self.ace_controller.spool_display(gate)
-
-                        # Convert color from RGBA to hex
-                        color_hex = None
-                        if gate.color and len(gate.color) >= 3:
-                            color_hex = '{:02X}{:02X}{:02X}'.format(gate.color[0], gate.color[1], gate.color[2])
-
-                        spool = {
-                            "id": gate.spool_id,
-                            "registered": "2024-01-01T00:00:00Z",
-                            "filament": {
-                                "id": gate.spool_id,
-                                "registered": "2024-01-01T00:00:00Z",
-                                "density": 1.24,
-                                "diameter": 1.75,
-                                "name": filament_name or gate.material,
-                                "vendor": {
-                                    "id": 1,
-                                    "registered": "2024-01-01T00:00:00Z",
-                                    "name": vendor_name
-                                } if vendor_name else None,
-                                "material": gate.material or "Unknown",
-                                "color_hex": color_hex,
-                                "settings_extruder_temp": gate.temperature if gate.temperature > 0 else None
-                            },
-                            "archived": False
-                        }
-                        spools.append(spool)
-
-            return {"response": spools, "error": None}
-
-        # For other paths, return empty response
-        return {"response": None, "error": None}
-
-    async def _handle_spoolman_spool(self, web_request):
-        """Emulate Spoolman API for Fluidd compatibility
-
-        Fluidd reads vendor from Spoolman API, not from MMU status.
-        This translates ACE RFID data into Spoolman format.
-        """
-        # Extract spool_id from URL path: /server/spoolman/spool_id/107
-        try:
-            request_path = web_request.get_endpoint()
-            spool_id = int(request_path.split('/')[-1])
-        except (ValueError, IndexError, AttributeError):
-            raise self.server.error("Invalid spool_id in URL path")
-
-        # Find gate with matching spool_id across all units
-        gate = None
-        for unit in self.ace.units:
-            for g in unit.gates:
-                if g.spool_id == spool_id:
-                    gate = g
-                    break
-            if gate:
-                break
-
-        if not gate:
-            raise self.server.error(f"Spool ID {spool_id} not found in ACE units")
-
-        vendor_name, filament_name = self.ace_controller.spool_display(gate)
-
-        # Convert color from RGBA to hex (remove alpha for Spoolman)
-        color_hex = None
-        if gate.color and len(gate.color) >= 3:
-            color_hex = '{:02X}{:02X}{:02X}'.format(gate.color[0], gate.color[1], gate.color[2])
-
-        # Return Spoolman-compatible structure
-        return {
-            "id": spool_id,
-            "registered": "2024-01-01T00:00:00Z",
-            "filament": {
-                "id": spool_id,
-                "registered": "2024-01-01T00:00:00Z",
-                "density": 1.24,  # Standard PLA density
-                "diameter": 1.75,
-                "name": filament_name or gate.material,
-                "vendor": {
-                    "id": 1,
-                    "registered": "2024-01-01T00:00:00Z",
-                    "name": vendor_name
-                } if vendor_name else None,
-                "material": gate.material or "Unknown",
-                "color_hex": color_hex,
-                "settings_extruder_temp": gate.temperature if gate.temperature > 0 else None
-            },
-            "archived": False
         }
 
 # Add support for anycubic slicer
