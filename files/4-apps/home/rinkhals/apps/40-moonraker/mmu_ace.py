@@ -19,7 +19,7 @@ import functools
 
 from collections import OrderedDict
 from dataclasses import dataclass, asdict
-from enum import Enum
+from enum import Enum, StrEnum
 from types import NoneType
 
 from typing import (
@@ -609,18 +609,28 @@ def get_material_temperature(material: str) -> int:
     }
     return temps.get(material.upper(), 210)
 
+class ParkReason(StrEnum):
+    """Why a gate waits for the recheck timer."""
+    # Spoolman answered no: missing, archived, wrong material, or another gate
+    # holds the spool.
+    REFUSED = "refused"
+    # Spoolman gave no answer.
+    UNREACHABLE = "unreachable"
+    # The gate's RFID tag stopped reading; the store believes it once
+    # SKU_LOST_GRACE_S has passed, and an idle printer sends no rebuild to ask.
+    TAG_LOST = "tag_lost"
+
+
 @dataclass
 class _ParkedGate:
-    """A gate auto-match is leaving alone for now, and why.
+    """A gate left alone until a deadline, and why.
 
-    reason is "refused" (Spoolman answered no: missing, archived, wrong
-    material, or another gate holds the spool) or "unreachable" (no answer).
     When another gate holding the spool is the reason, blocker and spool_id
     name it, so the gate is let go as soon as that claim ends rather than when
     the timer runs out - see _release_unblocked_gates.
     """
     until: float
-    reason: str
+    reason: ParkReason
     blocker: Optional[int] = None
     spool_id: Optional[int] = None
 
@@ -683,7 +693,8 @@ class MmuAceController:
         # The spool each gate was last matched against, so a gate is only asked
         # about when what is in it changes. See _maybe_auto_match.
         self._auto_match_seen: dict = {}
-        # Gates auto-match is leaving alone until a deadline, by gate. The tag
+        # Gates left alone until a deadline, by gate: a lost tag until its grace
+        # ends (_park_lost_tag), and auto-match's refusals and outages. The tag
         # cannot change without the identity changing, but the Spoolman record it
         # was checked against can (material corrected, spool unarchived or
         # created), so a refusal is looked at again after TAG_RECHECK_S; an
@@ -1942,6 +1953,7 @@ class MmuAceController:
                         # gone but not for long enough to trust. A tag that fails
                         # to read looks exactly like this, so wait rather than hand
                         # the gate to the matcher, which could bind another spool.
+                        self._park_lost_tag(gate_index)
                         return
                     self._maybe_auto_match(gate_index, gate, sku)
                 if spool_id and spool_id in self._manual_spool_overrides.values():
@@ -1967,6 +1979,8 @@ class MmuAceController:
                 # Offer the new roll now. Waiting for the next rebuild can mean
                 # waiting indefinitely: an idle printer sends no hub updates.
                 self._maybe_auto_match(gate_index, gate, sku)
+            else:
+                self._park_lost_tag(gate_index)
         except Exception as e:
             logging.warning(f"[mmu_ace] Spoolman assignment sync failed on gate {gate_index}: {e}")
 
@@ -2085,7 +2099,7 @@ class MmuAceController:
     # again. Shorter than TAG_RECHECK_S: an outage at boot usually ends in seconds.
     SPOOLMAN_RETRY_S = 60.0
 
-    def _park(self, gate_index: int, reason: str, wait_s: float,
+    def _park(self, gate_index: int, reason: ParkReason, wait_s: float,
               blocker: Optional[int] = None, spool_id: Optional[int] = None):
         self._parked[gate_index] = _ParkedGate(time.monotonic() + wait_s, reason,
                                                blocker, spool_id)
@@ -2121,6 +2135,7 @@ class MmuAceController:
             return   # superseded by an earlier deadline
         self._recheck_task = None
         self._recheck_at = None
+        dropped = False
         for gate_index, parked in list(self._parked.items()):
             if parked.until > due:
                 continue
@@ -2131,13 +2146,50 @@ class MmuAceController:
             del self._parked[gate_index]
             self._auto_match_seen.pop(gate_index, None)
             gate_lookup = self._get_gate_by_index(gate_index)
-            if gate_lookup:
-                self._sync_spool_store(gate_index, gate_lookup[1], gate_lookup[1].sku)
+            if not gate_lookup:
+                continue
+            gate = gate_lookup[1]
+            assigned = gate_index in self._manual_spool_overrides
+            self._sync_spool_store(gate_index, gate, gate.sku)
+            if assigned and gate_index not in self._manual_spool_overrides:
+                # A lost tag's grace ran out. Nothing rebuilds the gate on an
+                # idle printer, so show it the way the rebuild shows an untagged
+                # slot with no spool: the Spoolman name and vendor
+                # _apply_spoolman_info filled in were the old spool's.
+                gate.spool_id = 0
+                gate.vendor = ""
+                gate.filament_name = gate.material
+                dropped = True
+        if dropped:
+            # A gate refused because a dropped one held its spool need not
+            # wait for its own deadline.
+            self._release_unblocked_gates()
+            self._handle_status_update(force=True)
         self._schedule_recheck()
 
     def _recheck_due(self, gate_index: int) -> bool:
         parked = self._parked.get(gate_index)
         return parked is not None and time.monotonic() >= parked.until
+
+    def _park_lost_tag(self, gate_index: int) -> None:
+        """Have the recheck timer look at a gate again when its lost tag's grace ends.
+
+        The store waits SKU_LOST_GRACE_S before believing a lost tag, but it is
+        only asked from a rebuild, and an idle printer sends no hub updates: a
+        tagged roll swapped for an untagged one kept its old assignment until
+        something unrelated changed on the hub. A tag read again or a gate
+        forgotten ends the grace, and the wake's sync finds nothing to do.
+        """
+        store = self._spool_store
+        deadline = store.sku_lost_deadline(gate_index)
+        if deadline is None:
+            return
+        # The store keeps its own clock; the parked table is on time.monotonic.
+        wait_s = max(0.0, deadline - store.time_fn())
+        parked = self._parked.get(gate_index)
+        if parked is not None and parked.until <= time.monotonic() + wait_s:
+            return   # woken for by then already
+        self._park(gate_index, ParkReason.TAG_LOST, wait_s)
 
     def _note_spoolman_answered(self):
         # Only what a request showed: a lookup can return without asking anything
@@ -2150,7 +2202,7 @@ class MmuAceController:
 
     def _note_spoolman_unavailable(self, gate_index: int, error: Exception):
         """Park a gate whose lookup got no answer, logging the outage once."""
-        self._park(gate_index, "unreachable", self.SPOOLMAN_RETRY_S)
+        self._park(gate_index, ParkReason.UNREACHABLE, self.SPOOLMAN_RETRY_S)
         if self._spoolman_reachable:
             self._spoolman_reachable = False
             logging.info(f"Gate {gate_index}: auto-match could not reach Spoolman ({error}); "
@@ -2239,7 +2291,7 @@ class MmuAceController:
                     stale = True
                     return
                 if not spool_id:
-                    self._park(gate_index, "refused", self.TAG_RECHECK_S)
+                    self._park(gate_index, ParkReason.REFUSED, self.TAG_RECHECK_S)
                     return
                 holder = next((g for g, s in self._manual_spool_overrides.items()
                                if s == spool_id and g != gate_index
@@ -2247,7 +2299,7 @@ class MmuAceController:
                 if holder is not None:
                     logging.warning(f"Gate {gate_index}: tag names spool {spool_id}, "
                                     f"but gate {holder} still holds it - leaving unassigned")
-                    self._park(gate_index, "refused", self.TAG_RECHECK_S,
+                    self._park(gate_index, ParkReason.REFUSED, self.TAG_RECHECK_S,
                                blocker=holder, spool_id=spool_id)
                     return
                 # Otherwise the roll was moved here, and set_manual_spool_id moves
