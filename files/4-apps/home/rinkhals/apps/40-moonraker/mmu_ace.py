@@ -2500,6 +2500,49 @@ class MmuAceController:
 
         return True
 
+    async def set_gate_from_spool(self, gate_index: int, spool_id: int) -> None:
+        """Set an untagged slot's material, colour and name from a Spoolman spool.
+
+        What a Fluidd or Mainsail spool pick does through MMU_GATE_MAP, for
+        MMU_SET_SPOOL. A tagged gate is left alone: the hub refuses edits to it.
+        A spool field Spoolman leaves empty keeps the gate's current value, as an
+        empty COLOR does in a Mainsail edit. With Spoolman down or the spool
+        missing, the slot is left as it is.
+        """
+        gate_lookup = self._get_gate_by_index(gate_index)
+        if not gate_lookup:
+            return
+        _, gate = gate_lookup
+        if gate.rfid == 2:
+            return
+
+        try:
+            info = await self._fetch_filament(spool_id)
+        except SpoolmanUnavailable as e:
+            logging.info(f"Gate {gate_index}: slot not set from spool {spool_id}, Spoolman unavailable: {e}")
+            return
+        if info is None:
+            logging.info(f"Gate {gate_index}: slot not set from spool {spool_id}, no such spool in Spoolman")
+            return
+
+        # The fetch awaited Spoolman: the gate may have been rebuilt or given
+        # another spool meanwhile, and that spool's slot is not this one's to set.
+        gate_lookup = self._get_gate_by_index(gate_index)
+        if not gate_lookup or self._manual_spool_overrides.get(gate_index) != spool_id:
+            return
+        _, gate = gate_lookup
+
+        await self.update_gate(
+            gate_index=gate_index,
+            status=gate.status,
+            filament_name=info.filament_name or gate.filament_name,
+            material=info.material or gate.material,
+            color=hex_to_rgba(info.color) if info.color else gate.color,
+            temperature=gate.temperature,
+            spool_id=None,  # assigned by the caller
+            speed_override=gate.speed_override,
+        )
+
 class MmuAcePatcher:
 
     ace: MmuAce
@@ -3533,6 +3576,10 @@ class MmuAcePatcher:
 
         if spool_id > 0:
             ok = self.ace_controller.set_manual_spool_id(gate_index, spool_id)
+            if ok:
+                # Awaited, so a tool change right after (slicer start-gcode)
+                # finds the slot already set.
+                await self.ace_controller.set_gate_from_spool(gate_index, spool_id)
             message = (f"Gate {gate_index} assigned Spoolman ID {spool_id}" if ok
                        else f"MMU_SET_SPOOL: gate {gate_index} not found")
         else:
