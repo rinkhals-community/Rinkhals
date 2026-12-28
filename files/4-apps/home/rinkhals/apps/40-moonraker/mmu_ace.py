@@ -733,6 +733,11 @@ class MmuAceController:
         # by MmuAcePatcher to also clear its subscription diff cache,
         # since that cache lives on the patcher, not the controller.
         self._on_ace_disabled: Optional[Callable[[], None]] = None
+        # Optional callback invoked after every mmu_ace:status_update. Wired
+        # by MmuAcePatcher to push the changed MMU objects to
+        # notify_status_update subscribers (Mainsail, Fluidd) right away,
+        # instead of waiting for the next GoKlipper status push to carry them.
+        self._on_status_sent: Optional[Callable[[], None]] = None
 
         # The external spool, shown as the bypass gate while no ACE is connected
         # (mmu_bypass.py). Callables are late-bound: tests and the patcher
@@ -930,6 +935,13 @@ class MmuAceController:
             self._last_status_update = time.time()
         except Exception as e:
             logging.error(f"Error sending status update: {e}")
+            return
+        if self._on_status_sent is None:
+            return
+        try:
+            self._on_status_sent()
+        except Exception as e:
+            logging.error(f"Error pushing MMU status to status subscribers: {e}")
 
     def _get_gate_by_index(self, gate_index: int) -> Optional[Tuple[MmuAceUnit, MmuAceGate]]:
         """Get gate by global index with caching for performance.
@@ -2560,7 +2572,7 @@ class MmuAcePatcher:
                                                auto_match_mode=auto_match_mode,
                                                sku_spool_id=sku_spool_id,
                                                vendor_prefixes=vendor_prefixes)
-        self.ace_controller._on_ace_disabled = self._reset_mmu_status_cache
+        self._wire_status_callbacks()
         # The bypass follows Spoolman's active spool while the external spool is in use.
         self.server.register_event_handler(
             "spoolman:active_spool_set",
@@ -3654,6 +3666,12 @@ class MmuAcePatcher:
         self._auto_feed_task = None
         self.ace_controller.close()
 
+    def _wire_status_callbacks(self) -> None:
+        """Hook the controller's status pushes up to the subscription diff
+        cache and Moonraker's status fan-out, both of which live here."""
+        self.ace_controller._on_ace_disabled = self._reset_mmu_status_cache
+        self.ace_controller._on_status_sent = self._push_mmu_status
+
     def _reset_mmu_status_cache(self):
         """Clear the subscription diff cache (see patch_status()).
         Called from reinit() and wired as MmuAceController's
@@ -3662,6 +3680,31 @@ class MmuAcePatcher:
         instead of comparing against values captured before the
         reset."""
         self._last_pushed_mmu_status = {}
+
+    def _push_mmu_status(self) -> None:
+        """Push the MMU objects that changed to notify_status_update subscribers now.
+
+        Web UIs only follow printer.mmu through notify_status_update, and MMU
+        objects reached it only inside a GoKlipper status push. A change made
+        on the Moonraker side alone (a gate's spool, a Spoolman pick for the
+        bypass) stayed unseen on an idle printer until a page reload.
+
+        Folds the changed MMU objects in as for a GoKlipper push (which also
+        advances the diff cache), then runs Moonraker's own status fan-out with
+        them, like kobra.py does for print_stats. kobra.py's wrapper patches the
+        status again on the way in and adds nothing more, since the cache is
+        already in step (see the ordering note in Kobra.patch_status_updates).
+        Nothing changed: no fan-out. Klippy disconnected: no subscriptions,
+        nothing is sent.
+        """
+        klippy_conn = self.server.lookup_component("klippy_connection", None)
+        if klippy_conn is None:
+            return
+        changed = self.patch_status({}, is_subscription_update=True)
+        if not changed:
+            return
+        # Klippy's eventtime is CLOCK_MONOTONIC (GoKlipper too), not wall time.
+        klippy_conn._process_status_update(time.monotonic(), changed)
 
     def patch_status(self, status: dict, is_subscription_update: bool = False,
                      requested=None):
