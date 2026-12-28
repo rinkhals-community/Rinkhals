@@ -1,5 +1,8 @@
+import asyncio
+import time
 import types
 import unittest
+from unittest import mock
 
 from test_kobra import DummyServer, load_kobra_module
 
@@ -35,13 +38,16 @@ class KobraPrintEndStateTests(unittest.TestCase):
 
     def fake_klippy_connection(self):
         """Capture what the hold timeout pushes. Like the real connection, the
-        push goes back through patch_status()."""
+        push goes back through patch_status(). The eventtime of each push goes
+        to self.pushed_eventtimes."""
         pushed = []
-        connection = types.SimpleNamespace(
-            _process_status_update=lambda eventtime, status: pushed.append(
-                self.kobra.patch_status(status, is_subscription_update=True)
-            )
-        )
+        self.pushed_eventtimes = []
+
+        def process_status_update(eventtime, status):
+            self.pushed_eventtimes.append(eventtime)
+            pushed.append(self.kobra.patch_status(status, is_subscription_update=True))
+
+        connection = types.SimpleNamespace(_process_status_update=process_status_update)
         self.kobra.server.lookup_component = lambda name, default=None: connection
         return pushed
 
@@ -63,10 +69,21 @@ class KobraPrintEndStateTests(unittest.TestCase):
         self.assertEqual(self.push('complete'), 'complete')
 
     def test_standby_before_file_is_consumed_is_debounced_not_held(self):
+        pushed = self.fake_klippy_connection()
+        started = []
+        self.kobra.server.get_event_loop = lambda: types.SimpleNamespace(
+            create_task=lambda coro: started.append(coro) or types.SimpleNamespace(done=lambda: False))
         self.push('printing', 0.4)
         self.assertEqual(self.push('standby', 0.4), 'printing')
         self.assertIsNotNone(self.kobra._delayed_standby_task)
         self.assertIsNone(self.kobra._end_of_print_hold_task)
+
+        # The debounce runs out: standby is pushed, on Klippy's clock
+        # (CLOCK_MONOTONIC) like GoKlipper's own pushes.
+        with mock.patch('asyncio.sleep', mock.AsyncMock()):
+            asyncio.run(started[0])
+        self.assertEqual(pushed[-1]['print_stats']['state'], 'standby')
+        self.assertAlmostEqual(self.pushed_eventtimes[-1], time.monotonic(), delta=5)
 
     def test_new_print_forgets_previous_progress(self):
         self.push('printing', 0.5)
@@ -84,6 +101,8 @@ class KobraPrintEndStateTests(unittest.TestCase):
         self.push('standby', 1.0)
         self.kobra._release_end_of_print_hold()
         self.assertEqual(pushed[-1]['print_stats']['state'], 'complete')
+        # On Klippy's clock (CLOCK_MONOTONIC), like GoKlipper's own pushes.
+        self.assertAlmostEqual(self.pushed_eventtimes[-1], time.monotonic(), delta=5)
         self.assertIsNone(self.kobra._end_of_print_hold_task)
         # Later standby pushes are no longer held.
         self.assertEqual(self.push('standby'), 'standby')
