@@ -1,137 +1,31 @@
 import os
 import sys
-import configparser
-import subprocess
-import hashlib
 import json
-import paho.mqtt.client as mqtt
-import urllib.parse
-import time
-import threading
-import logging
-import ssl
-import uuid
 import traceback
-import base64
+import dataclasses
 
+sys.path.append(os.path.join(os.path.dirname(os.path.realpath(__file__)), '..', 'lib'))
+import anycubic_cloud
 
-# How long to wait for Anycubic's answer to the version report. A broker that
-# accepts the connection but never replies would otherwise hang the check
-MQTT_TIMEOUT_SECONDS = 20
-MQTT_STOP_GRACE_SECONDS = 1
-
-
-def md5(input: str) -> str:
-    return hashlib.md5(input.encode('utf-8')).hexdigest()
-def now() -> int:
-    return round(time.time() * 1000)
-
-
-ORIGINAL_LD_LIBRARY_PATH = os.environ.get('LD_LIBRARY_PATH', '')
-LD_LIBRARY_PATH = ORIGINAL_LD_LIBRARY_PATH.split(':')
-LD_LIBRARY_PATH = [ p for p in LD_LIBRARY_PATH if not p.startswith('/tmp') ]
-LD_LIBRARY_PATH = ':'.join(LD_LIBRARY_PATH)
+# Another printer's certificates, to check its firmware from off the printer
+CERTS_VARIABLES = ('CERTS_CACRT', 'CERTS_DEVICECRT', 'CERTS_DEVICEPK')
 
 
 class CheckUpdateProgram:
 
-    # Configuration
-    cloud_config = None
-    api_config = None
-
-    # Environment
-    firmware_version = None
-    model_id = None
-    cloud_device_id = None
-
-    # MQTT
-    cloud_client = None
-    mqtt_result = None
-    mqtt_error = None
-
     def __init__(self):
-        self.cloud_config = self.get_cloud_config()
-        self.api_config = self.get_api_config()
-
-    def get_cloud_config(self):
-        cloud_config_content = None
-
-        if os.path.exists('/userdata/app/gk/config/device.ini'):
-            with open('/userdata/app/gk/config/device.ini', 'r') as f:
-                cloud_config_content = f.read()
-
-        if 'CERTS_DEVICE_INI' in os.environ:
-            cloud_config_content = os.environ['CERTS_DEVICE_INI']
-
-        config = configparser.ConfigParser()
-        config.read_string(cloud_config_content)
-
-        environment = config['device']['env']
-        zone = config['device']['zone']
-
-        if zone == 'cn':
-            section_name = f'cloud_{environment}'
-        else:
-            section_name = f'cloud_{zone}_{environment}'
-
-        cloud_config = config[section_name]
-        return cloud_config
-    def get_api_config(self):
-        if not os.path.exists('/userdata/app/gk/config/api.cfg'):
-            return None
-        with open('/userdata/app/gk/config/api.cfg', 'r') as f:
-            return json.loads(f.read())
-    def get_ssl_context(self) -> ssl.SSLContext:
-        cert_path = self.cloud_config['certPath']
-
-        cert_file = f'{cert_path}/deviceCrt'
-        key_file = f'{cert_path}/devicePk'
-        ca_file = f'{cert_path}/caCrt'
-        
-        ssl_context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-        ssl_context.set_ciphers(('ALL:@SECLEVEL=0'),)
-        if cert_file and key_file:
-            ssl_context.load_cert_chain(cert_file, key_file, None)
-        ssl_context.check_hostname = False
-        ssl_context.verify_mode = ssl.CERT_NONE
-        if ca_file:
-            ssl_context.load_verify_locations(ca_file)
-
-        return ssl_context
-    def get_firmware_version(self) -> str:
-        if not os.path.exists('/useremain/dev/version'):
-            return None
-        with open('/useremain/dev/version', 'r') as f:
-            return f.read().strip()
-    def get_cloud_mqtt_credentials(self):
-        device_key = self.cloud_config['deviceKey']
-        cert_path = self.cloud_config['certPath']
-
-        os.environ['LD_LIBRARY_PATH'] = LD_LIBRARY_PATH
-
-        command = f'printf "{device_key}" | openssl rsautl -encrypt -inkey {cert_path}/caCrt -certin -pkcs | xxd -p -c 256'
-        encrypted_device_key = subprocess.check_output(['sh', '-c', command])
-        encrypted_device_key = encrypted_device_key.decode().strip()
-        encrypted_device_key = bytes.fromhex(encrypted_device_key)
-        encrypted_device_key = base64.b64encode(encrypted_device_key).decode()
-
-        os.environ['LD_LIBRARY_PATH'] = ORIGINAL_LD_LIBRARY_PATH
-
-        taco = f'{self.cloud_device_id}{encrypted_device_key}{self.cloud_device_id}'
-        username = f'dev|fdm|{self.model_id}|{md5(taco)}'
-
-        return (username, encrypted_device_key)
+        self.cloud_config = anycubic_cloud.read_cloud_config()
 
     def get_latest_update(self, model_code=None, current_version=None):
-        self.firmware_version = self.get_firmware_version()
-        self.model_id = self.api_config['cloud']['modelId'] if self.api_config else None
-        self.cloud_device_id = self.cloud_config['deviceUnionId']
+        self.firmware_version = anycubic_cloud.read_firmware_version()
+        self.model_id = anycubic_cloud.read_model_id()
 
-        if 'CERTS_CACRT' in os.environ and 'CERTS_DEVICECRT' in os.environ and 'CERTS_DEVICEPK' in os.environ:
+        uses_other_certs = all(name in os.environ for name in CERTS_VARIABLES)
+        if uses_other_certs:
             cert_path = '/tmp/rinkhals/certs'
 
-            os.makedirs(cert_path)
-            self.cloud_config['certPath'] = cert_path
+            os.makedirs(cert_path, exist_ok=True)
+            self.cloud_config = dataclasses.replace(self.cloud_config, cert_path=cert_path)
 
             with open(f'{cert_path}/caCrt', 'w') as f:
                 f.write(os.environ['CERTS_CACRT'])
@@ -168,93 +62,14 @@ class CheckUpdateProgram:
         if current_version:
             self.firmware_version = current_version
 
-        mqtt_broker = self.cloud_config['mqttBroker']
-        mqtt_username, mqtt_password = self.get_cloud_mqtt_credentials()
+        uses_own_identity = not model_code and not uses_other_certs
+        route = anycubic_cloud.pick_route(uses_own_identity)
+        target = anycubic_cloud.ota_target(route, self.cloud_config, self.model_id, anycubic_cloud.OtaPurpose.UI)
+        answer = anycubic_cloud.query_ota(target, self.cloud_config, self.firmware_version)
+        if answer.error:
+            return (None, answer.error)
+        return (json.dumps(answer.data) if answer.data else '', None)
 
-        self.mqtt_result = None
-        self.mqtt_error = None
-
-        def mqtt_on_connect(client, userdata, connect_flags, reason_code, properties):
-            if reason_code.is_failure:
-                self.mqtt_error = f'Anycubic MQTT server refused the connection: {reason_code}'
-                self.cloud_client.disconnect()
-                return
-
-            self.cloud_client.subscribe(f'anycubic/anycubicCloud/v1/+/printer/{self.model_id}/{self.cloud_device_id}/ota')
-            
-            payload = {
-                'type': 'ota',
-                'action': 'reportVersion',
-                'timestamp': now(),
-                'msgid': str(uuid.uuid4()),
-                'state': 'done',
-                'code': 200,
-                'msg': 'done',
-                'data': {
-                    'device_unionid': self.cloud_device_id,
-                    'machine_version': '1.1.0',
-                    'peripheral_version': '',
-                    'firmware_version': self.firmware_version,
-                    'model_id': self.model_id
-                }
-            }
-            self.cloud_client.publish(f'anycubic/anycubicCloud/v1/printer/public/{self.model_id}/{self.cloud_device_id}/ota/report', json.dumps(payload))
-        def mqtt_on_connect_fail(client, userdata):
-            self.mqtt_error = 'Failed to connect to Anycubic MQTT server'
-            self.cloud_client.disconnect()
-        def mqtt_on_message(client, userdata, msg):
-            # An exception here would kill paho's loop thread and turn into a
-            # timeout, so report it instead
-            try:
-                ota = msg.payload.decode("utf-8")
-                ota = json.loads(ota)
-                data = ota.get('data') if ota else None
-                self.mqtt_result = json.dumps(data) if data else ''
-            except Exception as e:
-                self.mqtt_error = f'Invalid Anycubic OTA response: {e}'
-            self.cloud_client.disconnect()
-
-        mqtt_broker_endpoint = urllib.parse.urlparse(mqtt_broker)
-
-        self.cloud_client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, protocol=mqtt.MQTTv5, client_id=self.cloud_device_id)
-
-        if mqtt_broker_endpoint.scheme == 'ssl':
-            self.cloud_client.tls_set_context(self.get_ssl_context())
-            self.cloud_client.tls_insecure_set(True)
-
-        self.cloud_client.on_connect = mqtt_on_connect
-        self.cloud_client.on_connect_fail = mqtt_on_connect_fail
-        self.cloud_client.on_message = mqtt_on_message
-
-        self.cloud_client.username_pw_set(mqtt_username, mqtt_password)
-        # Connect on the loop thread, so a DNS lookup or handshake that hangs
-        # is covered by the timeout too
-        self.cloud_client.connect_async(mqtt_broker_endpoint.hostname, mqtt_broker_endpoint.port or 1883)
-
-        deadline = time.monotonic() + MQTT_TIMEOUT_SECONDS
-        self.cloud_client.loop_start()
-        try:
-            while self.mqtt_result is None and self.mqtt_error is None and time.monotonic() < deadline:
-                time.sleep(0.1)
-        finally:
-            try:
-                self.cloud_client.disconnect()
-            except Exception:
-                pass
-            # loop_stop() joins paho's loop thread with no timeout, and a DNS
-            # lookup on that thread can hang. Stop it from a side thread and
-            # wait only briefly: the loop thread is a daemon
-            stopper = threading.Thread(target=self.cloud_client.loop_stop, daemon=True)
-            stopper.start()
-            stopper.join(MQTT_STOP_GRACE_SECONDS)
-            if stopper.is_alive():
-                logging.warning('Anycubic MQTT loop still busy (DNS?), left to finish in the background')
-
-        if self.mqtt_result is None and self.mqtt_error is None:
-            self.mqtt_error = 'Timed out waiting for Anycubic OTA response'
-
-        return (self.mqtt_result, self.mqtt_error)
-        
     def main(self):
         model_code = os.environ.get('MODEL_CODE')
         current_version = os.environ.get('CURRENT_VERSION')

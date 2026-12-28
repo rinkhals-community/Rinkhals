@@ -30,6 +30,8 @@ import sys
 import urllib.error
 import urllib.request
 
+# anycubic_cloud, shared with the Rinkhals UI. tools.sh exports RINKHALS_ROOT
+sys.path.append(os.path.join(os.environ["RINKHALS_ROOT"], "opt", "rinkhals", "lib"))
 import firmware_query
 
 
