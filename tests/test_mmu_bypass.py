@@ -583,29 +583,55 @@ class MmuAceBypassFilamentTests(ExternalSpoolControllerCase):
         self.assertEqual(calls, [23, 23])
         self.assertEqual(self._active().spool_id, 23)
 
-    async def test_spoolman_reconnecting_fetches_the_bypass_spool_again(self):
-        # Spoolman booting after the printer: nothing else changes while idle,
-        # so the reconnect is what brings the pick back.
+    async def test_while_spoolman_is_down_the_bypass_waits_for_the_reconnect(self):
+        # The client probes once per retry period for everyone; the external
+        # spool asking on its own window too would be a second request. On an
+        # idle printer the reconnect is what brings the pick back.
         spoolman = self.server.add_spoolman()
         spoolman.spool_id = 23
+        client = self.controller.spoolman
         calls = []
 
         async def down_then_up(spool_id):
             calls.append(spool_id)
             if len(calls) == 1:
+                client.reachable = False
                 raise MODULE.SpoolmanUnavailable("down")
             return _spool(23)
-        self.controller.spoolman.get_spool = down_then_up
+        client.get_spool = down_then_up
         await self._update(ext_spool=1, filament_present=1)
         await self._run_spawned()
 
-        self.controller.bypass.on_spoolman_status_changed(False)
-        self.assertEqual(self.spawned, [])
-        self.controller.bypass.on_spoolman_status_changed(True)
+        self.controller.bypass._spool_failed_at -= self.controller.SPOOL_INFO_RETRY_S
+        await self._update(filament_present=0)
+        await self._update(filament_present=1)
+        await self._run_spawned()
+        self.assertEqual(calls, [23], "asked again while Spoolman was down")
+
+        client.on_spoolman_status_changed(True)
         await self._run_spawned()
 
         self.assertEqual(calls, [23, 23])
         self.assertEqual(self._active().spool_id, 23)
+
+    async def test_spoolman_reconnecting_fetches_nothing_after_the_mode_ends(self):
+        spoolman = self.server.add_spoolman()
+        spoolman.spool_id = 23
+        calls = []
+
+        async def down(spool_id):
+            calls.append(spool_id)
+            raise MODULE.SpoolmanUnavailable("down")
+        self.controller.spoolman.get_spool = down
+        client = self.controller.spoolman
+        await self._update(ext_spool=1, filament_present=1)
+        await self._run_spawned()
+        await self._update(ext_spool=0)
+
+        client.on_spoolman_status_changed(True)
+        await self._run_spawned()
+
+        self.assertEqual(calls, [23])
 
     async def test_spoolman_edit_shows_after_the_mode_turns_on_again(self):
         spoolman = self.server.add_spoolman()

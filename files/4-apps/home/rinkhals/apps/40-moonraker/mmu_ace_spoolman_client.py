@@ -7,8 +7,15 @@ calls each spool (SpoolInfo), which mmu_ace uses to name a gate the SKU parse
 could not.
 
 No event loop of its own: every call is a plain awaitable, and the caller
-decides when to make it. The one background job, a spool naming lookup, is
-handed to the caller's spawn.
+decides when to make it. Background work (a spool naming lookup, the outage
+probe) is handed to the caller's spawn.
+
+It also owns the one retry for outages. A caller whose request got no answer
+waits on when_back; while anyone waits, the client asks Spoolman once per
+retry_s, and tells every waiter once Spoolman is back. So an outage costs one
+request per retry_s, whatever the number of gates or features waiting. (A
+Spoolman that answers but errors on spools is "back" at each probe, and each
+waiter asks again: one request per waiter per retry_s.)
 """
 
 import inspect
@@ -17,8 +24,9 @@ import time
 
 from collections import OrderedDict
 from dataclasses import dataclass
+from enum import StrEnum
 
-from typing import Any, Awaitable, Callable, ClassVar, Coroutine, Dict, Optional, Set, Tuple
+from typing import Any, Awaitable, Callable, ClassVar, Coroutine, Dict, Hashable, Optional, Set, Tuple
 from urllib.parse import quote
 
 @dataclass
@@ -104,6 +112,14 @@ class SpoolQuery:
         return tuple(pairs)
 
 
+class SpoolmanWaiter(StrEnum):
+    """Who waits on SpoolmanClient.when_back. A key is one of these, or one
+    with an ID: (SPOOL_INFO, spool_id)."""
+    SPOOL_INFO = "spool_info"
+    AUTO_MATCH = "auto_match"
+    BYPASS = "bypass"
+
+
 class SpoolmanUnavailable(Exception):
     """Spoolman could not be reached or answered unusably.
 
@@ -129,15 +145,19 @@ class SpoolmanClient:
     PAGE_SIZE = 200
     # Refuse rather than page forever if Spoolman ignores limit/offset.
     MAX_PAGES = 200
-    # A failed naming lookup is asked about again this long after retry_s, so
-    # the spool is due when the timer fires.
-    SPOOL_INFO_RETRY_MARGIN_S = 1.0
+    # What the outage probe asks for: cheap, and answered by any Spoolman.
+    PROBE_PATH = "/v1/health"
 
     def __init__(self, server,
                  spawn: Optional[Callable[[Coroutine[Any, Any, None]], Any]] = None,
                  on_spool_info: Optional[Callable[[int], None]] = None,
-                 spool_info_timing: Optional[SpoolInfoTiming] = None):
+                 spool_info_timing: Optional[SpoolInfoTiming] = None,
+                 retry_s: Optional[float] = None):
         self.server = server
+        # How often Spoolman is asked whether it is back while anyone waits;
+        # without it (or without spawn) only a reconnect or an answered request
+        # tells the waiters.
+        self.retry_s = retry_s
         # The caller's refresh policy for spool naming; without it no naming
         # lookup is ever due (clients built for the matcher alone).
         self.spool_info_timing = spool_info_timing
@@ -155,8 +175,10 @@ class SpoolmanClient:
         self._spool_info_inflight: Set[int] = set()
         # Rate-limits a lookup that failed or found nothing.
         self._spool_info_failed_at: Dict[int, float] = {}
-        # Spools whose failed lookup has a timer to ask again.
-        self._spool_info_retrying: Set[int] = set()
+        # Told once Spoolman is back, by key: one waiter per key, the latest.
+        self._waiting: Dict[Hashable, Callable[[], None]] = {}
+        # Whether the probe timer is set; one at a time.
+        self._probe_armed = False
         # What the last request that reached the network showed. A lookup can
         # return without asking (cache hit, nothing to ask), which must not be
         # taken for Spoolman having come back.
@@ -218,20 +240,21 @@ class SpoolmanClient:
                 f"{spoolman.spoolman_url}{path}", connect_timeout=2., request_timeout=4.
             )
             if response.status_code == 404:
-                self.reachable = True
+                self._answered()
                 return None
             if response.has_error():
                 raise SpoolmanUnavailable(f"error response from {path}")
             body = response.json()
             if not isinstance(body, dict):
                 raise SpoolmanUnavailable(f"{path} did not return a spool")
-        except SpoolmanUnavailable:
-            self.reachable = False
+        except SpoolmanUnavailable as e:
+            self._unreachable(e)
             raise
         except Exception as e:
-            self.reachable = False
-            raise SpoolmanUnavailable(f"{path}: {e}") from e
-        self.reachable = True
+            unavailable = SpoolmanUnavailable(f"{path}: {e}")
+            self._unreachable(unavailable)
+            raise unavailable from e
+        self._answered()
         spool_id = body.get("id")
         if isinstance(spool_id, int) and spool_id > 0:
             self.spool_info[spool_id] = SpoolInfo.from_spool(body)
@@ -256,8 +279,12 @@ class SpoolmanClient:
 
     def ensure_spool_info(self, spool_id: int) -> None:
         """Start a naming lookup for this spool in the background, if one is due.
-        Marked in flight at once, so asking again before it runs starts none."""
+        Marked in flight at once, so asking again before it runs starts none.
+        While Spoolman is down it waits for when_back instead of asking."""
         if self._spawn is None or not self.spool_info_due(spool_id):
+            return
+        if not self.reachable:
+            self._wait_for_spool_info(spool_id)
             return
         self._spool_info_inflight.add(spool_id)
         self._spawn(self.refresh_spool_info(spool_id))
@@ -266,9 +293,9 @@ class SpoolmanClient:
         """Ask Spoolman what this spool is called; the naming known afterwards.
 
         A spool gone from Spoolman is dropped and not asked about again for
-        spool_info_timing.retry_s. An outage rests the same way but keeps what was
-        known, and is asked about again once that time has passed. When
-        something is known afterwards, on_spool_info is told. Never raises.
+        spool_info_timing.retry_s. An outage keeps what was known and is asked
+        about again once Spoolman is back (see when_back). When something is
+        known afterwards, on_spool_info is told. Never raises.
         """
         self._spool_info_inflight.add(spool_id)
         try:
@@ -280,11 +307,11 @@ class SpoolmanClient:
             self._spool_info_failed_at[spool_id] = time.monotonic()
             logging.info(f"Spoolman spool {spool_id}: details unavailable ({e}); "
                          "showing what the tag says")
-            self._schedule_spool_info_retry(spool_id)
+            self._wait_for_spool_info(spool_id)
         except Exception as e:
             self._spool_info_failed_at[spool_id] = time.monotonic()
             logging.warning(f"[mmu_ace] Spoolman details for spool {spool_id} failed: {e}")
-            self._schedule_spool_info_retry(spool_id)
+            self._wait_for_spool_info(spool_id)
         finally:
             self._spool_info_inflight.discard(spool_id)
         info = self.spool_info.get(spool_id)
@@ -292,24 +319,107 @@ class SpoolmanClient:
             self._on_spool_info(spool_id)
         return info
 
-    def _schedule_spool_info_retry(self, spool_id: int) -> None:
-        """Ask about a spool again once retry_s has passed, one timer per spool.
-        Nothing else would: a lookup is otherwise only started by a gate
-        rebuild, and an idle ACE sends no hub update to cause one. A timer, not
-        a sleeping task, so nothing waits on it."""
-        if (self._spawn is None or self.spool_info_timing is None
-                or spool_id in self._spool_info_retrying):
-            return
-        self._spool_info_retrying.add(spool_id)
-        self.server.get_event_loop().delay_callback(
-            self.spool_info_timing.retry_s + self.SPOOL_INFO_RETRY_MARGIN_S,
-            self._retry_spool_info, spool_id)
+    def _wait_for_spool_info(self, spool_id: int) -> None:
+        """Ask about a spool again once Spoolman is back. Nothing else would: a
+        lookup is otherwise only started by a gate rebuild, and an idle ACE sends
+        no hub update to cause one."""
+        self.when_back((SpoolmanWaiter.SPOOL_INFO, spool_id),
+                       lambda: self._spool_info_back(spool_id))
 
-    def _retry_spool_info(self, spool_id: int) -> None:
-        """Timer: ask again if still due. A failure sets the next timer, so it
-        keeps going while Spoolman is down and stops once it answers."""
-        self._spool_info_retrying.discard(spool_id)
+    def _spool_info_back(self, spool_id: int) -> None:
+        # Spoolman is back, so the failure's rate limit no longer applies: a
+        # reconnect sooner than retry_s must still bring the name back.
+        self._spool_info_failed_at.pop(spool_id, None)
         self.ensure_spool_info(spool_id)
+
+    # Outage retry: one for every caller
+
+    def when_back(self, key: Hashable, callback: Callable[[], None]) -> None:
+        """Call callback once Spoolman is back: a probe or any other request is
+        answered, or Moonraker reports it reconnected. For a caller whose
+        request just got no answer. One waiter per key (the latest), told once.
+        """
+        self._waiting[key] = callback
+        self._arm_probe()
+
+    def on_spoolman_status_changed(self, connected: bool) -> None:
+        """spoolman:spoolman_status_changed. A reconnect tells every waiter at
+        once, without waiting for the probe; a disconnect changes nothing, as
+        the next request will show it."""
+        if connected:
+            self._answered()
+
+    def _unreachable(self, error: Exception) -> None:
+        """A request got no answer. The outage is logged when it starts, by
+        whichever caller hits it first; not again until it has ended."""
+        if self.reachable:
+            retry = (f"retrying every {self.retry_s:.0f}s" if self.retry_s is not None
+                     else "retrying when it reconnects")
+            logging.info(f"[mmu_ace] could not reach Spoolman ({error}); {retry}")
+        self.reachable = False
+
+    def _reachable_again(self) -> None:
+        if not self.reachable:
+            logging.info("[mmu_ace] Spoolman is reachable again")
+        self.reachable = True
+
+    def _answered(self) -> None:
+        """Spoolman answered: it is reachable, and whoever waited is told.
+        Told from a task of its own when spawn is given, not from inside the
+        request that answered, which may belong to one of the waiters."""
+        self._reachable_again()
+        if not self._waiting:
+            return
+        if self._spawn is not None:
+            self._spawn(self._tell_waiters_later())
+        else:
+            self._tell_waiters()
+
+    async def _tell_waiters_later(self) -> None:
+        self._tell_waiters()
+
+    def _tell_waiters(self) -> None:
+        waiting, self._waiting = self._waiting, {}
+        for key, callback in waiting.items():
+            try:
+                callback()
+            except Exception as e:
+                name = " ".join(map(str, key)) if isinstance(key, tuple) else str(key)
+                logging.warning(f"[mmu_ace] Spoolman back: {name} failed: {e}")
+
+    def _arm_probe(self) -> None:
+        """Have one timer ask Spoolman again after retry_s. A timer, not a
+        sleeping task, so nothing waits on it."""
+        if self._probe_armed or self._spawn is None or self.retry_s is None:
+            return
+        self._probe_armed = True
+        self.server.get_event_loop().delay_callback(self.retry_s, self._probe_due)
+
+    def _probe_due(self) -> None:
+        self._probe_armed = False
+        if self._waiting and self._spawn is not None:
+            self._spawn(self._probe())
+
+    async def _probe(self) -> None:
+        """One request to see whether Spoolman is back. Answered: the waiters
+        are told. Not: the next probe is set while anyone still waits."""
+        try:
+            spoolman = self._spoolman()
+            response = await spoolman.http_client.get(
+                f"{spoolman.spoolman_url}{self.PROBE_PATH}",
+                connect_timeout=2., request_timeout=4.)
+            # Any answer short of a server error: the question is only whether
+            # Spoolman is there, and an old one may not know /v1/health.
+            answered = response.status_code < 500
+        except Exception:
+            answered = False
+        if answered:
+            self._reachable_again()
+            self._tell_waiters()
+            return
+        self._unreachable(SpoolmanUnavailable(f"no answer to {self.PROBE_PATH}"))
+        if self._waiting:
+            self._arm_probe()
 
     async def _get(self, path: str, params: QueryParams) -> list:
         """One GET of a list against Spoolman.
@@ -343,13 +453,14 @@ class SpoolmanClient:
             rows = response.json()
             if not isinstance(rows, list):
                 raise SpoolmanUnavailable(f"{path} did not return a list")
-        except SpoolmanUnavailable:
-            self.reachable = False
+        except SpoolmanUnavailable as e:
+            self._unreachable(e)
             raise
         except Exception as e:
-            self.reachable = False
-            raise SpoolmanUnavailable(f"{path}: {e}") from e
-        self.reachable = True
+            unavailable = SpoolmanUnavailable(f"{path}: {e}")
+            self._unreachable(unavailable)
+            raise unavailable from e
+        self._answered()
         self._cache[key] = (now, rows)
         while len(self._cache) > self.CACHE_ENTRIES:
             self._cache.popitem(last=False)
