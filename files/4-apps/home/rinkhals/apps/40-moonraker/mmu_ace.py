@@ -2500,7 +2500,37 @@ class MmuAceController:
 
         return True
 
+@dataclass
+class NozzleHeat:
+    """The nozzle target a manual MMU command found, and the one it set."""
+    before: Optional[float] = None
+    set_to: Optional[float] = None
+
+
+def _restores_nozzle_target(handler):
+    """Set the nozzle target back once the outermost MMU command is done.
+
+    MMU_LOAD, MMU_UNLOAD and MMU_EJECT raise the target to melt the filament,
+    and outside a print nothing lowers it again. MMU_LOAD runs MMU_UNLOAD to
+    switch gates and MMU_CHANGE_TOOL runs MMU_LOAD, so only the outermost one
+    restores: restoring after the inner unload would cool the nozzle before
+    the load."""
+    @functools.wraps(handler)
+    async def wrapper(self, *args, **kwargs):
+        if self._nozzle_heat is not None:
+            return await handler(self, *args, **kwargs)
+        self._nozzle_heat = NozzleHeat()
+        try:
+            return await handler(self, *args, **kwargs)
+        finally:
+            heat, self._nozzle_heat = self._nozzle_heat, None
+            await self._restore_nozzle_target(heat)
+    return wrapper
+
+
 class MmuAcePatcher:
+    # Set while a manual MMU command runs; see _restores_nozzle_target.
+    _nozzle_heat: Optional[NozzleHeat] = None
 
     ace: MmuAce
     ace_controller: MmuAceController
@@ -2808,6 +2838,40 @@ class MmuAcePatcher:
         """True when the external spool is in use and the command was answered."""
         return await self.bypass_commands.refuse(command, hint)
 
+    def _note_nozzle_raised(self, before: float, set_to: float) -> None:
+        """Remember the target a manual MMU command found before raising it."""
+        heat = self._nozzle_heat
+        if heat is None:
+            return
+        if heat.before is None:
+            heat.before = before
+        heat.set_to = set_to
+
+    async def _restore_nozzle_target(self, heat: NozzleHeat) -> None:
+        """Set back the target found before the command raised it. Only while
+        idle (a print owns the heater), and only if the target is still the
+        one the command set (otherwise someone else changed it since)."""
+        if heat.before is None or heat.set_to is None:
+            return
+        try:
+            result = await self.ace_controller.printer.query_objects({
+                "print_stats": ["state"], "extruder": ["target"]})
+            state = str(((result or {}).get("print_stats") or {}).get("state", "") or "").lower()
+            target = float(((result or {}).get("extruder") or {}).get("target", -1))
+        except Exception as e:
+            logging.warning(f"MMU: could not read the nozzle target to set it back: {e}")
+            return
+        if state not in ACE_AUTO_FEED_DEAD_PRINT_STATES:
+            logging.info(f"MMU: print state {state!r}, leaving the nozzle target at {target:g}°C")
+            return
+        if target != heat.set_to:
+            logging.info(f"MMU: nozzle target is {target:g}°C, not the {heat.set_to:g}°C set here; leaving it")
+            return
+        message = f"Nozzle target set back to {heat.before:g}°C"
+        await self.ace_controller.printer.send_gcode(f"M104 S{heat.before:g}")
+        logging.info(message)
+        await self._send_gcode_response(message)
+
     async def _ensure_extruder_temp(self, gate: int, min_temp: int = 170) -> bool:
         """Ensure extruder is heated to proper temperature for filament operations.
 
@@ -2850,6 +2914,7 @@ class MmuAcePatcher:
 
                 # Send M104 to set temperature
                 await self.ace_controller.printer.send_gcode(f"M104 S{gate_temp}")
+                self._note_nozzle_raised(target_temp, gate_temp)
 
             # Wait for temperature (with timeout) - wait for gate_temp, not min_temp
             message = f"Waiting for extruder to reach {gate_temp}°C (current: {current_temp:.1f}°C)..."
@@ -2904,6 +2969,7 @@ class MmuAcePatcher:
             await self._send_gcode_response(message)
             return False
 
+    @_restores_nozzle_target
     async def _on_gcode_mmu_load(self, args: dict[str, str | None], delegate):
         """Manual load filament: MMU_LOAD [GATE=0] [LENGTH=100] [SPEED=25]
 
@@ -2981,12 +3047,14 @@ class MmuAcePatcher:
 
         return None  # Don't execute original command
 
+    @_restores_nozzle_target
     async def _on_gcode_mmu_unload(self, args: dict[str, str | None], delegate):
         """Manual unload filament: MMU_UNLOAD [GATE=0] [LENGTH=100] [SPEED=20]
 
         Uses GoKlipper's UNWIND_FILAMENT or UNWIND_ALL_FILAMENT G-code command internally.
         Heats the extruder and resets the MMU state only when the unloaded gate is
-        the one loaded in the extruder; any other gate is just unwound.
+        the one loaded in the extruder. Any other gate is refused, as GoKlipper
+        cannot unwind it.
         If GATE not specified, unloads the loaded gate; only when no gate is known
         to be loaded does it fall back to UNWIND_ALL_FILAMENT (all gates).
         """
@@ -3032,12 +3100,14 @@ class MmuAcePatcher:
                     "extruder": ["temperature", "target"]
                 })
                 current_temp = result["extruder"]["temperature"]
+                target_temp = result["extruder"]["target"]
 
                 if current_temp < max_min_temp:
                     message = f"Heating extruder to {max_min_temp}°C (highest min temp of loaded filaments)..."
                     logging.info(message)
                     await self._send_gcode_response(message)
                     await self.ace_controller.printer.send_gcode(f"M104 S{max_min_temp}")
+                    self._note_nozzle_raised(target_temp, max_min_temp)
 
                     # Wait for temperature
                     message = f"Waiting for extruder to reach {max_min_temp}°C (current: {current_temp:.1f}°C)..."
@@ -3125,6 +3195,9 @@ class MmuAcePatcher:
         is_loaded = gate == self.ace.loaded_gate
         hub_unknown = (self.ace.loaded_gate == TOOL_GATE_UNKNOWN
                        and not self.ace.hub_reported_loaded)
+        if not (is_loaded or hub_unknown):
+            await self._refuse_unwind_of_unloaded_gate("MMU_UNLOAD", gate)
+            return None
 
         # Ensure extruder is heated to gate-specific temperature
         if (is_loaded or hub_unknown) and not await self._ensure_extruder_temp(gate):
@@ -3196,12 +3269,26 @@ class MmuAcePatcher:
             return None
         return await self._on_gcode_mmu_load({"GATE": str(gate)}, delegate)
 
+    async def _refuse_unwind_of_unloaded_gate(self, command: str, gate: int) -> None:
+        """GoKlipper's UNWIND_FILAMENT only unwinds the filament in the
+        extruder. For any other gate it fails with "unknown filament in
+        extruder", and that failure leaves print_stats in "error". Fluidd 1.38
+        offers Eject on every gate, so say why here and send nothing."""
+        loaded = self.ace.loaded_gate
+        where = f"gate {loaded} is" if loaded >= 0 else "no gate is"
+        message = (f"{command}: gate {gate} is not in the extruder ({where}). "
+                   "GoKlipper can only unwind the loaded gate.")
+        logging.info(message)
+        await self._send_gcode_response(message)
+
+    @_restores_nozzle_target
     async def _on_gcode_mmu_eject(self, args: dict[str, str | None], delegate):
         """Manual eject filament: MMU_EJECT GATE=0 [LENGTH=500] [SPEED=20]
 
         Uses GoKlipper's UNWIND_FILAMENT G-code command internally with longer distance.
         Heats the extruder and resets the MMU state only when the ejected gate is
-        the one loaded in the extruder; any other gate is just unwound.
+        the one loaded in the extruder. Any other gate is refused, as GoKlipper
+        cannot unwind it.
         """
         if await self._refuse_on_external_spool("MMU_EJECT"):
             return None
@@ -3223,6 +3310,9 @@ class MmuAcePatcher:
         is_loaded = gate == self.ace.loaded_gate
         hub_unknown = (self.ace.loaded_gate == TOOL_GATE_UNKNOWN
                        and not self.ace.hub_reported_loaded)
+        if not (is_loaded or hub_unknown):
+            await self._refuse_unwind_of_unloaded_gate("MMU_EJECT", gate)
+            return None
 
         # Ensure extruder is heated to minimum temperature for retraction
         if (is_loaded or hub_unknown) and not await self._ensure_extruder_temp(gate):

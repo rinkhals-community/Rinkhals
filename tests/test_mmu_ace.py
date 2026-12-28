@@ -1652,9 +1652,10 @@ class MmuEjectUnloadGateTests(AsyncControllerTestBase):
         self.patcher.ace_controller = self.controller
         self.patcher.ace = self.controller.ace
         self.events: list[object] = []
+        self.responses: list[str] = []
 
         async def send_response(message: str) -> None:
-            return None
+            self.responses.append(message)
 
         async def ensure_temp(gate: int) -> bool:
             self.events.append(("heat", gate))
@@ -1699,22 +1700,34 @@ class MmuEjectUnloadGateTests(AsyncControllerTestBase):
         self.assertEqual(ace.filament.pos, self.module.FILAMENT_POS_UNLOADED)
         self.assertEqual(spoolman.activated, [None])
 
-    async def test_ejecting_another_gate_only_unwinds_it(self):
+    # GoKlipper's UNWIND_FILAMENT only unwinds the filament in the extruder.
+    # Any other gate fails with "unknown filament in extruder" and leaves
+    # print_stats in "error" until the next print, so refuse it here.
+
+    async def test_ejecting_another_gate_is_refused(self):
         spoolman = self.server.add_spoolman()
         self._load(1)
 
         await self._eject(2)
 
-        self.assertEqual(self.events, ["UNWIND_FILAMENT ID=0 INDEX=2 LENGTH=30 SPEED=20"])
+        self.assertEqual(self.events, [])
+        self.assertEqual(self.responses, [
+            "MMU_EJECT: gate 2 is not in the extruder (gate 1 is). "
+            "GoKlipper can only unwind the loaded gate."
+        ])
         ace = self.controller.ace
         self.assertEqual((ace.gate, ace.tool, ace.loaded_gate), (1, 1, 1))
         self.assertEqual(ace.filament.pos, self.module.FILAMENT_POS_LOADED)
         self.assertEqual(spoolman.activated, [])
 
-    async def test_ejecting_with_nothing_loaded_does_not_heat(self):
+    async def test_ejecting_with_nothing_loaded_is_refused(self):
         await self._eject(2)
 
-        self.assertEqual(self.events, ["UNWIND_FILAMENT ID=0 INDEX=2 LENGTH=30 SPEED=20"])
+        self.assertEqual(self.events, [])
+        self.assertEqual(self.responses, [
+            "MMU_EJECT: gate 2 is not in the extruder (no gate is). "
+            "GoKlipper can only unwind the loaded gate."
+        ])
 
     async def test_ejecting_before_the_hub_reports_heats_but_keeps_state(self):
         # Just after a restart the hub has not said what is loaded: any gate may
@@ -1794,22 +1807,30 @@ class MmuEjectUnloadGateTests(AsyncControllerTestBase):
         self.assertEqual(ace.filament.pos, self.module.FILAMENT_POS_UNLOADED)
         self.assertEqual(spoolman.activated, [None])
 
-    async def test_unloading_another_gate_only_unwinds_it(self):
+    async def test_unloading_another_gate_is_refused(self):
         spoolman = self.server.add_spoolman()
         self._load(1)
 
         await self._unload(2)
 
-        self.assertEqual(self.events, ["UNWIND_FILAMENT ID=0 INDEX=2 LENGTH=40 SPEED=20"])
+        self.assertEqual(self.events, [])
+        self.assertEqual(self.responses, [
+            "MMU_UNLOAD: gate 2 is not in the extruder (gate 1 is). "
+            "GoKlipper can only unwind the loaded gate."
+        ])
         ace = self.controller.ace
         self.assertEqual((ace.gate, ace.tool, ace.loaded_gate), (1, 1, 1))
         self.assertEqual(ace.filament.pos, self.module.FILAMENT_POS_LOADED)
         self.assertEqual(spoolman.activated, [])
 
-    async def test_unloading_a_gate_with_nothing_loaded_does_not_heat(self):
+    async def test_unloading_a_gate_with_nothing_loaded_is_refused(self):
         await self._unload(2)
 
-        self.assertEqual(self.events, ["UNWIND_FILAMENT ID=0 INDEX=2 LENGTH=40 SPEED=20"])
+        self.assertEqual(self.events, [])
+        self.assertEqual(self.responses, [
+            "MMU_UNLOAD: gate 2 is not in the extruder (no gate is). "
+            "GoKlipper can only unwind the loaded gate."
+        ])
 
     async def test_unloading_before_the_hub_reports_heats_but_keeps_state(self):
         ace = self.controller.ace
@@ -1826,6 +1847,160 @@ class MmuEjectUnloadGateTests(AsyncControllerTestBase):
         ])
         self.assertEqual(ace.gate, 2)
         self.assertEqual(ace.filament.pos, self.module.FILAMENT_POS_UNKNOWN)
+
+
+class MmuNozzleTargetRestoreTests(AsyncControllerTestBase):
+    """A manual MMU_LOAD, MMU_UNLOAD or MMU_EJECT raises the nozzle target to
+    melt the filament. Outside a print nothing lowers it again, so the nozzle
+    stayed hot until someone noticed. The command sets back the target it
+    found, once, at the end of the outermost command."""
+
+    def setUp(self):
+        super().setUp()
+        self.loop = CollectingEventLoop()
+        self.controller.eventloop = self.loop
+        self.patcher = self.module.MmuAcePatcher.__new__(self.module.MmuAcePatcher)
+        self.patcher.ace_controller = self.controller
+        self.patcher.ace = self.controller.ace
+        self.events: list[str] = []
+        self.print_state = "standby"
+        self.temperature = 25.0
+        self.target = 0.0
+        self.fail_on: str | None = None
+        self.on_gcode: dict[str, Callable[[], None]] = {}
+
+        async def send_response(message: str) -> None:
+            return None
+
+        async def send_gcode(gcode: str) -> str:
+            self.events.append(gcode)
+            if gcode.startswith("M104 S"):
+                self.target = float(gcode[len("M104 S"):])
+                self.temperature = max(self.temperature, self.target)
+            for prefix, action in self.on_gcode.items():
+                if gcode.startswith(prefix):
+                    action()
+            if self.fail_on and gcode.startswith(self.fail_on):
+                raise RuntimeError("unknown filament in extruder")
+            return "ok"
+
+        async def query_objects(objects: dict) -> dict:
+            result: dict = {}
+            if "extruder" in objects:
+                result["extruder"] = {"temperature": self.temperature, "target": self.target}
+            if "print_stats" in objects:
+                result["print_stats"] = {"state": self.print_state}
+            return result
+
+        self.patcher._send_gcode_response = send_response
+        self.controller.printer.send_gcode = send_gcode
+        self.controller.printer.query_objects = query_objects
+
+    def _load(self, gate: int) -> None:
+        ace = self.controller.ace
+        ace.gate = gate
+        ace.tool = gate
+        ace.loaded_gate = gate
+        ace.hub_reported_loaded = True
+        ace.filament.pos = self.module.FILAMENT_POS_LOADED
+
+    def _nothing_loaded(self) -> None:
+        ace = self.controller.ace
+        ace.loaded_gate = self.module.TOOL_GATE_UNKNOWN
+        ace.hub_reported_loaded = True
+
+    async def _run(self, handler: str, args: dict[str, str]) -> None:
+        await getattr(self.module.MmuAcePatcher, handler)(self.patcher, args, None)
+        await self.loop.drain()
+
+    def _heats(self) -> list[str]:
+        return [e for e in self.events if e.startswith("M104")]
+
+    def _cold(self, print_state: str = "standby") -> None:
+        self.events.clear()
+        self.temperature, self.target = 25.0, 0.0
+        self.print_state = print_state
+
+    async def test_each_command_from_cold_sets_the_target_back(self):
+        cases = [
+            ("MMU_LOAD", self._nothing_loaded, "_on_gcode_mmu_load", {"GATE": "1"}),
+            ("MMU_UNLOAD", lambda: self._load(1), "_on_gcode_mmu_unload", {"GATE": "1"}),
+            ("MMU_EJECT", lambda: self._load(1), "_on_gcode_mmu_eject", {"GATE": "1"}),
+            ("MMU_UNLOAD all gates", self._nothing_loaded, "_on_gcode_mmu_unload", {}),
+        ]
+        for name, setup, handler, args in cases:
+            with self.subTest(command=name):
+                self._cold()
+                setup()
+
+                await self._run(handler, args)
+
+                self.assertTrue(self.events[0].startswith("M104 S"))
+                self.assertEqual(self.events[-1], "M104 S0")
+                self.assertEqual(self.target, 0.0)
+
+    async def test_switching_gates_heats_once_and_cools_only_at_the_end(self):
+        # MMU_LOAD unloads the loaded gate through MMU_UNLOAD. Setting the
+        # target back after that inner unload would cool the nozzle between
+        # the unload and the load.
+        self._load(1)
+
+        await self._run("_on_gcode_mmu_load", {"GATE": "2"})
+
+        feed = next(i for i, e in enumerate(self.events) if e.startswith("FEED_FILAMENT"))
+        self.assertNotIn("M104 S0", self.events[:feed])
+        self.assertEqual(self.events[feed + 1:], ["M104 S0"])
+
+    async def test_a_previous_target_is_restored_not_zeroed(self):
+        self.target = 120.0
+        self._nothing_loaded()
+
+        await self._run("_on_gcode_mmu_load", {"GATE": "1"})
+
+        self.assertEqual(self.events[-1], "M104 S120")
+
+    async def test_a_hot_nozzle_is_left_alone(self):
+        self.temperature = self.target = 240.0
+        self._load(1)
+
+        await self._run("_on_gcode_mmu_unload", {"GATE": "1"})
+
+        self.assertEqual(self._heats(), [])
+        self.assertEqual(self.target, 240.0)
+
+    async def test_the_target_is_set_back_when_goklipper_fails(self):
+        self.fail_on = "FEED_FILAMENT"
+        self._nothing_loaded()
+
+        await self._run("_on_gcode_mmu_load", {"GATE": "1"})
+
+        self.assertEqual(self.events[-1], "M104 S0")
+
+    async def test_the_print_state_decides(self):
+        # Idle states, including the "error" a failed GoKlipper command
+        # leaves behind, get the target back. During a print it is the
+        # print's heater.
+        for state, restored in [("standby", True), ("complete", True), ("cancelled", True),
+                                ("error", True), ("printing", False), ("paused", False)]:
+            with self.subTest(state=state):
+                self._cold(state)
+                self._load(1)
+
+                await self._run("_on_gcode_mmu_unload", {"GATE": "1"})
+
+                self.assertEqual(self.events[-1] == "M104 S0", restored)
+                self.assertEqual(len(self._heats()), 2 if restored else 1)
+
+    async def test_a_target_changed_by_someone_else_is_kept(self):
+        def user_sets_220() -> None:
+            self.target = 220.0
+        self.on_gcode["FEED_FILAMENT"] = user_sets_220
+        self._nothing_loaded()
+
+        await self._run("_on_gcode_mmu_load", {"GATE": "1"})
+
+        self.assertEqual(len(self._heats()), 1)
+        self.assertEqual(self.target, 220.0)
 
 
 class MmuAceSpoolPersistenceTests(AsyncControllerTestBase):
